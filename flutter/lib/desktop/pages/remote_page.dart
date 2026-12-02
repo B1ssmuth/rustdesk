@@ -45,6 +45,7 @@ class RemotePage extends StatefulWidget {
     this.switchUuid,
     this.forceRelay,
     this.isSharedPassword,
+    this.corporateLaunch,
   }) : super(key: key) {
     initSharedStates(id);
   }
@@ -59,6 +60,7 @@ class RemotePage extends StatefulWidget {
   final String? switchUuid;
   final bool? forceRelay;
   final bool? isSharedPassword;
+  final String? corporateLaunch;
   final SimpleWrapper<State<RemotePage>?> _lastState = SimpleWrapper(null);
   final DesktopTabController? tabController;
 
@@ -132,6 +134,7 @@ class _RemotePageState extends State<RemotePage>
       widget.id,
       password: widget.password,
       isSharedPassword: widget.isSharedPassword,
+      corporateLaunch: widget.corporateLaunch,
       switchUuid: widget.switchUuid,
       forceRelay: widget.forceRelay,
       tabWindowId: widget.tabWindowId,

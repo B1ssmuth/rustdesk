@@ -28,14 +28,19 @@ class ManagedWorkspace extends StatefulWidget {
       required this.tiles,
       required this.favorites,
       required this.onConnect,
-      this.api});
+      this.onUnattended,
+      this.api,
+      this.session});
 
   final String language;
   final String query;
   final bool tiles;
   final bool favorites;
   final WorkspaceApi? api;
+  final CorporateSession? session;
   final Future<void> Function(String id) onConnect;
+  final Future<void> Function(String id, String device, String key)?
+      onUnattended;
 
   @override
   State<ManagedWorkspace> createState() => _ManagedWorkspaceState();
@@ -58,7 +63,8 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   bool _treeVisible = true;
   bool _launching = false;
   bool _legacyWorkspace = false;
-  WorkspaceApi get request => widget.api ?? corporateSession.api;
+  CorporateSession get _session => widget.session ?? corporateSession;
+  WorkspaceApi get request => widget.api ?? _session.api;
   String t(String en, String ru) => SshStrings(widget.language).text(en, ru);
 
   @override
@@ -327,9 +333,44 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     }
   }
 
+  Future<void> _launchUnattended(String id, String device) async {
+    setState(() {
+      _launching = true;
+      _notice = null;
+    });
+    try {
+      final result = await request('/v2/devices/$device/connection',
+          method: 'POST', query: {'mode': 'unattended'});
+      if (!mounted) return;
+      if (result case {
+        'device_id': final String target,
+        'yesdesk_id': final String deskId,
+        'endpoint_key': final String key,
+      } when target == device && deskId == id) {
+        await widget.onUnattended!(id, device, key);
+      } else {
+        throw StateError('Corporate device identity changed');
+      }
+    } catch (error) {
+      if (mounted) {
+        final denied = error is CorporateApiError && error.statusCode == 403;
+        setState(() => _notice = denied
+            ? t('Unattended access to this computer was denied.',
+                'Доступ без подтверждения к этому компьютеру запрещён.')
+            : t('Could not start unattended access.',
+                'Не удалось начать подключение без подтверждения.'));
+      }
+    } finally {
+      if (mounted) setState(() => _launching = false);
+    }
+  }
+
   Widget _connectionActions(Map<String, dynamic> row) {
     final id = row['yesdesk_id'] as String?;
     final validId = id != null && _yesDeskId.hasMatch(id);
+    final device = row['device_id'] as String?;
+    final unattended =
+        device != null && widget.onUnattended != null && _session.hasAdMfa;
     final warning = !_agentFresh(row)
         ? t('Transport availability is unknown without a current agent report.',
             'Актуальных данных агента нет. Доступность транспорта неизвестна.')
@@ -338,9 +379,18 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         FilledButton(
-          onPressed: validId && !_launching ? () => _launch(id) : null,
+          onPressed: !validId || _launching
+              ? null
+              : unattended
+                  ? () => _launchUnattended(id, device)
+                  : () => _launch(id),
           child: Text(t('Connect', 'Подключиться')),
         ),
+        if (validId && unattended)
+          TextButton(
+            onPressed: _launching ? null : () => _launch(id),
+            child: Text(t('Connect by ID', 'Подключиться по ID')),
+          ),
         if (!validId)
           Text(t('A valid YES Desk ID is required.',
               'Требуется корректный YES Desk ID.')),

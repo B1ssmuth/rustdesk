@@ -1,0 +1,24 @@
+services:
+  api:
+    environment:
+      YESDESK_UNATTENDED: "1"
+      YESDESK_AD_LOGIN: "1"
+      YESDESK_CORPORATE_PILOT_DEVICE: ${YESDESK_CORPORATE_PILOT_DEVICE:-}
+      YESDESK_CORPORATE_SIGNING_KEY_FILE: /run/secrets/corporate_signing_key
+      YESDESK_AD_HOST: ${YESDESK_AD_HOST:?Set the domain controller FQDN}
+      YESDESK_AD_PORT: ${YESDESK_AD_PORT:-636}
+      YESDESK_AD_BASE: ${YESDESK_AD_BASE:?Set the directory LDAP base}
+      YESDESK_AD_BIND: ${YESDESK_AD_BIND:?Set the read-only LDAP bind account}
+      YESDESK_AD_PASSWORD_FILE: /run/secrets/ad_password
+      YESDESK_AD_CA_FILE: /run/secrets/ad_ca
+    secrets:
+      - corporate_signing_key
+      - ad_password
+      - ad_ca
+secrets:
+  corporate_signing_key:
+    file: ${YESDESK_CORPORATE_SIGNING_KEY_PATH:?Set the protected Ed25519 PEM file}
+  ad_password:
+    file: ${YESDESK_AD_PASSWORD_PATH:?Set the protected LDAP password file}
+  ad_ca:
+    file: ${YESDESK_AD_CA_PATH:?Set the corporate CA bundle for LDAPS}

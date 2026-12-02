@@ -138,6 +138,29 @@ void main() {
     expect(vault.entries, isEmpty);
   });
 
+  test('AD sign-in requires the AD route and exposes the server MFA marker', () async {
+    final domain = client((uri, method, bearer, body) async {
+      expect(uri.path, '/pilot/v2/auth/ad/session');
+      expect(method, 'POST');
+      final result = session('domain-access');
+      (result['profile'] as Map)['ad_mfa'] = true;
+      return result;
+    });
+    await domain.signIn('operator', 'domain password', '123456',
+        activeDirectory: true);
+    expect(domain.hasAdMfa, isTrue);
+
+    final older = client((uri, _, __, ___) async {
+      expect(uri.path, '/pilot/v2/auth/ad/session');
+      throw const CorporateApiError(404);
+    });
+    await expectLater(
+      older.signIn('operator', 'domain password', '123456',
+          activeDirectory: true),
+      throwsA(isA<CorporateApiError>()),
+    );
+  });
+
   test('older API falls back to memory-only login', () async {
     final signedIn = client((uri, _, bearer, __) async {
       switch (uri.path) {

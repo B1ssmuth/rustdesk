@@ -1763,11 +1763,13 @@ pub(crate) struct CorporateConnection {
     pub(crate) api: reqwest::Url,
     pub(crate) operator: String,
     pub(crate) mode: String,
-    pub(crate) token: String,
+    pub(crate) token: Arc<Mutex<Option<String>>>,
 }
 
 impl CorporateConnection {
     async fn exchange(&self, conn: &mut Stream, binding: &[u8]) -> ResultType<()> {
+        let token = self.token.lock().unwrap().take()
+            .ok_or_else(|| anyhow!("Start a new corporate connection from the directory"))?;
         #[derive(Deserialize)]
         struct Proof {
             operator: String,
@@ -1825,7 +1827,7 @@ impl CorporateConnection {
             .pop_if_empty().extend(["v2", "devices", challenge.device_id.as_str(), "session-grants"]);
         let client = reqwest::Client::builder().https_only(true).no_proxy()
             .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build()?;
-        let response = client.post(url).bearer_auth(&self.token)
+        let response = client.post(url).bearer_auth(token)
             .header(reqwest::header::CONTENT_TYPE, "application/json").body(challenge.issue_proof).send().await
             .map_err(|_| hbb_common::anyhow::anyhow!("Management grant request failed"))?;
         if response.status().as_u16() != 201 {

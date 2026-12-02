@@ -1,9 +1,99 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_hbb/yesdesk/enterprise/corporate_session.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/managed_workspace.dart';
 import 'package:flutter_hbb/yesdesk/theme.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('AD MFA launch is authorized by Management without ID fallback',
+      (tester) async {
+    tester.view.physicalSize = const Size(1250, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    const device = '63143ac0-5b13-45da-8ed3-e9a5efabeaec';
+    const id = '54787641';
+    final endpoint = List.filled(32, 'f2').join();
+    final ordinary = <String>[];
+    final launched = <(String, String, String)>[];
+    var allow = false;
+    final session = CorporateSession(
+      managementUrl: 'https://management.example.test',
+      request: (_, __, ___, ____) async => {
+        'token': 'access',
+        'profile': {
+          'username': 'operator',
+          'role': 'admin',
+          'ad_mfa': true,
+          'expires_at': DateTime.now().millisecondsSinceEpoch ~/ 1000 + 300,
+        },
+      },
+    );
+    await session.signIn('operator', 'domain password', '123456',
+        activeDirectory: true);
+    await tester.pumpWidget(MaterialApp(
+      theme: ThemeData(extensions: [YesDeskColors.light]),
+      home: Scaffold(
+        body: ManagedWorkspace(
+          language: 'en',
+          query: '',
+          tiles: false,
+          favorites: false,
+          session: session,
+          onConnect: (id) async => ordinary.add(id),
+          onUnattended: (id, device, key) async => launched.add((id, device, key)),
+          api: (path, {query, method = 'GET', body}) async {
+            switch (path) {
+              case '/v2/workspace/ad-tree':
+                return {
+                  'rows': [
+                    {
+                      'device_id': device,
+                      'hostname': 'Pilot workstation',
+                      'agent_registered': true,
+                      'online': true,
+                      'group_name': '',
+                      'yesdesk_id': id,
+                    },
+                  ],
+                  'hotels': [],
+                };
+              case '/v2/devices/$device/history':
+                return [];
+              case '/v2/devices/$device/connection':
+                expect(method, 'POST');
+                expect(query, {'mode': 'unattended'});
+                if (!allow) throw const CorporateApiError(403);
+                return {'device_id': device, 'yesdesk_id': id, 'endpoint_key': endpoint};
+              default:
+                throw StateError('Unexpected request');
+            }
+          },
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Pilot workstation'));
+    await tester.pumpAndSettle();
+    final connect = find.widgetWithText(FilledButton, 'Connect');
+    await tester.ensureVisible(connect);
+    await tester.tap(connect);
+    await tester.pumpAndSettle();
+    expect(find.text('Unattended access to this computer was denied.'), findsOneWidget);
+    expect(launched, isEmpty);
+    expect(ordinary, isEmpty);
+
+    allow = true;
+    await tester.tap(connect);
+    await tester.pumpAndSettle();
+    expect(launched, [(id, device, endpoint)]);
+    await tester.tap(find.text('Connect by ID'));
+    await tester.pumpAndSettle();
+    expect(ordinary, [id]);
+    await tester.pumpWidget(const SizedBox.shrink());
+    session.dispose();
+  });
+
   for (final (registered, online, id, canConnect) in [
     (true, true, '54787641', true),
     (true, false, '54787641', true),

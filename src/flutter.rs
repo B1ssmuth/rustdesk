@@ -1280,6 +1280,49 @@ pub fn session_add_existed(
     Ok(())
 }
 
+lazy_static::lazy_static! {
+    static ref CORPORATE_LAUNCHES: std::sync::Mutex<
+        HashMap<SessionID, (std::time::Instant, String, CorporateConnection)>
+    > = Default::default();
+}
+
+pub(crate) fn stage_corporate_launch(
+    id: String,
+    device: String,
+    endpoint_key: String,
+    management_url: String,
+    operator: String,
+    token: String,
+) -> ResultType<String> {
+    let valid_name = |text: &str| text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    let api = reqwest::Url::parse(&management_url)?;
+    if !cfg!(windows) || !(4..=32).contains(&id.len()) || id.contains('.') || !valid_name(&id)
+        || !(3..=64).contains(&operator.len()) || !valid_name(&operator)
+        || !(4..=160).contains(&token.len()) || !valid_name(&token)
+        || api.scheme() != "https" || api.host().is_none() || !api.username().is_empty()
+        || api.password().is_some() || api.query().is_some() || api.fragment().is_some()
+    {
+        bail!("Invalid corporate launch");
+    }
+    let endpoint = CorporateConnection {
+        device: SessionID::parse_str(&device)?,
+        endpoint_key: hex::decode(endpoint_key)?.try_into().map_err(|_| anyhow!("Invalid endpoint key"))?,
+        api,
+        operator,
+        mode: "unattended".to_owned(),
+        token: Arc::new(std::sync::Mutex::new(Some(token))),
+    };
+    let mut pending = CORPORATE_LAUNCHES.lock().unwrap();
+    let now = std::time::Instant::now();
+    pending.retain(|_, (expiry, _, _)| *expiry > now);
+    if pending.len() >= 16 {
+        bail!("Too many pending corporate connections");
+    }
+    let nonce = SessionID::new_v4();
+    pending.insert(nonce, (now + std::time::Duration::from_secs(30), id, endpoint));
+    Ok(nonce.to_string())
+}
+
 /// Create a new remote session with the given id.
 ///
 /// # Arguments
@@ -1301,6 +1344,7 @@ pub fn session_add(
     password: String,
     is_shared_password: bool,
     conn_token: Option<String>,
+    corporate_launch: Option<String>,
 ) -> ResultType<FlutterSession> {
     let conn_type = if is_file_transfer {
         ConnType::FILE_TRANSFER
@@ -1326,6 +1370,19 @@ pub fn session_add(
         // The same session is added before?
         bail!("same session id is found");
     }
+
+    let corporate = if let Some(launch) = corporate_launch {
+        if conn_type != ConnType::DEFAULT_CONN {
+            bail!("Invalid corporate connection type");
+        }
+        let nonce = SessionID::parse_str(&launch)?;
+        let (_, _, connection) = CORPORATE_LAUNCHES.lock().unwrap().remove(&nonce)
+            .filter(|(expiry, target, _)| *expiry > std::time::Instant::now() && target == id)
+            .ok_or_else(|| anyhow!("Corporate connection expired. Start a new connection from the directory"))?;
+        Some(connection)
+    } else {
+        None
+    };
 
     LocalConfig::set_remote_id(&id);
 
@@ -1363,8 +1420,9 @@ pub fn session_add(
         conn_token,
     );
 
+    session.lc.write().unwrap().corporate = corporate;
     let session = Arc::new(session.clone());
-    sessions::insert_session(session_id.to_owned(), conn_type, session.clone());
+    sessions::insert_session(session_id.to_owned(), conn_type, session.clone())?;
 
     Ok(session)
 }
@@ -2226,19 +2284,23 @@ pub mod sessions {
     }
 
     #[inline]
-    pub fn insert_session(session_id: SessionID, conn_type: ConnType, session: FlutterSession) {
-        SESSIONS
-            .write()
-            .unwrap()
-            .entry((session.get_id(), conn_type))
-            .or_insert(session)
-            .ui_handler
-            .session_handlers
-            .write()
-            .unwrap()
-            .insert(session_id, Default::default());
+    pub fn insert_session(session_id: SessionID, conn_type: ConnType, session: FlutterSession) -> ResultType<()> {
+        {
+            let mut sessions = SESSIONS.write().unwrap();
+            let entry = sessions.entry((session.get_id(), conn_type));
+            if let std::collections::hash_map::Entry::Occupied(ref existing) = entry {
+                if session.lc.read().unwrap().corporate.is_some()
+                    || existing.get().lc.read().unwrap().corporate.is_some()
+                {
+                    bail!("Close the existing connection to this device first");
+                }
+            }
+            entry.or_insert(session).ui_handler.session_handlers.write().unwrap()
+                .insert(session_id, Default::default());
+        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         update_session_count_to_server();
+        Ok(())
     }
 
     #[inline]

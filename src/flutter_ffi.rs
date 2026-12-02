@@ -134,6 +134,18 @@ pub fn session_add_existed_sync(
     }
 }
 
+pub fn stage_corporate_launch_sync(
+    id: String,
+    device: String,
+    endpoint_key: String,
+    management_url: String,
+    operator: String,
+    token: String,
+) -> SyncReturn<String> {
+    SyncReturn(flutter::stage_corporate_launch(id, device, endpoint_key, management_url, operator, token)
+        .unwrap_or_default())
+}
+
 pub fn session_add_sync(
     session_id: SessionID,
     id: String,
@@ -147,6 +159,7 @@ pub fn session_add_sync(
     password: String,
     is_shared_password: bool,
     conn_token: Option<String>,
+    corporate_launch: Option<String>,
 ) -> SyncReturn<String> {
     let add_res = session_add(
         &session_id,
@@ -161,6 +174,7 @@ pub fn session_add_sync(
         password,
         is_shared_password,
         conn_token,
+        corporate_launch,
     );
     // We can't put the remove call together with `std::env::var("IS_TERMINAL_ADMIN")`.
     // Because there are some `bail!` in `session_add()`, we must make sure `IS_TERMINAL_ADMIN` is removed at last.

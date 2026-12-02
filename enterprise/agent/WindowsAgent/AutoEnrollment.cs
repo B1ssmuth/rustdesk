@@ -55,7 +55,18 @@ static partial class AutoEnrollment
         }
     }
 
-    internal static async Task<string> ReadDeskIdAsync(CancellationToken cancel)
+    internal static Task<string> ReadDeskIdAsync(CancellationToken cancel) =>
+        ReadServiceIdentityAsync("--yesdesk-service-id", DeskIdPattern(), cancel);
+
+    internal static async Task<(string Id, string Key)> ReadTransportAsync(CancellationToken cancel)
+    {
+        var result = await ReadServiceIdentityAsync("--yesdesk-service-identity",
+            new Regex(@"\A[A-Za-z0-9_-]{4,32} [0-9a-f]{64}\z", RegexOptions.CultureInvariant), cancel);
+        var parts = result.Split(' ');
+        return (parts[0], parts[1]);
+    }
+
+    private static async Task<string> ReadServiceIdentityAsync(string argument, Regex pattern, CancellationToken cancel)
     {
         using var service = new ServiceController("YES Desk");
         try
@@ -68,7 +79,7 @@ static partial class AutoEnrollment
             if (directory is null || !Path.IsPathFullyQualified(directory) || string.IsNullOrEmpty(executable) ||
                 Path.GetFileName(executable) != executable)
                 throw new EnrollmentFailure("client_service_not_ready");
-            using var process = Process.Start(new ProcessStartInfo(Path.Combine(directory, executable), "--yesdesk-service-id")
+            using var process = Process.Start(new ProcessStartInfo(Path.Combine(directory, executable), argument)
             {
                 WorkingDirectory = directory,
                 UseShellExecute = false,
@@ -82,7 +93,7 @@ static partial class AutoEnrollment
                 var output = process.StandardOutput.ReadToEndAsync(timeout.Token);
                 await process.WaitForExitAsync(timeout.Token);
                 var id = (await output).Trim();
-                if (process.ExitCode == 0 && DeskIdPattern().IsMatch(id)) return id;
+                if (process.ExitCode == 0 && pattern.IsMatch(id)) return id;
             }
             catch (OperationCanceledException)
             {

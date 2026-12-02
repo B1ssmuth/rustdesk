@@ -231,6 +231,7 @@ class RustDeskMultiWindowManager {
     bool? isRDP,
     bool? isSharedPassword,
     String? connToken,
+    String? corporateLaunch,
   }) async {
     var params = {
       "type": type.index,
@@ -249,6 +250,12 @@ class RustDeskMultiWindowManager {
     }
     if (connToken != null) {
       params['connToken'] = connToken;
+    }
+    if (corporateLaunch != null) {
+      params['corporateLaunch'] = corporateLaunch;
+      final windowId = await newSessionWindow(
+          type, remoteId, jsonEncode(params), windows, false);
+      return MultiWindowCallResult(windowId, null);
     }
     final msg = jsonEncode(params);
 
@@ -274,6 +281,7 @@ class RustDeskMultiWindowManager {
     bool? isSharedPassword,
     String? switchUuid,
     bool? forceRelay,
+    String? corporateLaunch,
   }) async {
     return await newSession(
       WindowType.RemoteDesktop,
@@ -284,6 +292,7 @@ class RustDeskMultiWindowManager {
       forceRelay: forceRelay,
       switchUuid: switchUuid,
       isSharedPassword: isSharedPassword,
+      corporateLaunch: corporateLaunch,
     );
   }
 

@@ -26,7 +26,9 @@ class RdpEndpoint {
         ip?.type != InternetAddressType.IPv4) {
       return null;
     }
-    return RdpEndpoint._(host.toLowerCase(), port, false);
+    final dnsName =
+        host.endsWith('.') ? host.substring(0, host.length - 1) : host;
+    return RdpEndpoint._(dnsName.toLowerCase(), port, false);
   }
 
   static bool isDnsName(String host) {
@@ -128,13 +130,13 @@ class RdpProfile {
       };
 }
 
-/// Only allowlisted settings are written. Authentication and gateway settings
-/// cannot be relaxed through imported profile data.
+/// Use the Windows warning mode while leaving certificate validation to MSTSC.
+/// Group Policy can require strict server authentication.
 String rdpConnectionFile(RdpProfile profile) {
   return [
     'full address:s:${profile.endpoint.address}',
     if (profile.username.isNotEmpty) 'username:s:${profile.username}',
-    'authentication level:i:1',
+    'authentication level:i:2',
     'enablecredsspsupport:i:1',
     'autoreconnection enabled:i:1',
     'screen mode id:i:${profile.fullscreen ? 2 : 1}',

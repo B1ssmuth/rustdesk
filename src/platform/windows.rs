@@ -639,6 +639,11 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                             ipc::Data::SAS => {
                                 send_sas();
                             }
+                            ipc::Data::CorporateSas => {
+                                if corporate_sas_allowed() {
+                                    unsafe { SendSAS(FALSE) };
+                                }
+                            }
                             ipc::Data::UserSid(usid) => {
                                 if let Some(usid) = usid {
                                     if session_id != usid {
@@ -844,11 +849,19 @@ async fn send_close_async(postfix: &str) -> ResultType<()> {
 
 // https://docs.microsoft.com/en-us/windows/win32/api/sas/nf-sas-sendsas
 // https://www.cnblogs.com/doutu/p/4892726.html
+#[link(name = "sas")]
+extern "system" {
+    fn SendSAS(as_user: BOOL);
+}
+
+pub(crate) fn corporate_sas_allowed() -> bool {
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Policies\System")
+        .and_then(|policy| policy.get_value::<u32, _>("SoftwareSASGeneration"))
+        .is_ok_and(|value| matches!(value, 1 | 3))
+}
+
 pub fn send_sas() {
-    #[link(name = "sas")]
-    extern "system" {
-        pub fn SendSAS(AsUser: BOOL);
-    }
     unsafe {
         log::info!("SAS received");
 
@@ -1217,6 +1230,23 @@ pub(crate) fn corporate_user_desktop() -> bool {
     if is_physical_console_session() != Some(true) || is_locked() {
         return false;
     }
+    corporate_input_desktop(false)
+}
+
+pub(crate) fn corporate_service_desktop() -> bool {
+    crate::is_server() && is_root() && is_physical_console_session() == Some(true)
+        && corporate_input_desktop(true)
+}
+
+pub(crate) fn select_corporate_service_desktop() -> bool {
+    if !corporate_service_desktop() {
+        return false;
+    }
+    try_change_desktop();
+    unsafe { inputDesktopSelected() == TRUE }
+}
+
+fn corporate_input_desktop(allow_winlogon: bool) -> bool {
     let desktop = unsafe { OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS) };
     if desktop.is_null() {
         return false;
@@ -1231,7 +1261,10 @@ pub(crate) fn corporate_user_desktop() -> bool {
         CloseDesktop(desktop);
         result
     };
-    result != FALSE && "Default".encode_utf16().chain(Some(0)).eq(name[..8].iter().copied())
+    result != FALSE && (
+        "Default".encode_utf16().chain(Some(0)).eq(name[..8].iter().copied()) ||
+        allow_winlogon && "Winlogon".encode_utf16().chain(Some(0)).eq(name[..9].iter().copied())
+    )
 }
 
 pub(crate) fn request_corporate_console_consent(operator: &str, timeout: u32) -> Option<CorporateConsoleConsent> {

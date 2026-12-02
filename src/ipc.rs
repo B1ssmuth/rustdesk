@@ -254,6 +254,8 @@ pub enum Data {
     Close,
     #[cfg(windows)]
     SAS,
+    #[cfg(windows)]
+    CorporateSas,
     UserSid(Option<u32>),
     OnlineStatus(Option<(i64, bool)>),
     Config((String, Option<String>)),
@@ -630,6 +632,9 @@ async fn handle(data: Data, stream: &mut Connection) {
                 let value;
                 if name == "id" {
                     value = Some(Config::get_id());
+                } else if name == "yesdesk-transport-identity" && crate::is_server() {
+                    let (_secret, public) = Config::get_key_pair();
+                    value = Some(format!("{} {}", Config::get_id(), hex::encode(public)));
                 } else if name == "temporary-password" {
                     value = Some(password::temporary_password());
                 } else if name == "permanent-password-storage-and-salt" {

@@ -13,6 +13,7 @@ const AUDIENCE: &str = "yesdesk-corporate-endpoint";
 const TOKEN_TYPE: &str = "yesdesk-session-grant+jwt";
 const MAX_LIFETIME: u64 = 30;
 
+#[derive(Clone)]
 pub(super) struct Transport {
     pub(super) binding: hmacsha256::Tag,
     pub(super) endpoint_key: [u8; 32],
@@ -28,8 +29,10 @@ impl Transport {
 
 struct Trust {
     device: Uuid,
+    yesdesk_id: String,
     management_key: sign::PublicKey,
     consent: bool,
+    unattended: bool,
 }
 
 #[derive(Deserialize)]
@@ -39,10 +42,27 @@ struct Header {
     typ: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Mode {
     Consent,
+    Unattended,
+}
+
+impl Mode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Consent => "consent",
+            Self::Unattended => "unattended",
+        }
+    }
+
+    fn allowed(self, trust: &Trust) -> bool {
+        match self {
+            Self::Consent => trust.consent,
+            Self::Unattended => trust.unattended,
+        }
+    }
 }
 
 fn valid_operator(operator: &str) -> bool {
@@ -69,8 +89,8 @@ struct Claims {
     device: String,
     endpoint: String,
     endpoint_key: String,
-    #[serde(rename = "mode")]
-    _mode: Mode,
+    mode: Mode,
+    yesdesk_id: Option<String>,
     connection: String,
     handshake: String,
     iat: u64,
@@ -123,8 +143,13 @@ fn check_grant(
     {
         return Err(GrantContextMismatch);
     }
-    if !trust.consent {
+    if !claims.mode.allowed(trust) {
         return Err(LocalPolicyDenied);
+    }
+    if claims.mode == Mode::Unattended
+        && claims.yesdesk_id.as_deref() != Some(trust.yesdesk_id.as_str())
+    {
+        return Err(GrantContextMismatch);
     }
     Ok(claims)
 }
@@ -154,8 +179,10 @@ fn load_endpoint() -> Result<(Trust, reqwest::Url), CorporateDenial> {
     hex::decode_to_slice(management_key, &mut public_key).map_err(|_| unavailable)?;
     let trust = Trust {
         device: Uuid::parse_str(&device).map_err(|_| unavailable)?,
+        yesdesk_id: hbb_common::config::Config::get_id(),
         management_key: sign::PublicKey(public_key),
         consent: key.get_value::<u32, _>("AllowConsent").unwrap_or(0) == 1,
+        unattended: key.get_value::<u32, _>("AllowUnattended").unwrap_or(0) == 1,
     };
     let url: String = key.get_value("ManagementUrl").map_err(|_| unavailable)?;
     let url = reqwest::Url::parse(&url).map_err(|_| unavailable)?;
@@ -190,6 +217,8 @@ fn sign_proof<'a>(
     transport: &Transport,
     device: Uuid,
     operator: &'a str,
+    mode: Mode,
+    purpose: &str,
     grant: Option<&str>,
 ) -> Result<Proof<'a>, CorporateDenial> {
     use hbb_common::config::Config;
@@ -201,7 +230,7 @@ fn sign_proof<'a>(
     }
     let mut proof = Proof {
         operator,
-        mode: "consent",
+        mode: mode.as_str(),
         connection_id: transport.connection_id().to_string(),
         handshake: hex::encode(transport.binding.as_ref()),
         timestamp: epoch()?,
@@ -210,7 +239,6 @@ fn sign_proof<'a>(
     let digest = grant
         .map(|token| hex::encode(sha256::hash(token.as_bytes()).as_ref()))
         .unwrap_or_default();
-    let purpose = if grant.is_some() { "redeem" } else { "issue" };
     let payload = format!(
         "YES Desk endpoint proof v1\n{purpose}\n{device}\n{}\n{}\n{}\n{}\n{}\n{digest}",
         proof.operator, proof.mode, proof.connection_id, proof.handshake, proof.timestamp
@@ -221,6 +249,7 @@ fn sign_proof<'a>(
 
 pub(super) struct Attempt {
     operator: String,
+    mode: Mode,
     deadline: std::time::Instant,
 }
 
@@ -228,7 +257,8 @@ pub(super) struct Admission {
     pub(super) operator: String,
     pub(super) grant_id: String,
     #[cfg(windows)]
-    pub(super) console: crate::platform::CorporateConsoleConsent,
+    pub(super) console: Option<crate::platform::CorporateConsoleConsent>,
+    pub(super) unattended: Option<ActiveGrant>,
 }
 
 pub(super) fn challenge(
@@ -236,14 +266,26 @@ pub(super) fn challenge(
     transport: &Transport,
 ) -> Result<(Attempt, hbb_common::message_proto::CorporateChallenge), CorporateDenial> {
     use CorporateDenial::*;
-    if request.mode != "consent" || !valid_operator(&request.operator) {
+    let mode = match request.mode.as_str() {
+        "consent" => Mode::Consent,
+        "unattended" => Mode::Unattended,
+        _ => return Err(InvalidGrant),
+    };
+    if !valid_operator(&request.operator) {
         return Err(InvalidGrant);
     }
     let (trust, _) = load_endpoint()?;
-    if !trust.consent {
+    if !mode.allowed(&trust) {
         return Err(LocalPolicyDenied);
     }
-    let proof = sign_proof(transport, trust.device, &request.operator, None)?;
+    let proof = sign_proof(
+        transport,
+        trust.device,
+        &request.operator,
+        mode,
+        "issue",
+        None,
+    )?;
     let message = hbb_common::message_proto::CorporateChallenge {
         device_id: trust.device.to_string(),
         endpoint_key: transport.endpoint_key.to_vec().into(),
@@ -253,6 +295,7 @@ pub(super) fn challenge(
     Ok((
         Attempt {
             operator: request.operator.clone(),
+            mode,
             deadline: std::time::Instant::now() + Duration::from_secs(MAX_LIFETIME),
         },
         message,
@@ -294,11 +337,14 @@ pub(super) async fn redeem(
     use CorporateDenial::*;
     let (trust, _) = load_endpoint()?;
     let claims = check_grant(grant, transport, &trust, epoch()?)?;
-    if claims.sub != attempt.operator || std::time::Instant::now() >= attempt.deadline {
+    if claims.sub != attempt.operator
+        || claims.mode != attempt.mode
+        || std::time::Instant::now() >= attempt.deadline
+    {
         return Err(GrantContextMismatch);
     }
     #[cfg(windows)]
-    let console = {
+    let console = if claims.mode == Mode::Consent {
         let remaining = claims
             .exp
             .saturating_sub(epoch()?)
@@ -313,39 +359,42 @@ pub(super) async fn redeem(
         })
         .await
         .map_err(|_| LocalConsentUnavailable)?;
-        answer.ok_or(LocalConsentUnavailable)?
+        Some(answer.ok_or(LocalConsentUnavailable)?)
+    } else {
+        if !crate::platform::corporate_service_desktop() {
+            return Err(EndpointAdmissionUnavailable);
+        }
+        None
     };
-    let (trust, mut api) = load_endpoint()?;
+    let (trust, api) = load_endpoint()?;
     check_grant(grant, transport, &trust, epoch()?)?;
     #[cfg(windows)]
-    if !console.still_current() {
+    if console
+        .as_ref()
+        .is_some_and(|session| !session.still_current())
+    {
         return Err(LocalConsentUnavailable);
     }
-    api.path_segments_mut()
-        .map_err(|_| EndpointRedemptionUnavailable)?
-        .pop_if_empty()
-        .extend([
-            "v2",
-            "devices",
-            claims.device.as_str(),
-            "session-grants",
-            "redeem",
-        ]);
-    #[derive(Serialize)]
-    struct Redemption<'a> {
-        #[serde(flatten)]
-        proof: Proof<'a>,
-        grant: &'a str,
-    }
-    let proof = sign_proof(transport, trust.device, &claims.sub, Some(grant))?;
-    let client = redemption_client()
-        .build()
-        .map_err(|_| EndpointRedemptionUnavailable)?;
-    redeem_json(&client, api, &Redemption { proof, grant }).await?;
+    let active = ActiveGrant {
+        device: trust.device,
+        yesdesk_id: trust.yesdesk_id,
+        operator: claims.sub.clone(),
+        mode: claims.mode,
+        grant: grant.to_owned(),
+        management_key: trust.management_key,
+        api,
+        client: redemption_client()
+            .build()
+            .map_err(|_| EndpointRedemptionUnavailable)?,
+    };
+    active.check(transport, "redeem").await?;
     let (trust, _) = load_endpoint()?;
     check_grant(grant, transport, &trust, epoch()?)?;
     #[cfg(windows)]
-    if !console.still_current() {
+    if console
+        .as_ref()
+        .is_some_and(|session| !session.still_current())
+    {
         return Err(LocalConsentUnavailable);
     }
     if std::time::Instant::now() >= attempt.deadline {
@@ -356,7 +405,71 @@ pub(super) async fn redeem(
         grant_id: claims.jti,
         #[cfg(windows)]
         console,
+        unattended: (claims.mode == Mode::Unattended).then_some(active),
     })
+}
+
+pub(super) struct ActiveGrant {
+    device: Uuid,
+    yesdesk_id: String,
+    operator: String,
+    mode: Mode,
+    grant: String,
+    management_key: sign::PublicKey,
+    api: reqwest::Url,
+    client: reqwest::Client,
+}
+
+impl ActiveGrant {
+    pub(super) async fn check(
+        &self,
+        transport: &Transport,
+        purpose: &str,
+    ) -> Result<(), CorporateDenial> {
+        use CorporateDenial::*;
+        let (trust, mut api) = load_endpoint()?;
+        if trust.device != self.device
+            || trust.yesdesk_id != self.yesdesk_id
+            || trust.management_key != self.management_key
+            || api != self.api
+            || !self.mode.allowed(&trust)
+        {
+            return Err(LocalPolicyDenied);
+        }
+        api.path_segments_mut()
+            .map_err(|_| EndpointRedemptionUnavailable)?
+            .pop_if_empty()
+            .extend([
+                "v2",
+                "devices",
+                &self.device.to_string(),
+                "session-grants",
+                purpose,
+            ]);
+        #[derive(Serialize)]
+        struct Redemption<'a> {
+            #[serde(flatten)]
+            proof: Proof<'a>,
+            grant: &'a str,
+        }
+        let proof = sign_proof(
+            transport,
+            trust.device,
+            &self.operator,
+            self.mode,
+            purpose,
+            Some(&self.grant),
+        )?;
+        redeem_json(
+            &self.client,
+            api,
+            &Redemption {
+                proof,
+                grant: &self.grant,
+            },
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -410,8 +523,10 @@ mod tests {
         let (pk, sk) = sign::gen_keypair();
         let mut trust = Trust {
             device: Uuid::from_bytes([1; 16]),
+            yesdesk_id: "12345678".to_owned(),
             management_key: pk,
             consent: true,
+            unattended: false,
         };
         let transport = Transport {
             binding: hmacsha256::Tag([3; 32]),
@@ -468,8 +583,20 @@ mod tests {
         claims["mode"] = json!("unattended");
         assert_eq!(
             check_grant(&sign_grant(&claims), &transport, &trust, 105).map(drop),
-            Err(CorporateDenial::InvalidGrant)
+            Err(CorporateDenial::LocalPolicyDenied)
         );
+        trust.unattended = true;
+        claims["yesdesk_id"] = json!("87654321");
+        assert_eq!(
+            check_grant(&sign_grant(&claims), &transport, &trust, 105).map(drop),
+            Err(CorporateDenial::GrantContextMismatch)
+        );
+        claims["yesdesk_id"] = json!("12345678");
+        assert_eq!(
+            check_grant(&sign_grant(&claims), &transport, &trust, 105).map(drop),
+            Ok(())
+        );
+        claims["mode"] = json!("consent");
         trust.consent = false;
         assert_eq!(
             check_grant(&grant, &transport, &trust, 105).map(drop),

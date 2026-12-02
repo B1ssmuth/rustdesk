@@ -675,6 +675,7 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
         tiles: _tiles,
         favorites: _filter == CatalogFilter.favorites,
         onConnect: (id) => widget.launcher.openRemoteDesktop(id, false),
+        onUnattended: widget.launcher.openUnattended,
         api: widget.managementApi);
     final local = _loadFailed
         ? Center(

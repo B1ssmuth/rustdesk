@@ -3512,6 +3512,7 @@ class FFI {
     String? password,
     bool? isSharedPassword,
     String? connToken,
+    String? corporateLaunch,
     bool? forceRelay,
     int? tabWindowId,
     int? display,
@@ -3547,7 +3548,6 @@ class FFI {
     // If tabWindowId != null, this session is a "tab -> window" one.
     // Else this session is a new one.
     if (isNewPeer) {
-      // ignore: unused_local_variable
       final addRes = bind.sessionAddSync(
         sessionId: sessionId,
         id: id,
@@ -3561,7 +3561,18 @@ class FFI {
         password: password ?? '',
         isSharedPassword: isSharedPassword ?? false,
         connToken: connToken,
+        corporateLaunch: corporateLaunch,
       );
+      if (addRes.isNotEmpty && corporateLaunch != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          scheduleMicrotask(() {
+            if (closed) return;
+            msgBox(sessionId, 'error', 'Connection Error', addRes, '',
+                dialogManager);
+          });
+        });
+        return;
+      }
     } else if (display != null) {
       if (displays == null) {
         debugPrint(

@@ -7,6 +7,7 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 
+import '../enterprise/corporate_session.dart';
 import '../rdp/rdp_launcher.dart';
 import '../rdp/rdp_profile_store.dart';
 import '../rdp/rdp_workspace.dart';
@@ -43,6 +44,7 @@ class DesktopConnections {
   late final _launcher = ConnectionLauncher(
     rdp: _rdpLauncher,
     openRemoteDesktop: _openRemote,
+    openUnattended: isWindows ? _openUnattended : null,
     openSshTab: _openSsh,
   );
 
@@ -87,6 +89,24 @@ class DesktopConnections {
             }
           : null,
     );
+  }
+
+  Future<void> _openUnattended(String id, String device, String key) async {
+    if (_disposed || bind.isIncomingOnly()) {
+      throw UnsupportedError('Outgoing remote desktop is unavailable');
+    }
+    final credentials = corporateSession.connectionCredentials;
+    final launch = bind.stageCorporateLaunchSync(
+      id: id,
+      device: device,
+      endpointKey: key,
+      managementUrl: credentials.managementUrl,
+      operator: credentials.operator,
+      token: credentials.token,
+    );
+    if (launch.isEmpty) throw StateError('Corporate launch failed');
+    await rustDeskWinManager.newRemoteDesktop(id, corporateLaunch: launch);
+    await _readRemoteTabs();
   }
 
   void _refreshCatalog() {

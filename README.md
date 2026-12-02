@@ -6,6 +6,8 @@ YES Desk is a corporate remote support workspace built on the RustDesk engine. I
 
 For Windows installation, migration from older builds and rollback, see the [YES Desk Windows installation guide](docs/YESDESK-WINDOWS-INSTALLATION.md).
 
+[YES Desk 4.3 build, deployment and acceptance](docs/YESDESK-4.3-DEPLOYMENT.md)
+
 ## Downloads and support
 
 Use the official YES Desk repository for builds and source. For a branch under review, download the Windows x64 EXE and MSI from the **Full Flutter CI** run. Reports about the client belong in the project issue tracker. Keep device IDs, keys, account details and internal deployment information out of public issues.

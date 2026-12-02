@@ -113,7 +113,7 @@ class RdpWorkspaceState extends State<RdpWorkspace> {
       final client = await _launcher.launch(profile);
       _notify(_text('Opened Windows Remote Desktop Connection.',
           'Клиент удалённых рабочих столов Windows запущен.'));
-      unawaited(_watchClient(client.exitCode, profile.endpoint.host));
+      unawaited(_watchClient(client.exitCode, profile.endpoint));
       widget.onLaunched?.call(profile.id);
     } catch (_) {
       _notify(_text('Could not start the Windows RDP client.',
@@ -123,13 +123,13 @@ class RdpWorkspaceState extends State<RdpWorkspace> {
     }
   }
 
-  Future<void> _watchClient(Future<int> exited, String host) async {
+  Future<void> _watchClient(Future<int> exited, RdpEndpoint endpoint) async {
     try {
       final code = await exited;
       if (code != 0) {
         _notify(_text(
-            'Windows RDP exited with code $code. If MSTSC reports a certificate error, verify the trusted chain and the DNS name for $host.',
-            'Клиент RDP Windows завершился с кодом $code. При ошибке сертификата в MSTSC проверьте доверие к цепочке и DNS-имя для $host.'));
+            'Windows RDP exited with code $code. If MSTSC reports a certificate error, check the Windows authentication policy, trust chain and certificate identity for ${endpoint.address} (DNS or IP SAN).',
+            'Клиент RDP Windows завершился с кодом $code. При ошибке сертификата в MSTSC проверьте политику Windows, цепочку доверия и имя сертификата для ${endpoint.address} (DNS или IP в SAN).'));
       }
     } catch (_) {
       _notify(_text('Could not read the RDP client exit status.',

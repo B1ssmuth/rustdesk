@@ -18,10 +18,12 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
 from cryptography.fernet import Fernet
 from fastapi import Depends, HTTPException, Query
-from fastapi.security import HTTPAuthorizationCredentials
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 import psycopg
 
+from ad_login import verify_ad
 from settings import database_url
 
 
@@ -77,7 +79,7 @@ class Preference(BaseModel):
 class CorporatePolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
     attended: bool
-    unattended_until: None = None
+    unattended_until: datetime | None = None
 
 
 class HotelAssignment(BaseModel):
@@ -145,7 +147,9 @@ def current_local(db, token):
     user = db.execute(
         """SELECT a.username,a.display_name,a.role,
                   floor(extract(epoch FROM t.expires_at))::bigint AS expires_at,
-                  floor(extract(epoch FROM s.expires_at))::bigint AS session_expires_at
+                  floor(extract(epoch FROM s.expires_at))::bigint AS session_expires_at,
+                  EXISTS(SELECT 1 FROM local_ad_mfa_sessions m JOIN local_ad_identities i ON i.sid=m.sid
+                         WHERE m.token_hash=s.token_hash AND i.username=a.username) AS ad_mfa
            FROM local_accounts a JOIN local_sessions s USING(username)
            JOIN local_sessions t USING(username)
            WHERE s.token_hash=%s AND t.token_hash=%s AND a.enabled
@@ -156,6 +160,8 @@ def current_local(db, token):
         raise HTTPException(401, "Invalid session")
     if legacy:
         del user["session_expires_at"]
+    if not user["ad_mfa"]:
+        del user["ad_mfa"]
     return {**user, "organization": "YES Desk"}
 
 
@@ -190,7 +196,7 @@ def issue_access(db, username, refresh_token):
     return {"token": access_token, "profile": current_local(db, access_token)}
 
 
-def start_local_session(db, username, renewable):
+def start_local_session(db, username, renewable, ad_sid=None):
     """Issue a session after the login provider has verified identity and MFA policy.
 
     The provider must hold and validate the enabled local account row in this
@@ -204,7 +210,9 @@ def start_local_session(db, username, renewable):
         "INSERT INTO local_sessions VALUES (%s,%s,clock_timestamp()+%s)",
         (token_hash(token), username, lifetime),
     )
-    write_audit(db, username, "login", username, "allowed")
+    if ad_sid:
+        db.execute("INSERT INTO local_ad_mfa_sessions VALUES (%s,%s)", (token_hash(token), ad_sid))
+    write_audit(db, username, "login", username, "ad_mfa" if ad_sid else "allowed")
     if renewable:
         return {**issue_access(db, username, token), "refresh_token": token}
     return {"token": token, "profile": current_local(db, token)}
@@ -228,7 +236,7 @@ def limit_attempt(db, username):
     db.commit()
 
 
-def install_routes(app, get_db, bearer, launch_identity):
+def install_routes(app, get_db, bearer, launch_identity, unattended=False):
     Db = Annotated[psycopg.Connection, Depends(get_db)]
     Cred = Annotated[HTTPAuthorizationCredentials, Depends(bearer)]
 
@@ -276,6 +284,23 @@ def install_routes(app, get_db, bearer, launch_identity):
             if valid:
                 return start_local_session(db, payload.username, renewable)
         write_audit(db, payload.username, "login", payload.username, "denied")
+        db.commit()
+        raise HTTPException(401, "Invalid credentials")
+
+    @app.post("/v2/auth/ad/session")
+    def ad_session(payload: Login, db: Db):
+        limit_attempt(db, payload.username)
+        user = db.execute(
+            """SELECT a.*,m.sid FROM local_accounts a JOIN local_ad_identities m USING(username)
+               WHERE a.username=%s AND a.enabled AND a.role='admin' FOR UPDATE OF a,m""",
+            (payload.username,),
+        ).fetchone()
+        code = payload.code.get_secret_value() if payload.code else None
+        if (user and consume_totp(db, user, code) and
+                verify_ad(user["sid"], payload.password.get_secret_value())):
+            return start_local_session(db, payload.username, renewable=True, ad_sid=user["sid"])
+        db.rollback()
+        write_audit(db, payload.username, "ad_login", payload.username, "denied")
         db.commit()
         raise HTTPException(401, "Invalid credentials")
 
@@ -616,21 +641,26 @@ def install_routes(app, get_db, bearer, launch_identity):
             raise HTTPException(404, "Device unavailable")
         return row
 
-    def connection_policy(db, user, device_id):
+    def connection_policy(db, user, device_id, session_hash):
         return db.execute(
             """SELECT COALESCE(p.attended, true) AS attended,
-                      false AS unattended
+                      (%(unattended)s AND COALESCE(p.unattended_until > clock_timestamp(),false)
+                       AND EXISTS (
+                         SELECT 1 FROM local_ad_mfa_sessions s JOIN local_ad_identities m ON m.sid=s.sid
+                         WHERE s.token_hash=%(session)s AND m.username=g.username
+                       )) AS unattended
                FROM local_device_grants g JOIN devices d ON d.id=g.device_id
                LEFT JOIN corporate_access_policy p ON p.device_id=d.id
                WHERE g.username=%(username)s AND d.id=%(device)s AND d.enabled AND d.windows_enrollment
                  AND d.agent_hash IS NOT NULL AND d.last_heartbeat > now()-interval '2 minutes'""",
-            {"username": user["username"], "device": device_id},
+            {"username": user["username"], "device": device_id,
+             "unattended": unattended, "session": session_hash},
         ).fetchone() or {"attended": False, "unattended": False}
 
     @app.get("/v2/devices/{device_id}/connection-options")
-    def options(device_id: UUID, db: Db, user: Annotated[dict, Depends(admin)]):
-        policy = connection_policy(db, user, device_id)
-        launch = launch_identity(db, device_id) if policy["attended"] else None
+    def options(device_id: UUID, db: Db, cred: Cred, user: Annotated[dict, Depends(admin)]):
+        policy = connection_policy(db, user, device_id, local_session_hash(cred.credentials))
+        launch = launch_identity(db, device_id) if any(policy.values()) else None
         return {
             "attended": {"eligible": policy["attended"], "available": bool(launch and policy["attended"])},
             "unattended": {"eligible": policy["unattended"], "available": bool(launch and policy["unattended"])},
@@ -649,25 +679,51 @@ def install_routes(app, get_db, bearer, launch_identity):
             write_audit(db, user["username"], "set_corporate_policy", device_id, "unmanaged_denied")
             db.commit()
             raise HTTPException(403, "Managed device required")
+        expiry = payload.unattended_until
+        if expiry is not None and (
+            not unattended or expiry.utcoffset() is None
+            or not datetime.now(timezone.utc) < expiry <= datetime.now(timezone.utc) + timedelta(days=30)
+        ):
+            raise HTTPException(422, "Unattended policy requires a future expiry within 30 days")
         db.execute(
             """INSERT INTO corporate_access_policy (device_id,attended,unattended_until) VALUES (%s,%s,%s)
                ON CONFLICT(device_id) DO UPDATE SET attended=excluded.attended,
                    unattended_until=excluded.unattended_until,updated_at=clock_timestamp()""",
-            (device_id, payload.attended, None),
+            (device_id, payload.attended, expiry),
         )
         write_audit(db, user["username"], "set_corporate_policy", device_id,
-                    f"attended:{payload.attended}")
+                    f"attended:{payload.attended},unattended_until:{expiry}")
         return {"policy_stored": True, "endpoint_ready": False}
 
-    @app.post("/v2/devices/{device_id}/connection", status_code=501)
-    def connect(device_id: UUID, db: Db, user: Annotated[dict, Depends(admin)],
+    LaunchCredentials = Annotated[HTTPAuthorizationCredentials | None, Depends(HTTPBearer(auto_error=False))]
+
+    @app.post("/v2/devices/{device_id}/connection", responses={501: {"description": "Endpoint integration unavailable"}})
+    def connect(device_id: UUID, db: Db, cred: LaunchCredentials,
                 mode: Literal["consent", "unattended"] = "consent"):
-        policy = connection_policy(db, user, device_id)
+        try:
+            if cred is None:
+                raise HTTPException(401, "Invalid session")
+            user = current_local(db, cred.credentials)
+        except HTTPException:
+            write_audit(db, "unverified", f"connection_{mode}", device_id, "operator_session_denied")
+            db.commit()
+            raise
+        if user["role"] != "admin":
+            write_audit(db, user["username"], f"connection_{mode}", device_id, "role_denied")
+            db.commit()
+            raise HTTPException(403, "Administrator required")
+        policy = connection_policy(db, user, device_id, local_session_hash(cred.credentials))
+        if mode == "unattended" and policy["unattended"]:
+            launch = launch_identity(db, device_id)
+            if launch:
+                write_audit(db, user["username"], "connection_unattended", device_id, "launch_allowed")
+                db.commit()
+                return JSONResponse(launch)
         eligible = policy["attended"] if mode == "consent" else policy["unattended"]
         write_audit(db, user["username"], f"connection_{mode}", device_id,
                     "endpoint_integration_required" if eligible else "denied")
         db.commit()
-        if not eligible:
+        if not eligible or mode == "unattended":
             raise HTTPException(403, "Device connection denied")
         raise HTTPException(501, "Endpoint enforcement is not configured")
 

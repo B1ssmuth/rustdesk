@@ -70,6 +70,8 @@ pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 const CORPORATE_INPUT_ACTIVE: u8 = 1;
 #[cfg(windows)]
 const CORPORATE_INPUT_CLOSED: u8 = 2;
+#[cfg(windows)]
+const CORPORATE_INPUT_UNATTENDED: u8 = 3;
 
 lazy_static::lazy_static! {
     static ref LOGIN_FAILURES: [Arc::<Mutex<HashMap<String, (i32, i32, i32)>>>; 2] = Default::default();
@@ -227,6 +229,7 @@ pub struct Connection {
     corporate_channel_binding: Option<super::corporate_grant::Transport>,
     corporate_attempt: Option<super::corporate_grant::Attempt>,
     corporate_grant_id: Option<String>,
+    corporate_active: Option<Arc<corporate_grant::ActiveGrant>>,
     #[cfg(windows)]
     corporate_input: Arc<std::sync::atomic::AtomicU8>,
     ordinary_login_seen: bool,
@@ -420,6 +423,7 @@ impl Connection {
             corporate_channel_binding,
             corporate_attempt: None,
             corporate_grant_id: None,
+            corporate_active: None,
             #[cfg(windows)]
             corporate_input: Arc::default(),
             ordinary_login_seen: false,
@@ -580,11 +584,15 @@ impl Connection {
             (_tx_clip, rx_clip) = mpsc::unbounded_channel::<i32>();
         }
 
+        let mut corporate_status: Option<tokio::task::JoinHandle<Result<(), CorporateDenial>>> = None;
         loop {
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
 
                 Some(data) = rx_from_cm.recv() => {
+                    if conn.corporate_active.is_some() && matches!(&data, ipc::Data::CmErr(_)) {
+                        continue;
+                    }
                     if conn.corporate_grant_id.is_some()
                         && !matches!(&data, ipc::Data::Close | ipc::Data::CmErr(_))
                         && !matches!(&data, ipc::Data::SwitchPermission { name, enabled: false } if name == "keyboard")
@@ -933,7 +941,31 @@ impl Connection {
                         break;
                     }
                 },
+                status = async {
+                    match corporate_status.as_mut() {
+                        Some(task) => task.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    corporate_status = None;
+                    if !matches!(status, Ok(Ok(()))) {
+                        conn.on_close("corporate authorization revoked or unavailable", false).await;
+                        conn.send_close_reason_no_retry("Corporate authorization revoked or unavailable").await;
+                        break;
+                    }
+                },
                 _ = second_timer.tick() => {
+                    if corporate_status.is_none() {
+                        if let (Some(grant), Some(transport)) =
+                            (conn.corporate_active.clone(), conn.corporate_channel_binding.clone())
+                        {
+                            corporate_status = Some(tokio::spawn(async move {
+                                timeout(2_000, grant.check(&transport, "status"))
+                                    .await
+                                    .unwrap_or(Err(CorporateDenial::EndpointRedemptionUnavailable))
+                            }));
+                        }
+                    }
                     #[cfg(windows)]
                     conn.portable_check();
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
@@ -985,6 +1017,12 @@ impl Connection {
             }
         }
 
+        if let Some(task) = corporate_status {
+            task.abort();
+        }
+        if conn.corporate_grant_id.is_some() && !conn.closed {
+            conn.on_close("corporate connection ended", false).await;
+        }
         #[cfg(feature = "unix-file-copy-paste")]
         {
             conn.try_empty_file_clipboard();
@@ -1043,6 +1081,12 @@ impl Connection {
             match corporate_input.load(Ordering::Acquire) {
                 CORPORATE_INPUT_CLOSED => break,
                 CORPORATE_INPUT_ACTIVE if !crate::platform::restrict_corporate_input() => break,
+                CORPORATE_INPUT_UNATTENDED if !crate::platform::select_corporate_service_desktop() => {
+                    if matches!(input, Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) {
+                        break;
+                    }
+                    continue;
+                }
                 _ => {}
             }
             match input {
@@ -1624,7 +1668,10 @@ impl Connection {
         #[allow(unused_mut)]
         let mut sas_enabled = false;
         #[cfg(windows)]
-        if crate::platform::is_root() && self.corporate_grant_id.is_none() {
+        if crate::platform::is_root()
+            && (self.corporate_grant_id.is_none()
+                || self.corporate_active.is_some() && crate::platform::corporate_sas_allowed())
+        {
             sas_enabled = true;
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2258,6 +2305,20 @@ impl Connection {
         if self.corporate_grant_id.is_some() &&
             (!self.corporate_desktop_available() || !corporate_desktop_message(&msg)) {
             return false;
+        }
+        #[cfg(windows)]
+        if self.corporate_grant_id.is_some()
+            && matches!(&msg.union, Some(message::Union::KeyEvent(key))
+                if crate::is_control_key(key, &ControlKey::CtrlAltDel))
+        {
+            if self.corporate_active.is_some() && self.peer_keyboard_enabled()
+                && crate::platform::corporate_sas_allowed()
+            {
+                if let Ok(mut service) = ipc::connect(1000, crate::POSTFIX_SERVICE).await {
+                    let _ = timeout(1000, service.send(&ipc::Data::CorporateSas)).await;
+                }
+            }
+            return true;
         }
         if let Some(denial) = self.process_corporate(&msg).await {
             log::warn!("Corporate access rejected on connection {}: {:?}", self.inner.id(), denial);
@@ -3372,18 +3433,26 @@ impl Connection {
     fn corporate_desktop_available(&self) -> bool {
         #[cfg(windows)]
         if self.corporate_grant_id.is_some() {
-            return crate::platform::corporate_user_desktop();
+            return if self.corporate_active.is_some() {
+                crate::platform::corporate_service_desktop()
+            } else {
+                crate::platform::corporate_user_desktop()
+            };
         }
         true
     }
 
     async fn admit_corporate(&mut self, admission: corporate_grant::Admission) -> bool {
         #[cfg(windows)]
-        if !admission.console.still_current() {
+        if admission.console.as_ref().is_some_and(|session| !session.still_current()) {
             return false;
         }
         self.lr.my_id = format!("corporate:{}", admission.grant_id);
         self.corporate_grant_id = Some(admission.grant_id);
+        self.corporate_active = admission.unattended.map(Arc::new);
+        if self.corporate_active.is_some() {
+            self.stream.set_send_timeout(1_500);
+        }
         if !self.corporate_desktop_available() {
             return false;
         }
@@ -3395,7 +3464,10 @@ impl Connection {
         self.recording = false;
         self.block_input = false;
         #[cfg(windows)]
-        self.corporate_input.store(CORPORATE_INPUT_ACTIVE, Ordering::Release);
+        self.corporate_input.store(
+            if self.corporate_active.is_some() { CORPORATE_INPUT_UNATTENDED } else { CORPORATE_INPUT_ACTIVE },
+            Ordering::Release,
+        );
         for permission in [Permission::Clipboard, Permission::Audio, Permission::File,
             Permission::Restart, Permission::Recording, Permission::BlockInput] {
             self.send_permission(permission, false).await;
@@ -3406,6 +3478,8 @@ impl Connection {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.try_start_cm_ipc();
         self.try_start_cm(self.lr.my_id.clone(), self.lr.my_name.clone(), true);
+        log::info!("Corporate session admitted on connection {} (grant {})",
+            self.inner.id(), self.corporate_grant_id.as_deref().unwrap_or_default());
         self.post_conn_audit(json!({"action": "corporate_admit", "grant_id": self.corporate_grant_id}));
         true
     }
@@ -4309,6 +4383,7 @@ impl Connection {
         if let Some(grant_id) = &self.corporate_grant_id {
             #[cfg(windows)]
             self.corporate_input.store(CORPORATE_INPUT_CLOSED, Ordering::Release);
+            log::info!("Corporate session {grant_id} closed: {reason}");
             self.post_conn_audit(json!({"action": "corporate_close", "grant_id": grant_id, "reason": reason}));
         }
         // If voice A,B -> C, and A,B has voice call
@@ -4929,7 +5004,7 @@ fn verify_corporate_channel<'a>(
     Ok(transport)
 }
 
-fn corporate_desktop_message(msg: &Message) -> bool {
+pub(crate) fn corporate_desktop_message(msg: &Message) -> bool {
     match &msg.union {
         Some(message::Union::MouseEvent(_) | message::Union::KeyEvent(_)
             | message::Union::PointerDeviceEvent(_) | message::Union::TestDelay(_)) => true,

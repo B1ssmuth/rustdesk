@@ -10,7 +10,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from fastapi import Depends, HTTPException, Response
-from fastapi.security import HTTPAuthorizationCredentials
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
 from pydantic import BaseModel, ConfigDict, Field
 import psycopg
@@ -23,7 +23,7 @@ AUDIENCE = "yesdesk-corporate-endpoint"
 TOKEN_TYPE = "yesdesk-session-grant+jwt"
 LIFETIME = 30
 HEX_32 = r"^[0-9a-f]{64}$"
-Mode = Literal["consent"]
+Mode = Literal["consent", "unattended"]
 
 
 class EndpointProof(BaseModel):
@@ -90,27 +90,32 @@ def verify_proof(key, purpose, device_id, proof, grant_hash=""):
     return True
 
 
-def session_entitlement(db, username, device_id, session_hash, agent_hash):
-    # Device lock protects the policy from concurrent edits. Other joined locks
-    # serialize revocation of the account, session, or individual grant.
+def session_entitlement(db, username, device_id, session_hash, agent_hash, mode):
+    # Recheck the account, session, device grant, enrollment and server policy.
     return db.execute(
-        """SELECT floor(extract(epoch FROM s.expires_at))::bigint AS session_end
+        """SELECT floor(extract(epoch FROM s.expires_at))::bigint AS session_end,
+                  floor(extract(epoch FROM p.unattended_until))::bigint AS policy_end,
+                  d.yesdesk_id
            FROM local_accounts a JOIN local_sessions s USING(username)
            JOIN local_device_grants g USING(username) JOIN devices d ON d.id=g.device_id
            LEFT JOIN corporate_access_policy p ON p.device_id=d.id
-           WHERE a.username=%s AND d.id=%s AND s.token_hash=%s AND a.enabled
-             AND s.expires_at>clock_timestamp() AND a.role IN ('admin','support')
-             AND d.enabled AND d.windows_enrollment AND d.agent_hash=%s
+           WHERE a.username=%(username)s AND d.id=%(device)s AND s.token_hash=%(session)s
+             AND a.enabled AND s.expires_at>clock_timestamp()
+             AND d.enabled AND d.windows_enrollment AND d.agent_hash=%(agent)s
              AND d.last_heartbeat>clock_timestamp()-interval '2 minutes'
-             AND COALESCE(p.attended,true)
+             AND CASE WHEN %(mode)s='consent' THEN a.role IN ('admin','support') AND COALESCE(p.attended,true)
+                 ELSE a.role='admin' AND p.unattended_until>clock_timestamp() AND EXISTS (
+                   SELECT 1 FROM local_ad_mfa_sessions m JOIN local_ad_identities i ON i.sid=m.sid
+                   WHERE m.token_hash=s.token_hash AND i.username=a.username
+                 ) END
            FOR SHARE OF a,s,g,d""",
-        (username, device_id, session_hash, agent_hash),
+        dict(username=username, device=device_id, session=session_hash, agent=agent_hash, mode=mode),
     ).fetchone()
 
 
-def install_grant_routes(app, get_db, bearer, signer, pilot_device=None):
+def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=False):
     Db = Annotated[psycopg.Connection, Depends(get_db)]
-    Cred = Annotated[HTTPAuthorizationCredentials, Depends(bearer)]
+    Cred = Annotated[HTTPAuthorizationCredentials | None, Depends(HTTPBearer(auto_error=False))]
     verifier = signer.public_key()
 
     def deny(db, operator, action, target, reason, status=403):
@@ -121,9 +126,16 @@ def install_grant_routes(app, get_db, bearer, signer, pilot_device=None):
     @app.post("/v2/devices/{device_id}/session-grants", status_code=201)
     def issue(device_id: UUID, proof: EndpointProof, db: Db, cred: Cred):
         db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
-        user = current_local(db, cred.credentials)
-        operator = user["username"]
         action = "session_grant_issue"
+        try:
+            if cred is None:
+                raise HTTPException(401, "Invalid session")
+            user = current_local(db, cred.credentials)
+        except HTTPException as error:
+            deny(db, "unverified", action, device_id, "operator_session_denied", error.status_code)
+        operator = user["username"]
+        if proof.mode == "unattended" and not unattended:
+            deny(db, operator, action, device_id, "unattended_disabled")
         if operator != proof.operator:
             deny(db, operator, action, device_id, "operator_mismatch")
         if pilot_device is not None and device_id != pilot_device:
@@ -132,11 +144,13 @@ def install_grant_routes(app, get_db, bearer, signer, pilot_device=None):
         if not verify_proof(enrolled, "issue", device_id, proof):
             deny(db, operator, action, device_id, "endpoint_proof_denied")
         session_hash = local_session_hash(cred.credentials)
-        rights = session_entitlement(db, operator, device_id, session_hash, enrolled["agent_hash"])
+        rights = session_entitlement(db, operator, device_id, session_hash, enrolled["agent_hash"], proof.mode)
         if not rights:
             deny(db, operator, action, device_id, "entitlement_denied")
         now = int(time.time())
         expiry = min(now + LIFETIME, proof.timestamp + LIFETIME, rights["session_end"], user["expires_at"])
+        if proof.mode == "unattended":
+            expiry = min(expiry, rights["policy_end"])
         if expiry <= now:
             deny(db, operator, action, device_id, "expired_context")
         grant_id = uuid4()
@@ -147,13 +161,15 @@ def install_grant_routes(app, get_db, bearer, signer, pilot_device=None):
             "endpoint_key": endpoint,
             "iss": ISSUER, "aud": AUDIENCE, "jti": str(grant_id), "iat": now, "exp": expiry,
         }
+        if proof.mode == "unattended":
+            claims["yesdesk_id"] = rights["yesdesk_id"]
         grant = jwt.encode(claims, signer, algorithm="EdDSA", headers={"typ": TOKEN_TYPE})
         row = db.execute(
             """INSERT INTO corporate_session_grants
-                 (id,username,device_id,session_hash,connection_id,handshake,token_hash,expires_at)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id""",
+                 (id,username,device_id,session_hash,connection_id,handshake,token_hash,expires_at,mode)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id""",
             (grant_id, operator, device_id, session_hash, proof.connection_id,
-             proof.handshake, token_hash(grant), expiry),
+             proof.handshake, token_hash(grant), expiry, proof.mode),
         ).fetchone()
         if not row:
             deny(db, operator, action, device_id, "connection_already_issued", 409)
@@ -161,14 +177,17 @@ def install_grant_routes(app, get_db, bearer, signer, pilot_device=None):
         db.commit()
         return {"grant": grant}
 
-    @app.post("/v2/devices/{device_id}/session-grants/redeem", status_code=204, response_class=Response)
-    def redeem(device_id: UUID, proof: Redemption, db: Db):
-        action = "session_grant_redeem"
+    def validate(device_id, proof, db, purpose):
+        action = f"session_grant_{purpose}"
+        active = purpose != "redeem"
+        if proof.mode == "unattended" and not unattended:
+            deny(db, "unverified", action, device_id, "unattended_disabled")
         context = claims_context(device_id, proof)
         try:
             decoded = jwt.decode_complete(
                 proof.grant, verifier, algorithms=["EdDSA"], issuer=ISSUER, audience=AUDIENCE,
-                options={"require": [*context, "endpoint", "endpoint_key", "iss", "aud", "jti", "iat", "exp"]},
+                options={"require": [*context, "endpoint", "endpoint_key", "iss", "aud", "jti", "iat", "exp"],
+                         "verify_exp": not active},
             )
             claims = decoded["payload"]
             grant_id = UUID(claims["jti"])
@@ -185,17 +204,25 @@ def install_grant_routes(app, get_db, bearer, signer, pilot_device=None):
         db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
         row = db.execute("SELECT * FROM corporate_session_grants WHERE id=%s FOR UPDATE", (grant_id,)).fetchone()
         digest = token_hash(proof.grant)
-        if (not row or row["certificate_fingerprint"] is not None or row["revoked_at"] or row["consumed_at"] or
+        if (not row or row["certificate_fingerprint"] is not None or row["revoked_at"] or
+                bool(row["consumed_at"]) != active or row["mode"] != proof.mode or
                 not hmac.compare_digest(row["token_hash"], digest)):
             deny(db, claims["sub"], action, grant_id, "grant_unavailable")
         enrolled = endpoint_key(db, device_id)
-        if (not verify_proof(enrolled, "redeem", device_id, proof, digest) or
+        if (not verify_proof(enrolled, purpose, device_id, proof, digest) or
                 not hmac.compare_digest(bytes(enrolled["public_key"]).hex(), claims["endpoint_key"]) or
                 claims["endpoint"] != token_hash(claims["endpoint_key"])):
             deny(db, claims["sub"], action, grant_id, "endpoint_proof_denied")
-        if not session_entitlement(db, row["username"], device_id,
-                                   row["session_hash"], enrolled["agent_hash"]):
+        rights = session_entitlement(db, row["username"], device_id, row["session_hash"],
+                                     enrolled["agent_hash"], proof.mode)
+        if not rights or (proof.mode == "unattended" and claims.get("yesdesk_id") != rights["yesdesk_id"]):
             deny(db, claims["sub"], action, grant_id, "entitlement_revoked")
+        return claims, grant_id
+
+    @app.post("/v2/devices/{device_id}/session-grants/redeem", status_code=204, response_class=Response)
+    def redeem(device_id: UUID, proof: Redemption, db: Db):
+        claims, grant_id = validate(device_id, proof, db, "redeem")
+        action = "session_grant_redeem"
         consumed = db.execute(
             """UPDATE corporate_session_grants SET consumed_at=clock_timestamp()
                WHERE id=%s AND consumed_at IS NULL AND revoked_at IS NULL
@@ -208,14 +235,30 @@ def install_grant_routes(app, get_db, bearer, signer, pilot_device=None):
         db.commit()
         return Response(status_code=204)
 
+    @app.post("/v2/devices/{device_id}/session-grants/status", status_code=204, response_class=Response)
+    def status(device_id: UUID, proof: Redemption, db: Db):
+        if proof.mode != "unattended":
+            deny(db, "unverified", "session_grant_status", device_id, "mode_denied")
+        validate(device_id, proof, db, "status")
+        return Response(status_code=204)
+
     @app.delete("/v2/session-grants/{grant_id}", status_code=204, response_class=Response)
     def revoke(grant_id: UUID, db: Db, cred: Cred):
         db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
-        operator = current_local(db, cred.credentials)["username"]
+        try:
+            if cred is None:
+                raise HTTPException(401, "Invalid session")
+            user = current_local(db, cred.credentials)
+        except HTTPException as error:
+            deny(db, "unverified", "session_grant_revoke", grant_id, "operator_session_denied", error.status_code)
+        operator = user["username"]
+        emergency_admin = user["role"] == "admin" and user.get("ad_mfa", False)
         row = db.execute(
             """UPDATE corporate_session_grants SET revoked_at=clock_timestamp()
-               WHERE id=%s AND username=%s AND revoked_at IS NULL AND consumed_at IS NULL RETURNING id""",
-            (grant_id, operator),
+               WHERE id=%s AND revoked_at IS NULL
+                 AND (username=%s OR (%s AND mode='unattended'))
+                 AND (consumed_at IS NULL OR mode='unattended') RETURNING id""",
+            (grant_id, operator, emergency_admin),
         ).fetchone()
         if not row:
             deny(db, operator, "session_grant_revoke", grant_id, "grant_unavailable", 404)

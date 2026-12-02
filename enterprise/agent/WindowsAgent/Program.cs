@@ -20,7 +20,7 @@ ServiceBase.Run(new AgentService());
 
 sealed class AgentService : ServiceBase
 {
-    internal const string Version = "1.0.4";
+    internal const string Version = "1.0.5";
     private static readonly string Root = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "YESDeskAgent");
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -99,6 +99,7 @@ sealed class AgentService : ServiceBase
                 using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(stop.Token));
                 if (body.RootElement.GetProperty("status").GetString() != "ok")
                     throw new InvalidDataException();
+                await SyncCorporateIdentityAsync(client, config, guid, token, stop.Token);
                 WriteDeploymentStatus("inventory_accepted", (int)response.StatusCode);
                 if (reportedFailure) WriteStatus("Inventory reporting recovered.");
                 reportedFailure = false;
@@ -127,6 +128,38 @@ sealed class AgentService : ServiceBase
                     await changed.WaitAsync(TimeSpan.FromSeconds(delay), stop.Token);
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
+        }
+    }
+
+    private static async Task SyncCorporateIdentityAsync(HttpClient client, Config config,
+        Guid guid, string token, CancellationToken cancel)
+    {
+        using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using var policy = machine.OpenSubKey(@"SOFTWARE\YES Apart\YES Desk\CorporateSession", writable: true);
+        if (policy is null || policy.GetValue("AllowUnattended") is not 1) return;
+        try
+        {
+            var (id, key) = await AutoEnrollment.ReadTransportAsync(cancel);
+            using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint(config, "corporate-identity"));
+            request.Headers.Authorization = new("Bearer", token);
+            request.Content = JsonContent.Create(new { MachineGuid = guid, YesdeskId = id, EndpointKey = key }, options: Json);
+            using var response = await client.SendAsync(request, cancel);
+            response.EnsureSuccessStatusCode();
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(cancel));
+            var signingKey = body.RootElement.GetProperty("management_signing_key").GetString();
+            if (signingKey?.Length != 64 || signingKey.Any(c => !char.IsAsciiHexDigitLower(c)))
+                throw new InvalidDataException();
+            policy.SetValue("DeviceId", guid.ToString());
+            policy.SetValue("ManagementUrl", config.Api);
+            policy.SetValue("ManagementSigningKey", signingKey);
+        }
+        catch (Exception error) when (error is EnrollmentFailure or HttpRequestException or
+                                      JsonException or InvalidDataException or KeyNotFoundException ||
+                                      error is OperationCanceledException && !cancel.IsCancellationRequested)
+        {
+            // Inventory and enrollment continue if the corporate service is disabled.
+            // Every corporate connection still needs a fresh grant from Management.
+            WriteStatus($"Corporate identity refresh failed ({error.GetType().Name}).");
         }
     }
 

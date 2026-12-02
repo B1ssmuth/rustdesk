@@ -189,10 +189,9 @@ class PostgresTests(unittest.TestCase):
                 ("handshake", "f" * 64),
             ):
                 with self.subTest(field=field):
-                    expected = 422 if field == "mode" else 403
-                    self.assertEqual(redeem({**context, field: value}, grant).status_code, expected)
+                    self.assertEqual(redeem({**context, field: value}, grant).status_code, 403)
             self.assertEqual(client.post(path, headers=auth, json=make_proof(
-                "issue", device, {**context, "mode": "unattended"})).status_code, 422)
+                "issue", device, {**context, "mode": "unattended"})).status_code, 403)
             self.assertEqual(redeem(context, grant, uuid4()).status_code, 403)
             wrong_proof = {**make_proof("redeem", device, context, grant), "signature": "0" * 128, "grant": grant}
             self.assertEqual(client.post(path + "/redeem", json=wrong_proof).status_code, 403)
@@ -566,6 +565,117 @@ class PostgresTests(unittest.TestCase):
                                          (machine,)).fetchone())
         self.assertEqual(client.post("/v2/agents/inventory", headers=headers, json=data).status_code, 403)
         self.assertEqual(client.post("/v2/agents/enroll", json=enrollment).status_code, 401)
+
+    def test_unattended_requires_ad_mfa_bound_agent_and_live_entitlement(self):
+        signer, host = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+        cli = TestClient(create_app(None, None, None, {}, enrolled_agents=True,
+                                    corporate_signer=signer, unattended=True))
+        username = "ad-grant-test"
+        secret = b"unattended-test-totp"
+        mfa = Fernet(Fernet.generate_key())
+        agent_token = "A" * 43
+        device = self.device
+        with psycopg.connect(database_url(), row_factory=dict_row) as db:
+            db.execute("DELETE FROM local_accounts WHERE username=%s", (username,))
+            db.execute("INSERT INTO local_accounts (username,display_name,role,password_hash,totp_secret) "
+                       "VALUES (%s,'AD Tester','admin','unusable',%s)", (username, mfa.encrypt(secret)))
+            db.execute("INSERT INTO local_ad_identities VALUES (%s,%s)", (username, ADMIN))
+            db.execute("INSERT INTO local_device_grants VALUES (%s,%s)", (username, device))
+            db.execute("UPDATE devices SET windows_enrollment=true,agent_hash=%s,last_heartbeat=now() WHERE id=%s",
+                       (token_hash(agent_token), device))
+            local = start_local_session(db, username, renewable=True)["token"]
+        path = f"/v2/devices/{device}"
+        grant_path = path + "/session-grants"
+        local_auth = {"Authorization": f"Bearer {local}"}
+        payload = dict(username=username, password="synthetic AD password", code=totp_code(secret, int(time.time()) // 30))
+        login_url = "/v2/auth/ad/session"
+        with patch("local_auth.key", return_value=mfa), patch("local_auth.verify_ad") as ldap:
+            ldap.return_value = False
+            self.assertEqual(cli.post(login_url, json=payload).status_code, 401)
+            ldap.return_value = True
+            response = cli.post(login_url, json=payload)
+            ldap.assert_called_with(ADMIN, payload["password"])
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(cli.post(login_url, json=payload).status_code, 401)
+        ad = response.json()
+        self.assertTrue(ad["profile"]["ad_mfa"])
+        auth = {"Authorization": "Bearer " + ad["token"]}
+        self.assertTrue(cli.post("/v2/auth/refresh", headers={
+            "Authorization": "Bearer " + ad["refresh_token"],
+        }).json()["profile"]["ad_mfa"])
+
+        launch_path = path + "/connection?mode=unattended"
+        self.assertEqual(cli.post(launch_path, headers=auth).status_code, 403)
+        expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+        self.assertEqual(cli.put(path + "/corporate-policy", headers=auth, json={
+            "attended": False, "unattended_until": expires,
+        }).status_code, 200)
+        endpoint = host.public_key().public_bytes_raw().hex()
+        transport = {"machine_guid": device, "yesdesk_id": "12345678", "endpoint_key": endpoint}
+        transport_path = "/v2/agents/corporate-identity"
+        self.assertEqual(cli.post(transport_path, json=transport, headers=local_auth).status_code, 403)
+        agent = {"Authorization": "Bearer " + agent_token}
+        self.assertEqual(cli.post(transport_path, json={**transport, "yesdesk_id": "98765432"},
+                                  headers=agent).status_code, 403)
+        self.assertEqual(cli.post(transport_path, json=transport, headers=agent).json(),
+                         {"management_signing_key": signer.public_key().public_bytes_raw().hex()})
+        self.assertEqual(cli.post(transport_path, json={**transport, "endpoint_key": "2a" * 32},
+                                  headers=agent).status_code, 403)
+        self.assertEqual(cli.post(launch_path, headers=local_auth).status_code, 403)
+        self.assertEqual(cli.post(launch_path, headers=auth).json(),
+                         {"device_id": device, "yesdesk_id": "12345678", "endpoint_key": endpoint})
+
+        def context():
+            connection = uuid4()
+            return dict(operator=username, mode="unattended", connection_id=str(connection),
+                        handshake=connection.hex + uuid4().hex)
+
+        def proof(purpose, binding, grant=None):
+            timestamp = int(time.time())
+            digest = token_hash(grant) if grant else ""
+            message = "\n".join(("YES Desk endpoint proof v1", purpose, device, username,
+                                   binding["mode"], binding["connection_id"], binding["handshake"],
+                                   str(timestamp), digest))
+            signed = {**binding, "timestamp": timestamp, "signature": host.sign(message.encode()).hex()}
+            return {**signed, "grant": grant} if grant else signed
+
+        binding = context()
+        self.assertEqual(cli.post(grant_path, headers=local_auth, json=proof("issue", binding)).status_code, 403)
+
+        def issue_and_redeem(binding):
+            result = cli.post(grant_path, headers=auth, json=proof("issue", binding))
+            self.assertEqual(result.status_code, 201, result.text)
+            grant = result.json()["grant"]
+            claims = jwt.decode(grant, signer.public_key(), algorithms=["EdDSA"],
+                                audience="yesdesk-corporate-endpoint")
+            self.assertEqual(claims["yesdesk_id"], "12345678")
+            self.assertLessEqual(claims["exp"] - claims["iat"], 30)
+            redeem, status = proof("redeem", binding, grant), proof("status", binding, grant)
+            self.assertEqual(cli.post(grant_path + "/status", json=status).status_code, 403)
+            self.assertEqual(cli.post(grant_path + "/redeem", json=redeem).status_code, 204)
+            self.assertEqual(cli.post(grant_path + "/redeem", json=redeem).status_code, 403)
+            self.assertEqual(cli.post(grant_path + "/status", json=redeem).status_code, 403)
+            self.assertEqual(cli.post(grant_path + "/status", json=status).status_code, 204)
+            return claims["jti"], status
+
+        grant_id, status = issue_and_redeem(binding)
+        self.assertEqual(cli.delete(f"/v2/session-grants/{grant_id}", headers=auth).status_code, 204)
+        self.assertEqual(cli.post(grant_path + "/status", json=status).status_code, 403)
+        _, status = issue_and_redeem(context())
+        with psycopg.connect(database_url()) as db:
+            db.execute("UPDATE local_accounts SET role='support' WHERE username=%s", (username,))
+        self.assertEqual(cli.post(grant_path + "/status", json=status).status_code, 403)
+        with psycopg.connect(database_url()) as db:
+            db.execute("UPDATE local_accounts SET role='admin' WHERE username=%s", (username,))
+
+        _, status = issue_and_redeem(context())
+        self.assertEqual(cli.post("/v2/auth/logout", headers=auth).status_code, 200)
+        self.assertEqual(cli.post(grant_path + "/status", json=status).status_code, 403)
+        with psycopg.connect(database_url()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM audit WHERE action='session_grant_redeem' "
+                                        "AND outcome='consumed'").fetchone(), (3,))
+            self.assertEqual(db.execute("SELECT count(*) FROM audit WHERE action='session_grant_status' "
+                                        "AND outcome='entitlement_revoked'").fetchone(), (2,))
 
     def test_lab_grants_are_bound_single_use_expiring_and_revocable(self):
         enrollment = self.client.post("/v1/agents/enroll", json={

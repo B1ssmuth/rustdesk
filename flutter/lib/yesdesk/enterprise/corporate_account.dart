@@ -20,6 +20,7 @@ class _CorporateAccountState extends State<CorporateAccount> {
 
   String? _loginError;
   bool _logoutFailed = false;
+  bool _activeDirectory = false;
   final _username = TextEditingController();
   final _password = TextEditingController();
   final _code = TextEditingController();
@@ -84,13 +85,14 @@ class _CorporateAccountState extends State<CorporateAccount> {
           t('Enter your login and password.', 'Введите логин и пароль.'));
       return;
     }
-    if (_code.text.isNotEmpty && _code.text.length != 6) {
+    if ((_activeDirectory || _code.text.isNotEmpty) && _code.text.length != 6) {
       setState(() => _loginError =
           t('Enter all six TOTP digits.', 'Введите все шесть цифр TOTP.'));
       return;
     }
     try {
-      await session.signIn(_username.text, _password.text, _code.text);
+      await session.signIn(_username.text, _password.text, _code.text,
+          activeDirectory: _activeDirectory);
     } catch (error) {
       if (mounted) {
         setState(() => _loginError = switch (error) {
@@ -178,6 +180,20 @@ class _CorporateAccountState extends State<CorporateAccount> {
                         onSubmitted: (_) => _signIn(ru),
                         decoration: InputDecoration(
                             labelText: t('TOTP code', 'Код TOTP')),
+                      ),
+                      CheckboxListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(t('Sign in with Active Directory',
+                            'Вход через Active Directory')),
+                        value: _activeDirectory,
+                        onChanged: session.signingIn
+                            ? null
+                            : (value) => setState(() {
+                                  _activeDirectory = value == true;
+                                  _loginError = null;
+                                  _password.clear();
+                                  _code.clear();
+                                }),
                       ),
                       if (_loginError != null)
                         Padding(

@@ -60,11 +60,11 @@ void main() {
     expect(RdpEndpoint.parse('valid', 65536), isNull);
   });
 
-  test('generated file pins certificate checking and opts into CredSSP', () {
+  test('generated file uses the Windows certificate warning mode and opts into CredSSP', () {
     final direct = rdpConnectionFile(_profile());
     final viaGateway = rdpConnectionFile(_profile(gateway: 'gw.example.com'));
     for (final content in [direct, viaGateway]) {
-      expect(content, contains('authentication level:i:1\r\n'));
+      expect(content, contains('authentication level:i:2\r\n'));
       expect(content, contains('enablecredsspsupport:i:1\r\n'));
       expect(content, contains('autoreconnection enabled:i:1\r\n'));
       expect(content, contains('username:s:DOMAIN\\пользователь\r\n'));
@@ -80,6 +80,23 @@ void main() {
     expect(viaGateway, contains('gatewayusagemethod:i:1\r\n'));
     expect(viaGateway, contains('gatewayprofileusagemethod:i:1\r\n'));
     expect(viaGateway, contains('promptcredentialonce:i:0\r\n'));
+  });
+
+  test('certificate identity follows the configured DNS or IP address', () {
+    for (final (host, address) in [
+      ('rdp.example.com', 'rdp.example.com:3389'),
+      ('RDP.example.com.', 'rdp.example.com:3389'),
+      ('192.0.2.10', '192.0.2.10:3389'),
+      ('2001:db8::1', '[2001:db8::1]:3389'),
+    ]) {
+      final profile =
+          RdpProfile(name: 'Test', endpoint: RdpEndpoint.parse(host, 3389)!);
+      final lines = rdpConnectionFile(profile).split('\r\n');
+      expect(lines, contains('full address:s:$address'));
+      expect(lines.where((line) => line.startsWith('authentication level:')),
+          ['authentication level:i:2']);
+      expect(lines, contains('enablecredsspsupport:i:1'));
+    }
   });
 
   test('profile data cannot inject security options or credentials', () {
@@ -147,7 +164,7 @@ void main() {
             bytes[i] | (bytes[i + 1] << 8),
         ]);
         expect(decoded, contains(r'DOMAIN\пользователь'));
-        expect(decoded, contains('authentication level:i:1'));
+        expect(decoded, contains('authentication level:i:2'));
         files.add(file);
         final process = _MstscProcess();
         processes.add(process);
@@ -237,6 +254,6 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
     await tester.pumpAndSettle();
     await waitFor(find.textContaining(
-        'verify the trusted chain and the DNS name for srv.example.com'));
+        'certificate identity for srv.example.com:3389'));
   });
 }

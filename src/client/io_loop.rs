@@ -205,7 +205,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut rx_clip_client_holder = (Arc::new(TokioMutex::new(rx)), None);
                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                 {
-                    if self.handler.is_default() {
+                    if self.handler.is_default() && !corporate {
                         (self.client_conn_id, rx_clip_client_holder.0) =
                             clipboard::get_rx_cliprdr_client(&self.handler.get_id());
                         log::debug!("get cliprdr client for conn_id {}", self.client_conn_id);
@@ -282,6 +282,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                     if matches!(&d, Data::Close) {
                                         break;
                                     }
+                                    continue;
+                                }
+                                if corporate && !matches!(&d, Data::Close)
+                                    && !matches!(&d, Data::Message(msg) if crate::server::corporate_desktop_message(msg))
+                                {
                                     continue;
                                 }
                                 if !self.handle_msg_from_ui(d, &mut peer).await {
@@ -1392,7 +1397,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         self.handler.handle_peer_info(pi);
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
                         self.check_clipboard_file_context();
-                        if self.handler.is_default() {
+                        if self.handler.is_default() && self.handler.lc.read().unwrap().corporate.is_none() {
                             #[cfg(feature = "flutter")]
                             #[cfg(not(target_os = "ios"))]
                             let rx = Client::try_start_clipboard(None);

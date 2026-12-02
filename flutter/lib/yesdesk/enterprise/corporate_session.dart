@@ -81,6 +81,7 @@ class CorporateSession extends ChangeNotifier {
   String get _vaultKey => 'Session ${_base!}';
   bool get isAdmin => profile?['role'] == 'admin';
   bool get canReadDirectory => isAdmin;
+  bool get hasAdMfa => isAdmin && profile?['ad_mfa'] == true;
 
   String? get _validAccess {
     if (_accessExpiry?.isAfter(DateTime.now()) != true) return null;
@@ -122,7 +123,8 @@ class CorporateSession extends ChangeNotifier {
     }
   }
 
-  Future<void> signIn(String username, String password, String code) async {
+  Future<void> signIn(String username, String password, String code,
+      {bool activeDirectory = false}) async {
     if (!configured || signingIn || _validAccess != null) return;
     signingIn = true;
     notifyListeners();
@@ -135,10 +137,11 @@ class CorporateSession extends ChangeNotifier {
       };
       Map<String, dynamic> result;
       try {
-        result = await _request('/v2/auth/session',
+        result = await _request(
+            activeDirectory ? '/v2/auth/ad/session' : '/v2/auth/session',
             method: 'POST', body: credentials) as Map<String, dynamic>;
       } on CorporateApiError catch (error) {
-        if (error.statusCode != 404) rethrow;
+        if (activeDirectory || error.statusCode != 404) rethrow;
         result =
             await _request('/v2/auth/login', method: 'POST', body: credentials)
                 as Map<String, dynamic>;
@@ -355,7 +358,7 @@ class CorporateSession extends ChangeNotifier {
         }
         result.add(chunk);
       }
-      return jsonDecode(utf8.decode(result.takeBytes()));
+      return result.isEmpty ? null : jsonDecode(utf8.decode(result.takeBytes()));
     } finally {
       client.close(force: true);
     }

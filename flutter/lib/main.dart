@@ -44,7 +44,7 @@ Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
   registerYesDeskLicenses();
 
-  debugPrint("launch args: $args");
+  debugPrint("launch mode: ${args.isEmpty ? 'main' : args.first}");
   kBootArgs = List.from(args);
 
   if (!isDesktop) {

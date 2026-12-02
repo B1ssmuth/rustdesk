@@ -10,11 +10,14 @@ typedef OpenSshTab = Future<void> Function(SshProfile profile, bool filesOnly);
 class ConnectionLauncher {
   ConnectionLauncher({
     required this.openRemoteDesktop,
+    this.openUnattended,
     required this.openSshTab,
     required this.rdp,
   });
 
   final OpenRemoteDesktop openRemoteDesktop;
+  final Future<void> Function(String id, String device, String key)?
+      openUnattended;
   final OpenSshTab openSshTab;
   final RdpLauncher rdp;
 

@@ -452,6 +452,14 @@ pub fn core_main() -> Option<Vec<String>> {
                 }
             }
             return None;
+        } else if args[0] == "--yesdesk-service-identity" {
+            #[cfg(windows)]
+            if crate::platform::is_installed() && crate::platform::is_root() {
+                if let Ok(Some(identity)) = crate::ipc::get_config("yesdesk-transport-identity") {
+                    println!("{identity}");
+                }
+            }
+            return None;
         } else if args[0] == "--get-id" {
             println!("{}", crate::ipc::get_id());
             return None;

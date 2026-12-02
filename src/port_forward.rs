@@ -15,7 +15,7 @@ use hbb_common::{
     ResultType, Stream,
 };
 
-fn run_rdp(port: u16) {
+fn run_rdp(port: u16) -> std::io::Result<()> {
     std::process::Command::new("cmdkey")
         .arg("/delete:localhost")
         .output()
@@ -30,7 +30,6 @@ fn run_rdp(port: u16) {
         if !password.is_empty() {
             args.push(format!("/pass:{}", password));
         }
-        println!("{:?}", args);
         std::process::Command::new("cmdkey")
             .args(&args)
             .output()
@@ -38,8 +37,8 @@ fn run_rdp(port: u16) {
     }
     std::process::Command::new("mstsc")
         .arg(format!("/v:localhost:{}", port))
-        .spawn()
-        .ok();
+        .spawn()?;
+    Ok(())
 }
 
 pub async fn listen(
@@ -59,7 +58,9 @@ pub async fn listen(
     log::info!("listening on port {:?}", addr);
     let is_rdp = port == 0;
     if is_rdp {
-        run_rdp(addr.port());
+        run_rdp(addr.port()).map_err(|err| {
+            hbb_common::anyhow::anyhow!("Could not start Windows Remote Desktop: {err}")
+        })?;
     }
     let mut ui_receiver = ui_receiver;
     loop {
@@ -92,8 +93,11 @@ pub async fn listen(
                         break;
                     }
                     Some(Data::NewRDP) => {
-                        println!("receive run_rdp from ui_receiver");
-                        run_rdp(addr.port());
+                        if let Err(err) = run_rdp(addr.port()) {
+                            interface.on_establish_connection_error(format!(
+                                "Could not start Windows Remote Desktop: {err}"
+                            ));
+                        }
                     }
                     _ => {}
                 }
