@@ -145,6 +145,10 @@ try {
     if (!$owned) { throw 'A YES Desk deployment is already running on this computer.' }
     $client = Get-SignedPackage $ClientMsi '1a8ac87b-b936-5aa9-ae11-219b6d3a8b59'
     $agent = Get-SignedPackage $AgentMsi '4250c5db-5e09-44ab-816c-4082bb30deb6'
+    $root = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'YESDeskAgent'
+    if (Test-Path -LiteralPath (Join-Path $root 'agent.token') -PathType Leaf) {
+        & (Join-Path $PSScriptRoot 'Provision-Agent.ps1') -Api $Api -VerifyExisting
+    }
     $clientExe = Join-Path $env:ProgramFiles 'YES Desk\YES_Desk.exe'
     $previousId = ''
     $existingClient = Get-Service -Name 'YES Desk' -ErrorAction SilentlyContinue
@@ -167,8 +171,6 @@ try {
     Start-AutomaticService 'YES Desk'
     $report.client_service = 'Running (Automatic)'
     $report.phase = 'transport_configuration'
-    $apiUrl = $Api.AbsoluteUri.TrimEnd('/')
-    Set-ManagementEndpoint $apiUrl
     $transport = [ordered] @{ 'custom-rendezvous-server' = $IdServer }
     if ($RelayServer) { $transport['relay-server'] = $RelayServer }
     if ($TransportPublicKey) {
@@ -189,6 +191,7 @@ try {
     $deskId = Invoke-InstalledClient $clientExe @('--yesdesk-service-id')
     if ($deskId -cnotmatch '^[A-Za-z0-9_-]{4,32}$') { throw 'The running YES Desk service did not return a valid ID.' }
     if ($previousId -and $deskId -cne $previousId) { throw 'The service ID changed during the upgrade.' }
+    Set-ManagementEndpoint $Api.AbsoluteUri.TrimEnd('/')
     $report.phase = 'domain_identity'
     $report.identity = Get-EnrollmentIdentity $deskId
     if ($IdentityFile) {
@@ -197,7 +200,6 @@ try {
 
     $report.phase = 'agent_msi'
     Install-Package $agent 'YES Desk Agent'
-    $root = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'YESDeskAgent'
     Start-AutomaticService 'YESDeskAgent'
     $report.agent_service = 'Running (Automatic)'
     $registered = Test-Path -LiteralPath (Join-Path $root 'agent.token') -PathType Leaf
