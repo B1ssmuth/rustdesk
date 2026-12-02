@@ -13,13 +13,14 @@ using System.Text.Json;
 
 if (args is ["--version"])
 {
-    Console.WriteLine("YES Desk Windows Agent 1.0.2");
+    Console.WriteLine($"YES Desk Windows Agent {AgentService.Version}");
     return;
 }
 ServiceBase.Run(new AgentService());
 
 sealed class AgentService : ServiceBase
 {
+    internal const string Version = "1.0.3";
     private static readonly string Root = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "YESDeskAgent");
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -56,16 +57,22 @@ sealed class AgentService : ServiceBase
         var reportedFailure = false;
         while (!stop.IsCancellationRequested)
         {
+            var phase = "configuration";
+            var validatedState = false;
             try
             {
                 var config = ReadConfig();
+                validatedState = true;
+                phase = "domain_identity";
                 var guid = Guid.Parse((string)Registry.GetValue(
                     @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Cryptography", "MachineGuid", "")!);
                 var machine = Wmi("SELECT Model,Domain,TotalPhysicalMemory,PartOfDomain FROM Win32_ComputerSystem",
                     "Model", "Domain", "TotalPhysicalMemory", "PartOfDomain");
                 if (!bool.TryParse(machine[3], out var domainJoined) || !domainJoined)
                     throw new InvalidDataException("Inventory requires a domain-joined computer.");
+                phase = "enrollment";
                 var token = await CredentialAsync(client, config, guid, stop.Token);
+                phase = "inventory_collection";
                 var cpu = Wmi("SELECT Name FROM Win32_Processor", "Name");
                 var os = Wmi("SELECT Caption,Version FROM Win32_OperatingSystem", "Caption", "Version");
                 var disks = DriveInfo.GetDrives().Where(d => d.DriveType == DriveType.Fixed && d.IsReady)
@@ -77,7 +84,7 @@ sealed class AgentService : ServiceBase
                     MachineGuid = guid, Hostname = Environment.MachineName, Domain = machine[1],
                     Model = machine[0], RamBytes = long.Parse(machine[2]), Cpu = cpu[0],
                     Os = $"{os[0]} {os[1]}", Disks = disks, Sessions = Wts.Snapshot(),
-                    AgentVersion = "1.0.2",
+                    AgentVersion = Version,
                     Addresses = NetworkInterface.GetAllNetworkInterfaces()
                         .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up)
                         .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)
@@ -85,16 +92,28 @@ sealed class AgentService : ServiceBase
                         .Where(address => !IPAddress.IsLoopback(address) && !address.IsIPv6LinkLocal)
                         .Select(address => address.ToString()).Distinct().Take(64).ToArray()
                 }, options: Json);
+                phase = "inventory_submission";
                 using var response = await client.SendAsync(request, stop.Token);
                 response.EnsureSuccessStatusCode();
+                using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(stop.Token));
+                if (body.RootElement.GetProperty("status").GetString() != "ok")
+                    throw new InvalidDataException();
+                WriteDeploymentStatus("inventory_accepted", (int)response.StatusCode);
                 if (reportedFailure) WriteStatus("Inventory reporting recovered.");
                 reportedFailure = false;
                 delay = 30;
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
-            catch (Exception)
+            catch (Exception error)
             {
-                if (!reportedFailure) WriteStatus("Inventory reporting failed. The service will retry.");
+                var http = error as HttpRequestException;
+                var status = (int?)http?.StatusCode;
+                var reason = http?.StatusCode is null && http is not null
+                    ? http.HttpRequestError.ToString()
+                    : error.GetType().Name;
+                if (validatedState) WriteDeploymentStatus(phase, status, reason);
+                if (!reportedFailure)
+                    WriteStatus($"Agent failed at {phase} ({(status is null ? reason : $"HTTP {status}")}). The service will retry.");
                 reportedFailure = true;
                 delay = Math.Min(300, delay * 2);
             }
@@ -223,6 +242,22 @@ sealed class AgentService : ServiceBase
         foreach (ManagementBaseObject row in rows)
             using (row) return fields.Select(field => Convert.ToString(row[field]) ?? "").ToArray();
         throw new InvalidDataException();
+    }
+
+    private static void WriteDeploymentStatus(string phase, int? httpStatus, string? failure = null)
+    {
+        var path = Path.Combine(Root, "deployment-status.json");
+        var pending = path + ".new";
+        try
+        {
+            File.WriteAllText(pending, JsonSerializer.Serialize(new
+            {
+                Phase = phase, HttpStatus = httpStatus, Failure = failure, ObservedAt = DateTimeOffset.UtcNow
+            }, Json));
+            File.Move(pending, path, true);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private static void WriteStatus(string message)

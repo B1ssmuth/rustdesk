@@ -11,6 +11,7 @@ import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:flutter_hbb/yesdesk/theme.dart';
+import 'package:flutter_hbb/yesdesk/widgets.dart';
 import 'package:get/get.dart';
 import 'package:percent_indicator/linear_percent_indicator.dart';
 import 'package:provider/provider.dart';
@@ -348,26 +349,40 @@ class ConnectionManagerState extends State<ConnectionManager>
 
 Widget buildConnectionCard(Client client) {
   return Consumer<ServerModel>(
-    builder: (context, value, child) => Column(
-      mainAxisAlignment: MainAxisAlignment.start,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      key: ValueKey(client.id),
-      children: [
-        _CmHeader(client: client),
-        client.type_() == ClientType.file ||
-                client.type_() == ClientType.portForward ||
-                client.type_() == ClientType.terminal ||
-                client.disconnected
-            ? Offstage()
-            : _PrivilegeBoard(client: client),
-        Expanded(
-          child: Align(
-            alignment: Alignment.bottomCenter,
-            child: _CmControlPanel(client: client),
-          ),
-        )
-      ],
-    ).paddingSymmetric(vertical: 4.0, horizontal: 8.0),
+    builder: (context, value, child) {
+      final pending = !client.authorized && !client.disconnected;
+      final showPermissions = !client.disconnected &&
+          client.type_() != ClientType.file &&
+          client.type_() != ClientType.portForward &&
+          client.type_() != ClientType.terminal;
+      if (pending) {
+        return ListView(
+          key: ValueKey(client.id),
+          padding: const EdgeInsets.all(YesDeskSpace.sm),
+          children: [
+            _CmHeader(client: client),
+            if (showPermissions) _PrivilegeBoard(client: client),
+            const SizedBox(height: YesDeskSpace.sm),
+            _CmControlPanel(client: client),
+          ],
+        );
+      }
+      return Column(
+        mainAxisAlignment: MainAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        key: ValueKey(client.id),
+        children: [
+          _CmHeader(client: client),
+          if (showPermissions) _PrivilegeBoard(client: client),
+          Expanded(
+            child: Align(
+              alignment: Alignment.bottomCenter,
+              child: _CmControlPanel(client: client),
+            ),
+          )
+        ],
+      ).paddingSymmetric(vertical: 4.0, horizontal: 8.0);
+    },
   );
 }
 
@@ -448,7 +463,7 @@ class _CmHeaderState extends State<_CmHeader>
         color: colors.surface,
         border: Border.all(color: Theme.of(context).dividerColor),
       ),
-      margin: EdgeInsets.symmetric(horizontal: 5.0, vertical: 10.0),
+      margin: const EdgeInsets.all(YesDeskSpace.xs),
       padding: EdgeInsets.only(
         top: 10.0,
         bottom: 10.0,
@@ -651,7 +666,6 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
     final spacing = 10.0;
     return Container(
       width: double.infinity,
-      height: 160.0,
       margin: EdgeInsets.all(5.0),
       padding: EdgeInsets.all(5.0),
       decoration: BoxDecoration(
@@ -674,12 +688,18 @@ class _PrivilegeBoardState extends State<_PrivilegeBoard> {
             style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
             textAlign: TextAlign.center,
           ).marginOnly(left: 4.0, bottom: 8.0),
-          Expanded(
-            child: GridView.count(
-              crossAxisCount: crossAxisCount,
+          SizedBox(
+            height: client.type_() == ClientType.camera ? 36 : 82,
+            child: GridView(
+              primary: false,
+              physics: const NeverScrollableScrollPhysics(),
               padding: EdgeInsets.symmetric(horizontal: spacing),
-              mainAxisSpacing: spacing,
-              crossAxisSpacing: spacing,
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: crossAxisCount,
+                mainAxisExtent: 36,
+                mainAxisSpacing: spacing,
+                crossAxisSpacing: spacing,
+              ),
               children: client.type_() == ClientType.camera
                   ? [
                       buildPermissionIcon(
@@ -830,10 +850,9 @@ class _CmControlPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (client.disconnected) return buildDisconnected(context);
     return client.authorized
-        ? client.disconnected
-            ? buildDisconnected(context)
-            : buildAuthorized(context)
+        ? buildAuthorized(context)
         : buildUnAuthorized(context);
   }
 
@@ -1026,68 +1045,45 @@ class _CmControlPanel extends StatelessWidget {
   }
 
   buildUnAuthorized(BuildContext context) {
-    final colors = YesDeskColors.of(context);
     final bool canElevate = bind.cmCanElevate();
     final model = Provider.of<ServerModel>(context);
     final showElevation = canElevate &&
         model.showElevation &&
         client.type_() == ClientType.remote;
     final showAccept = model.approveMode != 'password';
-    final allowColor = Theme.of(context).brightness == Brightness.dark
-        ? const Color(0xFF177A42)
-        : YesDeskColors.light.online;
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.end,
-      children: [
-        Offstage(
-          offstage: !showElevation || !showAccept,
-          child: buildButton(context,
-              color: allowColor, foreground: Colors.white, onClick: () {
-            handleAccept(context);
-            handleElevate(context);
-            windowManager.minimize();
-          },
-              text: 'Accept and Elevate',
-              icon: Icon(
-                Icons.security_rounded,
-                size: 14,
-              ),
-              tooltip: 'accept_and_elevate_btn_tooltip'),
-        ),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            if (showAccept)
-              Expanded(
-                child: Column(
-                  children: [
-                    buildButton(
-                      context,
-                      color: allowColor,
-                      foreground: Colors.white,
-                      onClick: () {
-                        handleAccept(context);
-                        windowManager.minimize();
-                      },
-                      text: 'Allow',
-                    ),
-                  ],
-                ),
-              ),
-            Expanded(
-              child: buildButton(
-                context,
-                color: Colors.transparent,
-                border: Border.all(color: colors.error),
-                foreground: colors.error,
-                onClick: handleDisconnect,
-                text: 'Dismiss',
-              ),
+    void accept() {
+      handleAccept(context);
+      windowManager.minimize();
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: YesDeskSpace.xs),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          YesDeskConsentActions(
+            allowLabel: translate('Allow'),
+            dismissLabel: translate('Dismiss'),
+            disabledReason: showAccept
+                ? null
+                : translate('yesdesk_password_approval_required'),
+            onAllow:
+                showAccept ? () => checkClickTime(client.id, accept) : null,
+            onDismiss: () => checkClickTime(client.id, handleDisconnect),
+          ),
+          if (showElevation && showAccept)
+            TextButton.icon(
+              onPressed: () => checkClickTime(client.id, () {
+                handleAccept(context);
+                handleElevate(context);
+                windowManager.minimize();
+              }),
+              icon: const Icon(Icons.security_outlined, size: 16),
+              label: Text(translate('Accept and Elevate')),
             ),
-          ],
-        ),
-      ],
-    ).marginOnly(bottom: buttonBottomMargin);
+        ],
+      ),
+    );
   }
 
   Widget buildButton(BuildContext context,

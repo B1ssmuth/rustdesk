@@ -272,6 +272,21 @@ class YesDeskTheme extends StatelessWidget {
           }),
         ),
       ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          minimumSize: const Size(0, 40),
+          backgroundColor: colors.accent,
+          foregroundColor: colors.onAccent,
+          disabledBackgroundColor: colors.raised,
+          disabledForegroundColor: colors.muted,
+          shape: shape,
+        ).copyWith(
+          side: WidgetStateProperty.resolveWith((states) =>
+              states.contains(WidgetState.focused)
+                  ? BorderSide(color: colors.onAccent, width: 2)
+                  : null),
+        ),
+      ),
       textButtonTheme: TextButtonThemeData(
         style: TextButton.styleFrom(
           foregroundColor: colors.accent,
@@ -283,8 +298,12 @@ class YesDeskTheme extends StatelessWidget {
         style: OutlinedButton.styleFrom(
           foregroundColor: colors.text,
           minimumSize: const Size(0, 40),
-          side: BorderSide(color: colors.outline),
           shape: shape,
+        ).copyWith(
+          side: WidgetStateProperty.resolveWith((states) =>
+              states.contains(WidgetState.focused)
+                  ? BorderSide(color: colors.accent, width: 2)
+                  : BorderSide(color: colors.outline)),
         ),
       ),
       popupMenuTheme: PopupMenuThemeData(

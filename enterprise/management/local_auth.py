@@ -456,8 +456,11 @@ def install_routes(app, get_db, bearer, launch_identity):
             """SELECT d.id,d.hostname,d.dns_name,d.yesdesk_id,d.metadata,d.last_heartbeat,
                       d.agent_hash IS NOT NULL AS agent_registered,
                       (SELECT w.username FROM windows_sessions w WHERE w.device_id=d.id
-                       ORDER BY w.current DESC,w.logon_at DESC,w.session_id LIMIT 1) AS windows_user,
-                      COALESCE(d.last_heartbeat > now()-interval '2 minutes',false) AS online,
+                         AND w.current AND w.state='active' AND d.agent_hash IS NOT NULL
+                         AND d.last_heartbeat > now()-interval '2 minutes'
+                       ORDER BY w.logon_at DESC,w.session_id LIMIT 1) AS windows_user,
+                      d.agent_hash IS NOT NULL AND
+                        COALESCE(d.last_heartbeat > now()-interval '2 minutes',false) AS online,
                       COALESCE(p.favorite,false) AS favorite, COALESCE(p.group_name,'') AS group_name,
                       g.device_id IS NOT NULL AS can_request_consent
                FROM devices d LEFT JOIN local_device_preferences p

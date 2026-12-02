@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][uri] $Api,
     [securestring] $EnrollmentCode,
     [uri] $Broker,
-    [string] $CertificateIssuer
+    [string] $CertificateIssuer,
+    [switch] $VerifyExisting
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,7 +53,16 @@ foreach ($entry in Get-ChildItem -LiteralPath $root -Force) {
         throw 'Unexpected agent state file permissions.'
     }
 }
-if (Test-Path -LiteralPath (Join-Path $root 'agent.token')) {
+$agentToken = Join-Path $root 'agent.token'
+if ($VerifyExisting) {
+    if (!(Test-Path -LiteralPath $agentToken -PathType Leaf)) { throw 'No existing agent identity.' }
+    $existing = Get-Content -LiteralPath (Join-Path $root 'config.json') -Raw | ConvertFrom-Json
+    if ($existing.api -cne $Api.AbsoluteUri.TrimEnd('/')) {
+        throw 'The enrolled agent is bound to another Management API. Review the existing identity before migration.'
+    }
+    return
+}
+if (Test-Path -LiteralPath $agentToken) {
     throw 'This device already has an identity. Rotate it using the documented operator procedure.'
 }
 if ($Broker) {
@@ -78,7 +88,9 @@ try {
             $bytes, $null, [Security.Cryptography.DataProtectionScope]::LocalMachine)
         @{api = $Api.AbsoluteUri.TrimEnd('/')} | ConvertTo-Json -Compress |
             Set-Content -LiteralPath (Join-Path $root 'config.json') -Encoding utf8NoBOM
-        [IO.File]::WriteAllBytes((Join-Path $root 'enrollment.token'), $protected)
+        $pending = Join-Path $root 'enrollment.token.new'
+        [IO.File]::WriteAllBytes($pending, $protected)
+        [IO.File]::Move($pending, (Join-Path $root 'enrollment.token'), $true)
         foreach ($name in @('config.json','enrollment.token')) {
             $path = Join-Path $root $name
             $fileAcl = Get-Acl -LiteralPath $path
@@ -86,4 +98,7 @@ try {
             Set-Acl -LiteralPath $path -AclObject $fileAcl
         }
     } finally { [Array]::Clear($bytes) }
-} finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
+} finally {
+    $code = $null
+    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
+}

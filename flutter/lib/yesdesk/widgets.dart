@@ -256,41 +256,117 @@ class YesDeskQuickConnect extends StatelessWidget {
   }
 }
 
-class YesDeskWorkspaceLayout extends StatelessWidget {
-  const YesDeskWorkspaceLayout({
+class YesDeskConsentActions extends StatelessWidget {
+  const YesDeskConsentActions({
     super.key,
-    required this.main,
-    required this.support,
-    required this.header,
+    required this.allowLabel,
+    required this.dismissLabel,
+    required this.onAllow,
+    required this.onDismiss,
+    this.disabledReason,
   });
 
-  final Widget main;
-  final Widget support;
-  final Widget header;
+  final String allowLabel;
+  final String dismissLabel;
+  final VoidCallback? onAllow;
+  final VoidCallback onDismiss;
+  final String? disabledReason;
 
   @override
   Widget build(BuildContext context) => Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          header,
-          const Divider(height: 1),
-          Expanded(
-            child: CustomScrollView(
-              slivers: [
-                SliverToBoxAdapter(child: support),
-                SliverLayoutBuilder(builder: (context, constraints) {
-                  final minimum = MediaQuery.textScalerOf(context).scale(440);
-                  final remaining = constraints.viewportMainAxisExtent -
-                      constraints.precedingScrollExtent;
-                  return SliverToBoxAdapter(
-                    child: SizedBox(
-                      height: remaining < minimum ? minimum : remaining,
-                      child: main,
-                    ),
-                  );
-                }),
+          if (disabledReason case final reason?) ...[
+            Text(reason, style: Theme.of(context).textTheme.bodySmall),
+            const SizedBox(height: YesDeskSpace.sm),
+          ],
+          LayoutBuilder(builder: (context, bounds) {
+            final stacked =
+                bounds.maxWidth < MediaQuery.textScalerOf(context).scale(240);
+            final allow = FilledButton(
+              onPressed: onAllow,
+              child: Text(allowLabel, textAlign: TextAlign.center),
+            );
+            final dismiss = OutlinedButton(
+              onPressed: onDismiss,
+              child: Text(dismissLabel, textAlign: TextAlign.center),
+            );
+            return Flex(
+              direction: stacked ? Axis.vertical : Axis.horizontal,
+              crossAxisAlignment: stacked
+                  ? CrossAxisAlignment.stretch
+                  : CrossAxisAlignment.center,
+              children: [
+                if (stacked) allow else Expanded(child: allow),
+                const SizedBox(width: YesDeskSpace.sm, height: YesDeskSpace.sm),
+                if (stacked) dismiss else Expanded(child: dismiss),
               ],
-            ),
+            );
+          }),
+        ],
+      );
+}
+
+class YesDeskWorkspaceLayout extends StatefulWidget {
+  const YesDeskWorkspaceLayout({
+    super.key,
+    required this.main,
+    required this.support,
+    this.header,
+  });
+
+  final Widget main;
+  final Widget support;
+  final Widget? header;
+
+  @override
+  State<YesDeskWorkspaceLayout> createState() => _YesDeskWorkspaceLayoutState();
+}
+
+class _YesDeskWorkspaceLayoutState extends State<YesDeskWorkspaceLayout> {
+  final _mainKey = GlobalKey();
+  final _supportKey = GlobalKey();
+
+  @override
+  Widget build(BuildContext context) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (widget.header case final header?) header,
+          Expanded(
+            child: LayoutBuilder(builder: (context, bounds) {
+              final support =
+                  KeyedSubtree(key: _supportKey, child: widget.support);
+              final main = KeyedSubtree(key: _mainKey, child: widget.main);
+              if (bounds.maxWidth >=
+                  MediaQuery.textScalerOf(context).scale(1120)) {
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SizedBox(
+                      width: 340,
+                      child: SingleChildScrollView(child: support),
+                    ),
+                    Expanded(child: main),
+                  ],
+                );
+              }
+              return CustomScrollView(
+                slivers: [
+                  SliverToBoxAdapter(child: support),
+                  SliverLayoutBuilder(builder: (context, constraints) {
+                    final minimum = MediaQuery.textScalerOf(context).scale(440);
+                    final remaining = constraints.viewportMainAxisExtent -
+                        constraints.precedingScrollExtent;
+                    return SliverToBoxAdapter(
+                      child: SizedBox(
+                        height: remaining < minimum ? minimum : remaining,
+                        child: main,
+                      ),
+                    );
+                  }),
+                ],
+              );
+            }),
           ),
         ],
       );

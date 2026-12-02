@@ -13,10 +13,7 @@ void main() {
     ));
 
     expect(find.text('Corporate sign-in is unconfigured.'), findsOneWidget);
-    final signIn = tester.widget<OutlinedButton>(
-      find.widgetWithText(OutlinedButton, 'Sign in with corporate account'),
-    );
-    expect(signIn.onPressed, isNull);
+    expect(find.widgetWithText(FilledButton, 'Sign in'), findsNothing);
   });
 
   testWidgets('device password stays out of the Management API credentials',
@@ -64,14 +61,13 @@ void main() {
     ));
 
     expect(find.text('483920'), findsNothing);
-    final adminPassword =
-        find.widgetWithText(TextField, 'Administrator password');
+    final adminPassword = find.widgetWithText(TextField, 'Password');
     expect(tester.widget<TextField>(adminPassword).obscureText, isTrue);
     await tester.enterText(find.widgetWithText(TextField, 'Login'), 'support');
     await tester.enterText(adminPassword, 'test-password');
     await tester.enterText(
         find.widgetWithText(TextField, 'TOTP code'), '123456');
-    await tester.tap(find.text('Sign in with corporate account'));
+    await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pumpAndSettle();
 
     expect(sentCredentials, {

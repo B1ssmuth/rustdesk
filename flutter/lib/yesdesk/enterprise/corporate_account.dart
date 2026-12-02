@@ -1,4 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../theme.dart';
 
 import 'admin_users.dart';
 import 'corporate_session.dart';
@@ -72,6 +75,45 @@ class _CorporateAccountState extends State<CorporateAccount> {
     }
   }
 
+  Future<void> _signIn(bool ru) async {
+    if (!session.configured || session.signingIn) return;
+    String t(String en, String russian) => ru ? russian : en;
+    setState(() => _loginError = null);
+    if (_username.text.trim().isEmpty || _password.text.isEmpty) {
+      setState(() => _loginError =
+          t('Enter your login and password.', 'Введите логин и пароль.'));
+      return;
+    }
+    if (_code.text.isNotEmpty && _code.text.length != 6) {
+      setState(() => _loginError =
+          t('Enter all six TOTP digits.', 'Введите все шесть цифр TOTP.'));
+      return;
+    }
+    try {
+      await session.signIn(_username.text, _password.text, _code.text);
+    } catch (error) {
+      if (mounted) {
+        setState(() => _loginError = switch (error) {
+              CorporateApiError(statusCode: 401) => t(
+                  'Invalid login, password or TOTP.',
+                  'Неверный логин, пароль или TOTP.'),
+              CorporateApiError(statusCode: 403) =>
+                t('Access denied.', 'Доступ запрещён.'),
+              CorporateApiError(statusCode: 429) => t(
+                  'Too many attempts. Try again later.',
+                  'Слишком много попыток. Повторите позже.'),
+              _ => t('Could not sign in. Check the connection and try again.',
+                  'Не удалось войти. Проверьте соединение и повторите попытку.'),
+            });
+      }
+    } finally {
+      if (mounted) {
+        _password.clear();
+        _code.clear();
+      }
+    }
+  }
+
   @override
   void dispose() {
     _username.dispose();
@@ -84,7 +126,8 @@ class _CorporateAccountState extends State<CorporateAccount> {
   Widget build(BuildContext context) {
     final ru = Localizations.localeOf(context).languageCode == 'ru';
     String t(String en, String russian) => ru ? russian : en;
-    return ListenableBuilder(
+    return YesDeskTheme(
+        child: ListenableBuilder(
       listenable: session,
       builder: (context, _) {
         final profile = session.profile;
@@ -99,58 +142,65 @@ class _CorporateAccountState extends State<CorporateAccount> {
                 Text(t('Could not complete sign-out.',
                     'Не удалось полностью завершить выход.')),
               if (session.configured) ...[
-                TextField(
-                    controller: _username,
-                    decoration:
-                        InputDecoration(labelText: t('Login', 'Логин'))),
-                TextField(
-                    controller: _password,
-                    obscureText: true,
-                    enableSuggestions: false,
-                    autocorrect: false,
-                    decoration: InputDecoration(
-                        labelText: t('Administrator password',
-                            'Пароль администратора'))),
-                TextField(
-                    controller: _code,
-                    keyboardType: TextInputType.number,
-                    maxLength: 6,
-                    decoration:
-                        InputDecoration(labelText: t('TOTP code', 'Код TOTP'))),
+                FocusTraversalGroup(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      TextField(
+                        controller: _username,
+                        enabled: !session.signingIn,
+                        autofocus: true,
+                        textInputAction: TextInputAction.next,
+                        decoration:
+                            InputDecoration(labelText: t('Login', 'Логин')),
+                      ),
+                      const SizedBox(height: YesDeskSpace.md),
+                      TextField(
+                        controller: _password,
+                        enabled: !session.signingIn,
+                        obscureText: true,
+                        enableSuggestions: false,
+                        autocorrect: false,
+                        textInputAction: TextInputAction.next,
+                        decoration:
+                            InputDecoration(labelText: t('Password', 'Пароль')),
+                      ),
+                      const SizedBox(height: YesDeskSpace.md),
+                      TextField(
+                        controller: _code,
+                        enabled: !session.signingIn,
+                        keyboardType: TextInputType.number,
+                        inputFormatters: [
+                          FilteringTextInputFormatter.digitsOnly,
+                          LengthLimitingTextInputFormatter(6),
+                        ],
+                        textInputAction: TextInputAction.done,
+                        onSubmitted: (_) => _signIn(ru),
+                        decoration: InputDecoration(
+                            labelText: t('TOTP code', 'Код TOTP')),
+                      ),
+                      if (_loginError != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: YesDeskSpace.sm),
+                          child: Semantics(
+                            liveRegion: true,
+                            child: Text(_loginError!,
+                                style: TextStyle(
+                                    color:
+                                        Theme.of(context).colorScheme.error)),
+                          ),
+                        ),
+                      const SizedBox(height: YesDeskSpace.lg),
+                      FilledButton(
+                        onPressed: session.signingIn ? null : () => _signIn(ru),
+                        child: Text(session.signingIn
+                            ? t('Signing in…', 'Выполняется вход…')
+                            : t('Sign in', 'Войти')),
+                      ),
+                    ],
+                  ),
+                ),
               ],
-              OutlinedButton(
-                onPressed: session.configured && !session.signingIn
-                    ? () async {
-                        setState(() => _loginError = null);
-                        try {
-                          await session.signIn(
-                              _username.text, _password.text, _code.text);
-                        } catch (error) {
-                          if (mounted)
-                            setState(() => _loginError = switch (error) {
-                                  CorporateApiError(statusCode: 401) => t(
-                                      'Invalid login, password or TOTP.',
-                                      'Неверный логин, пароль или TOTP.'),
-                                  CorporateApiError(statusCode: 403) =>
-                                    t('Access denied.', 'Доступ запрещён.'),
-                                  CorporateApiError(statusCode: 429) => t(
-                                      'Too many attempts. Try again later.',
-                                      'Слишком много попыток. Повторите позже.'),
-                                  _ => t('Corporate sign-in failed.',
-                                      'Не удалось войти в корпоративный аккаунт.'),
-                                });
-                        } finally {
-                          if (mounted) {
-                            _password.clear();
-                            _code.clear();
-                          }
-                        }
-                      }
-                    : null,
-                child: Text(t('Sign in with corporate account',
-                    'Войти через корпоративную учётную запись')),
-              ),
-              if (_loginError != null) Text(_loginError!),
             ] else ...[
               Text('${profile['display_name']} • ${profile['username']}'),
               Text('${profile['organization']}'),
@@ -195,7 +245,7 @@ class _CorporateAccountState extends State<CorporateAccount> {
           ],
         );
       },
-    );
+    ));
   }
 }
 
@@ -208,8 +258,9 @@ class WorkspaceAccount extends StatelessWidget {
     String t(String en, String russian) => ru ? russian : en;
     void open() => showDialog<void>(
           context: context,
-          builder: (context) => AlertDialog(
-            title: Text(t('YES Desk Enterprise', 'YES Desk Enterprise')),
+          builder: (context) => YesDeskTheme(
+              child: AlertDialog(
+            title: const Text('YES Desk Enterprise'),
             scrollable: true,
             content: const SizedBox(width: 375, child: CorporateAccount()),
             actions: [
@@ -217,7 +268,7 @@ class WorkspaceAccount extends StatelessWidget {
                   onPressed: () => Navigator.pop(context),
                   child: Text(t('Close', 'Закрыть'))),
             ],
-          ),
+          )),
         );
     return ListenableBuilder(
         listenable: corporateSession,

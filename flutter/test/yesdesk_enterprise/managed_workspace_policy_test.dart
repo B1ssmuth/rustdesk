@@ -4,13 +4,15 @@ import 'package:flutter_hbb/yesdesk/theme.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  for (final (online, id, reason) in [
-    (true, '54787641', null),
-    (false, '54787641', 'Компьютер сейчас недоступен.'),
-    (true, 'invalid ID', 'Требуется корректный YES Desk ID.'),
-    (true, null, 'Требуется корректный YES Desk ID.'),
+  for (final (registered, online, id, canConnect) in [
+    (true, true, '54787641', true),
+    (true, false, '54787641', true),
+    (false, false, '54787641', true),
+    (true, true, 'invalid ID', false),
+    (true, false, null, false),
   ]) {
-    testWidgets('catalog connection with online=$online and ID=$id',
+    testWidgets(
+        'catalog connection with registered=$registered, online=$online and ID=$id',
         (tester) async {
       tester.view.physicalSize = const Size(1250, 900);
       tester.view.devicePixelRatio = 1;
@@ -38,7 +40,7 @@ void main() {
                         'device_id': 'catalog-device',
                         'hostname': 'YESSPB-006',
                         'hotel': '',
-                        'agent_registered': true,
+                        'agent_registered': registered,
                         'online': online,
                         'yesdesk_id': id,
                         'windows_user': 'Богданов Илья',
@@ -56,21 +58,25 @@ void main() {
         ),
       ));
       await tester.pumpAndSettle();
-      expect(find.textContaining('Богданов Илья'), findsOneWidget);
+      expect(find.textContaining('Богданов Илья'),
+          online ? findsOneWidget : findsNothing);
       await tester.tap(find.text('YESSPB-006'));
       await tester.pumpAndSettle();
-      expect(find.text('Богданов Илья'), findsOneWidget);
+      expect(
+          find.text('Богданов Илья'), online ? findsOneWidget : findsNothing);
       expect(find.text('Без отеля'), findsWidgets);
       expect(find.text('Привязать к отелю'), findsNothing);
       final connect = find.widgetWithText(FilledButton, 'Подключиться');
       await tester.ensureVisible(connect);
-      if (reason == null) {
+      expect(find.textContaining('Доступность транспорта неизвестна'),
+          online ? findsNothing : findsOneWidget);
+      if (canConnect) {
         await tester.tap(connect);
         await tester.pumpAndSettle();
         expect(launched, ['54787641']);
       } else {
         expect(tester.widget<FilledButton>(connect).onPressed, isNull);
-        expect(find.text(reason), findsOneWidget);
+        expect(find.text('Требуется корректный YES Desk ID.'), findsOneWidget);
         expect(launched, isEmpty);
       }
       expect(calls,

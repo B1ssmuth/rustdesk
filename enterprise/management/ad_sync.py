@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import ssl
+import sys
 from uuid import UUID
 
 from ldap3 import Connection, NONE, Server, SUBTREE, Tls
@@ -140,7 +141,7 @@ def read_directory():
 
 
 def update():
-    with psycopg.connect(database_url()) as db:
+    with psycopg.connect(database_url(), connect_timeout=10) as db:
         if not db.execute("SELECT pg_try_advisory_xact_lock(8143027)").fetchone()[0]:
             print("A directory synchronization is already running")
             return 0
@@ -165,14 +166,40 @@ def update():
             print(f"Directory synchronization failed ({type(failure).__name__}); previous snapshot retained")
             return 1
         db.execute(
-            "INSERT INTO ad_sync_status VALUES (true,now(),now(),'ok',%s) "
+            "INSERT INTO ad_sync_status VALUES (true,now(),clock_timestamp(),'ok',%s) "
             "ON CONFLICT(singleton) DO UPDATE SET attempted_at=now(),successful_at=now(),"
             "result='ok',computer_count=excluded.computer_count", (len(rows),),
         )
-        print(f"Synchronized {len(rows)} directory computers and {len(users)} named users")
+        print(f"Synchronized {len(rows)} directory computers, {len(users)} named users "
+          f"and {sum(bool(path) for path in units)} organizational units")
         return 0
 
 
+def status():
+    with psycopg.connect(database_url(), connect_timeout=10) as db:
+        row = db.execute(
+            "SELECT attempted_at,successful_at,result,computer_count FROM ad_sync_status"
+        ).fetchone()
+    if row is None:
+        print("No directory synchronization recorded")
+    else:
+        attempted, successful, result, computers = row
+        print(f"attempted_at={attempted} successful_at={successful} "
+              f"result={result} computer_count={computers}")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--status", action="store_true", help="Read the last import status")
+    args = parser.parse_args()
+    try:
+        return status() if args.status else update()
+    except Exception as failure:
+        # Connection errors and secret-file exceptions can include configuration.
+        print(f"Directory database or configuration unavailable ({type(failure).__name__})", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    argparse.ArgumentParser(description=__doc__).parse_args()
-    raise SystemExit(update())
+    raise SystemExit(main())

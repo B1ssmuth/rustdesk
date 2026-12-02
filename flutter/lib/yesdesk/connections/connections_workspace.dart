@@ -714,9 +714,10 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
         if (widget.allowProfessional && !_managed)
           const SingleActivator(LogicalKeyboardKey.keyN, control: true): () =>
               _edit(),
-        const SingleActivator(LogicalKeyboardKey.enter, control: true): () {
-          if (selected != null) _connect(selected);
-        },
+        if (!_managed)
+          const SingleActivator(LogicalKeyboardKey.enter, control: true): () {
+            if (selected != null) _connect(selected);
+          },
         if (widget.allowProfessional && !_managed)
           const SingleActivator(LogicalKeyboardKey.f2): () {
             if (selected != null) _edit(profile: selected);
@@ -742,22 +743,40 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
             ),
           ),
           if (widget.managementAvailable)
-            Wrap(children: [
-              ChoiceChip(
-                  label:
-                      Text(t('Corporate devices', 'Корпоративные устройства')),
-                  selected: _managed,
-                  onSelected: (_) => setState(() {
-                        _managed = true;
-                        if (_filter == CatalogFilter.recent)
-                          _filter = CatalogFilter.all;
-                      })),
-              ChoiceChip(
-                  label: Text(
-                      t('Saved and discovered', 'Сохранённые и обнаруженные')),
-                  selected: !_managed,
-                  onSelected: (_) => setState(() => _managed = false)),
-            ]),
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: PopupMenuButton<bool>(
+                tooltip: t('Catalog source', 'Источник каталога'),
+                initialValue: _managed,
+                onSelected: (managed) => setState(() {
+                  _managed = managed;
+                  if (managed && _filter == CatalogFilter.recent) {
+                    _filter = CatalogFilter.all;
+                  }
+                }),
+                itemBuilder: (_) => [
+                  PopupMenuItem(
+                      value: true,
+                      child: Text(
+                          t('Corporate directory', 'Корпоративный каталог'))),
+                  PopupMenuItem(
+                      value: false,
+                      child: Text(t('Saved and discovered',
+                          'Сохранённые и обнаруженные'))),
+                ],
+                child: Padding(
+                  padding: const EdgeInsets.all(YesDeskSpace.sm),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Flexible(
+                        child: Text(_managed
+                            ? t('Corporate directory', 'Корпоративный каталог')
+                            : t('Saved and discovered',
+                                'Сохранённые и обнаруженные'))),
+                    const Icon(Icons.expand_more, size: 18),
+                  ]),
+                ),
+              ),
+            ),
           _toolbar(enabled),
           if (!_managed &&
               widget.allowProfessional &&

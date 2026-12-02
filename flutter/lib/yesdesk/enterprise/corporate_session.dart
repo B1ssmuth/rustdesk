@@ -1,24 +1,51 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
+import 'package:win32/win32.dart';
 
 import '../storage/windows_credentials.dart';
 
 final corporateSession = CorporateSession();
+
+String _defaultManagementUrl() {
+  const buildUrl = String.fromEnvironment('YESDESK_MANAGEMENT_URL');
+  if (kIsWeb || !Platform.isWindows) return buildUrl;
+  return using((arena) {
+    final path = r'SOFTWARE\YES Apart\YES Desk\Enterprise'
+        .toNativeUtf16(allocator: arena);
+    final name = 'ManagementUrl'.toNativeUtf16(allocator: arena);
+    final buffer = arena<Uint16>(2048);
+    final bytes = arena<Uint32>()..value = 2048 * sizeOf<Uint16>();
+    final result = RegGetValue(
+        HKEY_LOCAL_MACHINE,
+        path,
+        name,
+        REG_ROUTINE_FLAGS.RRF_RT_REG_SZ |
+            REG_ROUTINE_FLAGS.RRF_SUBKEY_WOW6464KEY,
+        nullptr,
+        buffer,
+        bytes);
+    if (result == WIN32_ERROR.ERROR_FILE_NOT_FOUND ||
+        result == WIN32_ERROR.ERROR_PATH_NOT_FOUND) return buildUrl;
+    if (result != WIN32_ERROR.ERROR_SUCCESS) return '';
+    return buffer.cast<Utf16>().toDartString();
+  });
+}
 
 typedef CorporateRequest = Future<dynamic> Function(
     Uri uri, String method, String? bearer, Map<String, dynamic>? body);
 
 class CorporateSession extends ChangeNotifier {
   CorporateSession({
-    String managementUrl =
-        const String.fromEnvironment('YESDESK_MANAGEMENT_URL'),
+    String? managementUrl,
     CredentialStore vault = const WindowsCredentialStore('Enterprise'),
     CorporateRequest? request,
-  })  : _base = Uri.tryParse(managementUrl),
+  })  : _base = Uri.tryParse(managementUrl ?? _defaultManagementUrl()),
         _vault = vault,
         _transport = request ?? _sendRequest;
 

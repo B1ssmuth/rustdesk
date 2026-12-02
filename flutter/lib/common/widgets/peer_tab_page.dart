@@ -517,27 +517,49 @@ class _PeerTabPageState extends State<PeerTabPage>
       ),
       if (corporateSession.profile != null)
         Padding(
-          padding: const EdgeInsets.fromLTRB(
-              YesDeskSpace.md, YesDeskSpace.md, YesDeskSpace.md, YesDeskSpace.xs),
+          padding: const EdgeInsets.fromLTRB(YesDeskSpace.md, YesDeskSpace.md,
+              YesDeskSpace.md, YesDeskSpace.xs),
           child: Text(labels.text('IT workspace', 'Рабочее пространство IT'),
               style: Theme.of(context).textTheme.titleMedium),
         ),
       if (professional)
-        Wrap(children: [
-          ChoiceChip(
-              label: Text(labels.text('Devices', 'Устройства')),
-              selected: selected == 0,
-              onSelected: (_) => _openSection(_WorkspaceSection.devices)),
-          ChoiceChip(
-              label: const Text('SSH / SFTP'),
-              selected: selected == 1,
-              onSelected: (_) => _openSection(_WorkspaceSection.ssh)),
-          if (!bind.isIncomingOnly())
-            ChoiceChip(
-                label: const Text('Windows RDP'),
-                selected: selected == 2,
-                onSelected: (_) => _openSection(_WorkspaceSection.rdp)),
-        ]),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: YesDeskSpace.md),
+          child: Wrap(
+            spacing: YesDeskSpace.sm,
+            children: [
+              for (final (index, label, icon, target) in [
+                (
+                  0,
+                  labels.text('Catalog', 'Каталог'),
+                  Icons.computer_outlined,
+                  _WorkspaceSection.devices
+                ),
+                (1, 'SSH / SFTP', Icons.terminal, _WorkspaceSection.ssh),
+                if (!bind.isIncomingOnly())
+                  (
+                    2,
+                    'Windows RDP',
+                    Icons.desktop_windows_outlined,
+                    _WorkspaceSection.rdp
+                  ),
+              ])
+                TextButton.icon(
+                  onPressed: () => _openSection(target),
+                  icon: Icon(icon, size: 18),
+                  label: Text(label),
+                  style: selected == index
+                      ? TextButton.styleFrom(
+                          backgroundColor: YesDeskColors.of(context).selected,
+                          textStyle:
+                              const TextStyle(fontWeight: FontWeight.w700),
+                        )
+                      : null,
+                ),
+            ],
+          ),
+        ),
+      const SizedBox(height: YesDeskSpace.sm),
       Expanded(
           child:
               IndexedStack(index: selected, sizing: StackFit.expand, children: [

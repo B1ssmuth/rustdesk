@@ -1,18 +1,19 @@
 [Unit]
-Description=Refresh the YES Desk read-only AD catalog
+Description=Refresh the YES Desk AD catalog with a disposable Docker container
 Wants=network-online.target
-After=network-online.target
+Requires=docker.service
+After=network-online.target docker.service
 
 [Service]
 Type=oneshot
-User=yesdesk-ad
-Group=yesdesk-ad
-EnvironmentFile=/etc/yesdesk/ad-sync.env
-Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/opt/yesdesk/venv/bin/python /opt/yesdesk/management/ad_sync.py
+EnvironmentFile=/etc/yesdesk/ad-sync-docker.env
+RuntimeDirectory=yesdesk-ad-sync
+UMask=0077
+ExecStart=/usr/local/libexec/yesdesk-ad-sync-docker sync
+ExecStopPost=/usr/local/libexec/yesdesk-ad-sync-docker cleanup
 TimeoutStartSec=180
+TimeoutStopSec=30
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-UMask=0077

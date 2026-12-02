@@ -2454,43 +2454,31 @@ Widget _lock(
   String label,
   Function() onUnlock,
 ) {
-  return Offstage(
-      offstage: !locked,
-      child: Row(
-        children: [
-          Flexible(
-            child: SizedBox(
-              width: _kCardFixedWidth,
-              child: Card(
-                child: ElevatedButton(
-                  child: SizedBox(
-                      height: 25,
-                      child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            const Icon(
-                              Icons.security_sharp,
-                              size: 20,
-                            ),
-                            Text(translate(label)).marginOnly(left: 5),
-                          ]).marginSymmetric(vertical: 2)),
-                  onPressed: () async {
-                    final unlockPin = bind.mainGetUnlockPin();
-                    if (unlockPin.isEmpty || isUnlockPinDisabled()) {
-                      bool checked = await callMainCheckSuperUserPermission();
-                      if (checked) {
-                        onUnlock();
-                      }
-                    } else {
-                      checkUnlockPinDialog(unlockPin, onUnlock);
-                    }
-                  },
-                ).marginSymmetric(horizontal: 2, vertical: 4),
-              ).marginOnly(left: _kCardLeftMargin),
-            ).marginOnly(top: 10),
+  if (!locked) return const SizedBox.shrink();
+  return Center(
+    child: SizedBox(
+      width: _kCardFixedWidth,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(
+            _kCardLeftMargin + 4, YesDeskSpace.md, _kCardLeftMargin + 4, 0),
+        child: Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: OutlinedButton.icon(
+            icon: const Icon(Icons.lock_open_outlined, size: 18),
+            label: Text(translate(label)),
+            onPressed: () async {
+              final unlockPin = bind.mainGetUnlockPin();
+              if (unlockPin.isEmpty || isUnlockPinDisabled()) {
+                if (await callMainCheckSuperUserPermission()) onUnlock();
+              } else {
+                checkUnlockPinDialog(unlockPin, onUnlock);
+              }
+            },
           ),
-        ],
-      ));
+        ),
+      ),
+    ),
+  );
 }
 
 _LabeledTextField(

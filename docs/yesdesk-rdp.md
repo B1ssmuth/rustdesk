@@ -42,3 +42,27 @@ On a Windows workstation with the built client, verify:
 - [Microsoft Remote Desktop ActiveX control](https://learn.microsoft.com/en-us/windows/win32/termserv/remote-desktop-activex-control)
 - [FreeRDP license](https://github.com/FreeRDP/FreeRDP/blob/master/LICENSE)
 - [IronRDP project and license](https://github.com/Devolutions/IronRDP)
+
+## Диагностика сертификата `YES-TOTAL-INVENTORY.mcm.ru`
+
+YES Desk запускает системный `mstsc.exe` и передаёт ему Unicode-файл `.rdp` с адресом профиля и обязательной проверкой аутентификации сервера. Для диагностики задайте в профиле `YES-TOTAL-INVENTORY.mcm.ru` и тот же порт и RD Gateway, которые используются при прямой проверке в MSTSC. При прямом подключении без шлюза выполните на доменном клиенте:
+
+```powershell
+Resolve-DnsName YES-TOTAL-INVENTORY.mcm.ru
+Test-NetConnection YES-TOTAL-INVENTORY.mcm.ru -Port 3389
+mstsc.exe /v:YES-TOTAL-INVENTORY.mcm.ru:3389
+```
+
+На целевом сервере от имени администратора проверьте отпечаток сертификата, привязанный к RDP listener, и сопоставьте его с хранилищем компьютера:
+
+```powershell
+$listener = Get-CimInstance -Namespace root/cimv2/TerminalServices `
+    -ClassName Win32_TSGeneralSetting -Filter "TerminalName='RDP-tcp'"
+Get-ChildItem 'Cert:\LocalMachine\My', 'Cert:\LocalMachine\Remote Desktop' |
+    Where-Object Thumbprint -eq $listener.SSLCertificateSHA1Hash |
+    Select-Object Subject, Issuer, Thumbprint, NotAfter, DnsNameList, EnhancedKeyUsageList, HasPrivateKey
+```
+
+Сравните DNS SAN сертификата с введённым FQDN. Проверьте срок действия, EKU Server Authentication и наличие закрытого ключа у привязанного сертификата. Если профиль использует псевдоним или RD Gateway, отдельно проверьте DNS SAN для имени каждого TLS-узла. При неверном имени выпустите через корпоративный CA сертификат с нужным DNS SAN, привяжите его к RDP listener штатными средствами Windows Server и убедитесь, что служба имеет доступ к закрытому ключу. Для проверки цепочки экспортируйте только публичный сертификат listener и выполните `certutil -verify -urlfetch listener.cer` на клиенте.
+
+Распространите подтверждённый корневой сертификат корпоративного CA через доменную групповую политику **Computer Configuration → Policies → Windows Settings → Security Settings → Public Key Policies → Trusted Root Certification Authorities**. Промежуточные сертификаты распространяйте через **Intermediate Certification Authorities**. На пилотном клиенте выполните `gpupdate /force` и повторите проверку цепочки, прямое подключение MSTSC и подключение из профиля YES Desk. Проверка имени и доверия остаётся обязательной.

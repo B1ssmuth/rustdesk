@@ -114,14 +114,14 @@ void main() {
         tester, () => find.byType(LinearProgressIndicator).evaluate().isEmpty);
     await tester.pumpAndSettle();
     expect(queries, isEmpty);
-    expect(find.text('Corporate devices'), findsNothing);
+    expect(find.text('Corporate directory'), findsNothing);
     await tester.tap(find.byTooltip('Discover LAN devices'));
     expect(discoveryRequested, isTrue);
     authenticated.value = true;
     await tester.pumpAndSettle();
     expect(queries, isNotEmpty);
     expect(find.text('Pilot AD workstation'), findsOneWidget);
-    expect(find.textContaining('No agent'), findsOneWidget);
+    expect(find.textContaining('No inventory agent'), findsOneWidget);
     expect(queries.last?['hotel'], isNull);
     await tester.tap(find.widgetWithText(ListTile, 'Pilot Hotel').first);
     await tester.pumpAndSettle();

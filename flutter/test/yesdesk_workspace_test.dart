@@ -92,6 +92,46 @@ void main() {
     }
   }
 
+  for (final brightness in Brightness.values) {
+    testWidgets('consent actions stay visible in $brightness', (tester) async {
+      var accepted = 0;
+      var rejected = 0;
+      Future<void> mount(double width, {required bool mayAllow}) =>
+          tester.pumpWidget(MaterialApp(
+            theme: YesDeskTheme.apply(ThemeData(brightness: brightness)),
+            home: Scaffold(
+              body: Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: width,
+                  child: YesDeskConsentActions(
+                    allowLabel: 'Разрешить',
+                    dismissLabel: 'Отклонить',
+                    onAllow: mayAllow ? () => accepted++ : null,
+                    onDismiss: () => rejected++,
+                    disabledReason: mayAllow ? null : 'Требуется пароль.',
+                  ),
+                ),
+              ),
+            ),
+          ));
+      await mount(280, mayAllow: true);
+      final allow = find.widgetWithText(FilledButton, 'Разрешить');
+      final dismiss = find.widgetWithText(OutlinedButton, 'Отклонить');
+      expect(tester.getTopLeft(allow).dy, tester.getTopLeft(dismiss).dy);
+      await tester.tap(allow);
+      await tester.tap(dismiss);
+      expect((accepted, rejected), (1, 1));
+
+      await mount(190, mayAllow: false);
+      expect(
+          tester.getTopLeft(allow).dy, lessThan(tester.getTopLeft(dismiss).dy));
+      expect(tester.widget<FilledButton>(allow).onPressed, isNull);
+      expect(find.text('Требуется пароль.'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('desktop credentials precede the remote input at both widths',
       (tester) async {
     tester.view.physicalSize = const Size(720, 700);

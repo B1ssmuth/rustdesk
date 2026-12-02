@@ -442,6 +442,16 @@ pub fn core_main() -> Option<Vec<String>> {
                 }
             }
             return None;
+        } else if args[0] == "--yesdesk-service-id" {
+            #[cfg(windows)]
+            if crate::platform::is_installed() && is_root() {
+                // Deployment needs the service identity even before any desktop
+                // user starts the client. A user-config fallback would be wrong.
+                if let Ok(Some(id)) = crate::ipc::get_config("id") {
+                    println!("{id}");
+                }
+            }
+            return None;
         } else if args[0] == "--get-id" {
             println!("{}", crate::ipc::get_id());
             return None;

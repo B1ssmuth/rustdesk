@@ -9,14 +9,12 @@ import 'package:flutter_hbb/common/widgets/custom_password.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/connection_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
-import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_hbb/plugin/ui_manager.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/corporate_account.dart';
-import 'package:flutter_hbb/yesdesk/enterprise/corporate_session.dart';
 import 'package:flutter_hbb/yesdesk/theme.dart';
 import 'package:flutter_hbb/yesdesk/widgets.dart';
 import 'package:get/get.dart';
@@ -34,7 +32,6 @@ class DesktopHomePage extends StatefulWidget {
 
 class _DesktopHomePageState extends State<DesktopHomePage>
     with AutomaticKeepAliveClientMixin, WidgetsBindingObserver {
-
   @override
   bool get wantKeepAlive => true;
   var systemError = '';
@@ -74,11 +71,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                         child: YesDeskWorkspaceLayout(
                           main: const ConnectionPage(),
                           support: support,
-                          header: _buildHeader(),
                         ),
                       ),
                       if (!outgoingOnly) ...[
-                        const Divider(height: 1),
                         const Align(
                           alignment: Alignment.centerLeft,
                           child: OnlineStatusWidget(),
@@ -92,67 +87,12 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     );
   }
 
-  Widget _buildHeader() {
-    final settingsEnabled = !bind.isDisableSettings();
-    return Builder(builder: (context) {
-      final colors = YesDeskColors.of(context);
-      final ru = Localizations.localeOf(context).languageCode == 'ru';
-      return Material(
-        color: colors.surface,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(
-            horizontal: YesDeskSpace.md,
-            vertical: YesDeskSpace.xs,
-          ),
-          child: Row(
-            children: [
-              loadIcon(24),
-              const SizedBox(width: YesDeskSpace.xs),
-              Expanded(
-                child: Text(
-                  appName,
-                  style: Theme.of(context).textTheme.titleMedium,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              ListenableBuilder(
-                listenable: corporateSession,
-                builder: (context, _) {
-                  final signedIn = corporateSession.profile != null;
-                  return Tooltip(
-                    message: signedIn
-                        ? (ru ? 'Вход в IT выполнен' : 'Signed in to IT')
-                        : (ru ? 'Вход в IT не выполнен' : 'Signed out of IT'),
-                    child: Icon(signedIn
-                        ? Icons.verified_user_outlined
-                        : Icons.person_outline),
-                  );
-                },
-              ),
-              if (settingsEnabled)
-                YesDeskIconButton(
-                  label: translate('Settings'),
-                  icon: Icons.settings_outlined,
-                  onPressed: DesktopTabPage.onAddSetting,
-                ),
-            ],
-          ),
-        ),
-      );
-    });
-  }
-
   Widget _buildSupport(bool incomingOnly, bool outgoingOnly) {
     final content = Builder(builder: (context) {
       return Column(
         key: incomingOnly ? _childKey : null,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (incomingOnly) ...[
-            _buildHeader(),
-            const Divider(height: 1),
-          ],
           Padding(
             padding: const EdgeInsets.all(YesDeskSpace.md),
             child: Column(
@@ -160,9 +100,10 @@ class _DesktopHomePageState extends State<DesktopHomePage>
               children: [
                 if (!outgoingOnly) ...[
                   Text(translate('Your Desktop'),
-                      style: Theme.of(context).textTheme.titleMedium),
+                      style: Theme.of(context).textTheme.titleLarge),
                   const SizedBox(height: YesDeskSpace.xs),
                   _buildCredentials(),
+                  const SizedBox(height: YesDeskSpace.sm),
                 ],
                 Align(
                   alignment: AlignmentDirectional.centerStart,
@@ -239,7 +180,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           hideLabel: translate('yesdesk_hide_password'),
           password: copyPassword ? temporaryPassword : null,
           copyLabel: copyLabel,
-          onCopy: copyPassword ? () => _copyCredential(temporaryPassword) : null,
+          onCopy:
+              copyPassword ? () => _copyCredential(temporaryPassword) : null,
           actions: [
             if (showOneTime)
               YesDeskIconButton(
@@ -270,7 +212,10 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                   const SizedBox(width: YesDeskSpace.lg)
                 else
                   const Divider(height: YesDeskSpace.md),
-                if (wide) Expanded(flex: 2, child: passwordField) else passwordField,
+                if (wide)
+                  Expanded(flex: 2, child: passwordField)
+                else
+                  passwordField,
               ],
             );
           }),

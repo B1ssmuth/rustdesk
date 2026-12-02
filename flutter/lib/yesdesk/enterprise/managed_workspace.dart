@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../theme.dart';
 import '../widgets.dart';
 import '../ssh/widgets/ssh_strings.dart';
 import 'corporate_session.dart';
@@ -93,12 +94,20 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
 
   String _value(Object? value) => value?.toString() ?? '—';
 
+  bool _agentFresh(Map<String, dynamic> row) =>
+      row['agent_registered'] == true && row['online'] == true;
+
   String _status(Map<String, dynamic> row) {
-    if (row['agent_registered'] != true) return t('No agent', 'Без агента');
-    return row['online'] == true
-        ? t('Online', 'В сети')
-        : t('Offline', 'Не в сети');
+    if (row['agent_registered'] != true) {
+      return t('No inventory agent', 'Агент не зарегистрирован');
+    }
+    return _agentFresh(row)
+        ? t('Agent reporting', 'Агент на связи')
+        : t('Agent status stale', 'Статус агента устарел');
   }
+
+  String _activeEmployee(Map<String, dynamic> row) =>
+      _value(_agentFresh(row) ? row['windows_user'] : null);
 
   void _select(Map<String, dynamic> row) => setState(() {
         _selected = row;
@@ -141,7 +150,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
           maxLines: 1, overflow: TextOverflow.ellipsis),
       subtitle: Text(
           [
-            if (_columns.contains('user')) _value(row['windows_user']),
+            if (_columns.contains('user')) _activeEmployee(row),
             if (_columns.contains('status')) _status(row),
             if (_columns.contains('id')) _value(row['yesdesk_id']),
           ].join(' · '),
@@ -194,7 +203,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                 _detail(t('Hotel', 'Отель'),
                     _hotelName(row['hotel'] as String? ?? '')),
                 _detail(t('Active employee', 'Активный сотрудник'),
-                    _value(row['windows_user'])),
+                    _activeEmployee(row)),
                 YesDeskCredential(
                   label: 'YES Desk ID',
                   value: _value(id),
@@ -248,9 +257,15 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                     return ListView(children: [
                       for (final entry in snapshot.data as List)
                         ListTile(
-                            title: Text(_value(entry['username'])),
-                            subtitle: Text(
-                                '${entry['transport']} · ${entry['kind']} · ${entry['observed_at']}')),
+                          title: Text(_value(entry['username'])),
+                          subtitle: Text([
+                            _value(entry['transport']),
+                            entry['kind'] == 'active'
+                                ? t('Active when observed', 'Был активен')
+                                : _value(entry['kind']),
+                            _value(entry['observed_at']),
+                          ].join(' · ')),
+                        ),
                     ]);
                   }),
             ])),
@@ -293,22 +308,23 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   Widget _connectionActions(Map<String, dynamic> row) {
     final id = row['yesdesk_id'] as String?;
     final validId = id != null && _yesDeskId.hasMatch(id);
-    final online = row['agent_registered'] == true && row['online'] == true;
-    final reason = !online
-        ? t('This computer is unavailable.', 'Компьютер сейчас недоступен.')
-        : !validId
-            ? t('A valid YES Desk ID is required.',
-                'Требуется корректный YES Desk ID.')
-            : null;
+    final warning = !_agentFresh(row)
+        ? t('Transport availability is unknown without a current agent report.',
+            'Актуальных данных агента нет. Доступность транспорта неизвестна.')
+        : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         FilledButton(
-          onPressed:
-              online && validId && !_launching ? () => _launch(id) : null,
+          onPressed: validId && !_launching ? () => _launch(id) : null,
           child: Text(t('Connect', 'Подключиться')),
         ),
-        if (reason != null) Text(reason),
+        if (!validId)
+          Text(t('A valid YES Desk ID is required.',
+              'Требуется корректный YES Desk ID.')),
+        if (warning != null)
+          Text(warning,
+              style: TextStyle(color: YesDeskColors.of(context).warning)),
       ],
     );
   }
@@ -396,9 +412,9 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                 }),
                 items: [
                   for (final entry in {
-                    'all': t('All statuses', 'Все статусы'),
-                    'online': t('Online', 'В сети'),
-                    'offline': t('Offline', 'Не в сети'),
+                    'all': t('All agent statuses', 'Все статусы агента'),
+                    'online': t('Agent reporting', 'Агент на связи'),
+                    'offline': t('Stale agent status', 'Статус агента устарел'),
                     'no_agent': t('No agent', 'Без агента'),
                   }.entries)
                     DropdownMenuItem(

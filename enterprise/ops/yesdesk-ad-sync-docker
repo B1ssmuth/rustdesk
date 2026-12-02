@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+docker_bin=$(command -v docker)
+cidfile="${RUNTIME_DIRECTORY:-/run/yesdesk-ad-sync}/container.cid"
+if [[ ${1:-} == cleanup ]]; then
+    if [[ -s $cidfile ]]; then
+        read -r container < "$cidfile" || [[ -n $container ]]
+        if [[ $container =~ ^[[:xdigit:]]{64}$ ]]; then
+            if "$docker_bin" container inspect "$container" >/dev/null 2>&1; then
+                "$docker_bin" container rm -f "$container" >/dev/null
+            elif ! "$docker_bin" info >/dev/null 2>&1; then
+                echo 'Docker unavailable during AD sync cleanup' >&2
+                exit 1
+            fi
+            rm -f -- "$cidfile"
+        fi
+    fi
+    exit 0
+fi
+
+case ${1:-} in
+    sync) command=(python -u ad_sync.py) ;;
+    status) command=(python -u ad_sync.py --status) ;;
+    *) echo 'Usage: yesdesk-ad-sync-docker sync|status|cleanup' >&2; exit 64 ;;
+esac
+
+: "${AD_SYNC_IMAGE:?Configure a local management image}"
+: "${AD_SYNC_SCRIPT:?Configure the reviewed ad_sync.py path}"
+: "${AD_SYNC_DB_NETWORK:?Configure the PostgreSQL Docker network}"
+: "${AD_SYNC_DATABASE_FILE:?Configure the existing database credential file}"
+container_args=(--pull=never --workdir /srv/management --read-only --cap-drop=ALL --security-opt=no-new-privileges
+    --env PYTHONDONTWRITEBYTECODE=1 --network "$AD_SYNC_DB_NETWORK"
+    --mount "type=bind,source=${AD_SYNC_SCRIPT},target=/srv/management/ad_sync.py,readonly"
+    --env YESDESK_DATABASE_URL_FILE=/run/yesdesk-secrets/database-url
+    --mount "type=bind,source=${AD_SYNC_DATABASE_FILE},target=/run/yesdesk-secrets/database-url,readonly")
+
+if [[ $1 == status ]]; then
+    exec "$docker_bin" run --rm "${container_args[@]}" "$AD_SYNC_IMAGE" "${command[@]}"
+fi
+
+: "${AD_SYNC_LDAP_NETWORK:?Configure a Docker network with LDAPS egress}"
+: "${AD_SYNC_PASSWORD_FILE:?Configure the existing LDAP password file}"
+: "${AD_SYNC_CA_FILE:?Configure the trusted corporate CA file}"
+: "${AD_SYNC_HOTELS_FILE:?Configure the existing AD OU rules file}"
+: "${YESDESK_AD_HOST:?Configure the DC name from its TLS certificate}"
+: "${YESDESK_AD_BASE:?Configure the AD search base}"
+: "${YESDESK_AD_BIND:?Configure the read-only AD bind identity}"
+container_args+=(
+    --env YESDESK_AD_HOST --env YESDESK_AD_PORT --env YESDESK_AD_BASE --env YESDESK_AD_BIND
+    --env YESDESK_AD_PASSWORD_FILE=/run/yesdesk-secrets/ldap-password
+    --env YESDESK_AD_CA_FILE=/run/yesdesk-secrets/corporate-ca.pem
+    --mount "type=bind,source=${AD_SYNC_PASSWORD_FILE},target=/run/yesdesk-secrets/ldap-password,readonly"
+    --mount "type=bind,source=${AD_SYNC_CA_FILE},target=/run/yesdesk-secrets/corporate-ca.pem,readonly"
+    --env YESDESK_AD_HOTEL_RULES_FILE=/run/yesdesk-secrets/hotels.json
+    --mount "type=bind,source=${AD_SYNC_HOTELS_FILE},target=/run/yesdesk-secrets/hotels.json,readonly")
+
+printf 'AD synchronization started at %s\n' "$(date -u +%FT%TZ)"
+container=$("$docker_bin" create --rm --cidfile "$cidfile" --name yesdesk-ad-sync-job \
+    "${container_args[@]}" "$AD_SYNC_IMAGE" "${command[@]}")
+if [[ $AD_SYNC_LDAP_NETWORK != "$AD_SYNC_DB_NETWORK" ]]; then
+    "$docker_bin" network connect "$AD_SYNC_LDAP_NETWORK" "$container"
+fi
+exec "$docker_bin" start --attach "$container"

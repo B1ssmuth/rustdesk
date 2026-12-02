@@ -509,6 +509,15 @@ class PostgresTests(unittest.TestCase):
         self.assertTrue(any(row["id"] == self.device and not row["agent_registered"] for row in rows))
         path = f"/v2/devices/{machine}"
         self.assertEqual(client.get(path + "/history", headers=authorization).json()[0]["current"], True)
+        with psycopg.connect(database_url()) as db:
+            db.execute("UPDATE devices SET last_heartbeat=now()-interval '3 minutes' WHERE id=%s",
+                       (machine,))
+        stale = client.get("/v2/devices?q=WINTEST", headers=authorization).json()[0]
+        self.assertEqual(stale["yesdesk_id"], "123456700")
+        self.assertFalse(stale["online"])
+        self.assertIsNone(stale["windows_user"])
+        self.assertFalse(client.get(path + "/history", headers=authorization).json()[0]["current"])
+        self.assertEqual(client.post("/v2/agents/inventory", headers=headers, json=data).status_code, 200)
         self.assertEqual(client.put(path + "/preferences", headers=authorization,
                                     json={"favorite": True, "group_name": "Lab"}).status_code, 200)
         self.assertEqual(client.get("/v2/devices", headers=authorization).json()[0]["group_name"], "Lab")
