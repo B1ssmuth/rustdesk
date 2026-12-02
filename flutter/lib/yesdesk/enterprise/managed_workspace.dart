@@ -305,7 +305,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
       children: [
         FilledButton(
           onPressed:
-              online && validId && !_launching ? () => _launch(id!) : null,
+              online && validId && !_launching ? () => _launch(id) : null,
           child: Text(t('Connect', 'Подключиться')),
         ),
         if (reason != null) Text(reason),
