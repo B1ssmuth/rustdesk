@@ -1,13 +1,9 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:uuid/uuid.dart';
+import 'package:flutter/services.dart';
 
-import '../../common.dart' show isWindows;
-import '../../desktop/pages/remote_page.dart';
-import '../../desktop/widgets/remote_toolbar.dart';
-import '../../models/model.dart' show ConnType;
-import '../../models/platform_model.dart';
+import '../widgets.dart';
 import '../ssh/widgets/ssh_strings.dart';
 import 'corporate_session.dart';
 
@@ -21,6 +17,7 @@ class ManagedWorkspace extends StatefulWidget {
       required this.query,
       required this.tiles,
       required this.favorites,
+      required this.onConnect,
       this.api});
 
   final String language;
@@ -28,12 +25,15 @@ class ManagedWorkspace extends StatefulWidget {
   final bool tiles;
   final bool favorites;
   final WorkspaceApi? api;
+  final Future<void> Function(String id) onConnect;
 
   @override
   State<ManagedWorkspace> createState() => _ManagedWorkspaceState();
 }
 
 class _ManagedWorkspaceState extends State<ManagedWorkspace> {
+  static final _yesDeskId = RegExp(r'^[A-Za-z0-9_-]{4,32}$');
+
   Timer? _search;
   late final Timer _refresh;
   int _offset = 0;
@@ -43,7 +43,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   final _columns = {'user', 'status', 'id'};
   Map<String, dynamic>? _selected;
   Future<dynamic>? _history;
-  Future<dynamic>? _connectionOptions;
   late Future<dynamic> _data;
   String? _notice;
   bool _treeVisible = true;
@@ -105,9 +104,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
         _selected = row;
         final id = row['device_id'];
         _history = id == null ? null : request('/v2/devices/$id/history');
-        _connectionOptions = id == null || row['agent_registered'] != true
-            ? null
-            : request('/v2/devices/$id/connection-options');
         _notice = null;
       });
 
@@ -130,63 +126,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
       if (mounted)
         setState(() => _notice = t('Could not update device preferences.',
             'Не удалось сохранить настройки устройства.'));
-    }
-  }
-
-  Future<void> _assignHotel(Map<String, dynamic> row) async {
-    final source =
-        row['device_id'] == null || row['manual_hotel_source'] == 'ad'
-            ? 'ad'
-            : 'device';
-    final id = source == 'ad' ? row['ad_id'] : row['device_id'];
-    if (id == null || !corporateSession.isAdmin) return;
-    var value = (row['manual_hotel'] ?? row['hotel'] ?? '') as String;
-    final save = await showDialog<bool>(
-      context: context,
-      builder: (dialog) => AlertDialog(
-        title: Text(t('Assign hotel', 'Привязка к отелю')),
-        content: TextFormField(
-          initialValue: value,
-          autofocus: true,
-          maxLength: 128,
-          decoration: InputDecoration(labelText: t('Hotel', 'Отель')),
-          onChanged: (input) => value = input,
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialog),
-            child: Text(t('Cancel', 'Отмена')),
-          ),
-          if (row['manual_hotel'] != null)
-            TextButton(
-              onPressed: () => Navigator.pop(dialog, false),
-              child: Text(t('Clear assignment', 'Снять привязку')),
-            ),
-          FilledButton(
-            onPressed: () {
-              if (value.trim().isNotEmpty) Navigator.pop(dialog, true);
-            },
-            child: Text(t('Save', 'Сохранить')),
-          ),
-        ],
-      ),
-    );
-    if (save == null || !mounted || !corporateSession.isAdmin) return;
-    try {
-      await request('/v2/catalog/$source/$id/hotel', method: 'PUT', body: {
-        'hotel': save ? value.trim() : null,
-      });
-      if (mounted) {
-        setState(() {
-          _selected = null;
-          _load();
-        });
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() => _notice =
-            t('Hotel assignment failed.', 'Не удалось изменить привязку.'));
-      }
     }
   }
 
@@ -221,11 +160,17 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   }
 
   Widget _details(Map<String, dynamic> row) {
-    final hardware = row['metadata'] as Map<String, dynamic>;
-    final users = row['windows_users'] as List?;
-    final displayUsers = users?.isNotEmpty == true
-        ? users!.join(', ')
-        : _value(row['windows_user']);
+    final hardware = row['metadata'] as Map<String, dynamic>? ?? {};
+    final material = MaterialLocalizations.of(context);
+    final rawHeartbeat = row['last_heartbeat'];
+    final heartbeat = rawHeartbeat is String
+        ? DateTime.tryParse(rawHeartbeat)?.toLocal()
+        : null;
+    final lastSeen = heartbeat == null
+        ? '—'
+        : '${material.formatShortDate(heartbeat)} '
+            '${material.formatTimeOfDay(TimeOfDay.fromDateTime(heartbeat))}';
+    final id = row['yesdesk_id'] as String?;
     return DefaultTabController(
         length: 2,
         child: Column(
@@ -233,6 +178,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
           children: [
             ListTile(
               title: Text(_value(row['hostname'])),
+              subtitle: Text(_status(row)),
               trailing: IconButton(
                   icon: const Icon(Icons.close),
                   tooltip: t('Close', 'Закрыть'),
@@ -245,36 +191,32 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
             Expanded(
                 child: TabBarView(children: [
               ListView(padding: const EdgeInsets.all(12), children: [
-                Text(_value(row['dns_name'])),
-                if ((row['ou_path'] as List).isNotEmpty)
-                  Text((row['ou_path'] as List).join(' / ')),
-                Text(_hotelName(row['hotel'] as String? ?? '')),
-                if (corporateSession.isAdmin)
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: TextButton(
-                      onPressed: () => _assignHotel(row),
-                      child: Text(t('Assign hotel', 'Привязать к отелю')),
-                    ),
-                  ),
-                Text(_status(row)),
-                Text(
-                    '${t('Windows user', 'Пользователь Windows')} · $displayUsers'),
-                Text('YES Desk ID · ${_value(row['yesdesk_id'])}'),
-                Text(
-                    '${t('Agent', 'Агент')} · ${_value(hardware['agent_version'])}'),
-                Text(
-                    '${t('Heartbeat', 'Последняя связь')} · ${_value(row['last_heartbeat'])}'),
-                for (final field in ['domain', 'os', 'model', 'cpu'])
-                  if (hardware[field] != null) Text(_value(hardware[field])),
-                if (hardware['ram_bytes'] case final int ram)
-                  Text('RAM ${(ram / (1 << 30)).toStringAsFixed(1)} GiB'),
-                if (hardware['addresses'] case final List addresses)
-                  Text(addresses.join(', ')),
-                if (hardware['disks'] case final List disks)
-                  for (final disk in disks)
-                    Text(
-                        '${disk['name']} · ${(disk['bytes'] / (1 << 30)).toStringAsFixed(1)} GiB'),
+                _detail(t('Hotel', 'Отель'),
+                    _hotelName(row['hotel'] as String? ?? '')),
+                _detail(t('Active employee', 'Активный сотрудник'),
+                    _value(row['windows_user'])),
+                YesDeskCredential(
+                  label: 'YES Desk ID',
+                  value: _value(id),
+                  copyLabel: t('Copy ID', 'Скопировать ID'),
+                  onCopy: id == null || id.isEmpty
+                      ? null
+                      : () => Clipboard.setData(ClipboardData(text: id)),
+                ),
+                _detail(t('IP address', 'IP-адрес'),
+                    (hardware['addresses'] as List?)?.join(', ') ?? '—'),
+                _detail(t('Operating system', 'Операционная система'),
+                    _value(hardware['os'])),
+                _detail('CPU', _value(hardware['cpu'])),
+                _detail('RAM', _size(hardware['ram_bytes'])),
+                _detail(
+                    t('Disks', 'Диски'),
+                    [
+                      if (hardware['disks'] case final List disks)
+                        for (final disk in disks.whereType<Map>())
+                          '${_value(disk['name'])} · ${_size(disk['bytes'])}',
+                    ].join('\n')),
+                _detail(t('Last seen', 'Последняя связь'), lastSeen),
                 if (row['agent_registered'] == true)
                   TextFormField(
                       key: ValueKey(row['device_id']),
@@ -285,8 +227,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                       decoration: InputDecoration(
                           labelText: t('Group (Enter to save)',
                               'Группа (Enter для сохранения)'))),
-                const Divider(),
-                _connectionActions(),
               ]),
               FutureBuilder<dynamic>(
                   future: _history,
@@ -301,6 +241,10 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                               'История сеансов недоступна.')));
                     if (!snapshot.hasData)
                       return const Center(child: CircularProgressIndicator());
+                    if ((snapshot.data as List).isEmpty)
+                      return Center(
+                          child: Text(t('No session history.',
+                              'История сеансов пуста.')));
                     return ListView(children: [
                       for (final entry in snapshot.data as List)
                         ListTile(
@@ -310,89 +254,67 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                     ]);
                   }),
             ])),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: _connectionActions(row),
+            ),
           ],
         ));
   }
 
-  Future<void> _launch() async {
-    final device = _selected?['device_id'];
-    if (!isWindows || _launching || device is! String) return;
+  Widget _detail(String label, String value) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 5),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(label, style: Theme.of(context).textTheme.labelMedium),
+            SelectableText(value.isEmpty ? '—' : value),
+          ],
+        ),
+      );
+
+  String _size(Object? bytes) =>
+      bytes is num ? '${(bytes / (1 << 30)).toStringAsFixed(1)} GiB' : '—';
+
+  Future<void> _launch(String id) async {
     setState(() => _launching = true);
     try {
-      final options = await request('/v2/devices/$device/connection-options');
-      if (!mounted || _selected?['device_id'] != device) return;
-      final launch = options['launch'];
-      if (options['attended']?['available'] != true ||
-          launch is! Map ||
-          launch['device_id'] != device) {
-        throw StateError('Corporate launch unavailable');
-      }
-      final peer = launch['yesdesk_id'] as String;
-      if (bind.peerGetSessionsCount(
-              id: peer, connType: ConnType.defaultConn.index) >
-          0) {
-        throw StateError('Close the existing session first');
-      }
-      final credentials = corporateSession.connectionCredentials;
-      final session = const Uuid().v4obj();
-      final error = bind.sessionAddCorporateSync(
-          sessionId: session,
-          id: peer,
-          deviceId: device,
-          endpointKeyHex: launch['endpoint_key'] as String,
-          managementUrl: credentials.managementUrl,
-          operator: credentials.operator,
-          mode: 'consent',
-          accessToken: credentials.token);
-      if (error.isNotEmpty) throw StateError('Corporate session unavailable');
-      await Navigator.of(context).push<void>(MaterialPageRoute(
-          builder: (_) => RemotePage(
-              id: peer,
-              toolbarState: ToolbarState(),
-              sessionId: session,
-              corporateSessionPrepared: true)));
+      await widget.onConnect(id);
     } catch (_) {
-      if (mounted)
-        setState(() => _notice = t('Could not start corporate connection.',
-            'Не удалось начать корпоративное подключение.'));
+      if (mounted) {
+        setState(() => _notice = t('Could not start the connection.',
+            'Не удалось начать подключение.'));
+      }
     } finally {
       if (mounted) setState(() => _launching = false);
     }
   }
 
-  Widget _connectionActions() => Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (_connectionOptions != null)
-            FutureBuilder<dynamic>(
-              future: _connectionOptions,
-              builder: (context, snapshot) {
-                if (snapshot.hasError) {
-                  return Text(t('Access policy unavailable.',
-                      'Политика доступа недоступна.'));
-                }
-                final options = snapshot.data;
-                final consent = isWindows &&
-                    options is Map &&
-                    options['attended']?['available'] == true;
-                return Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      FilledButton(
-                          onPressed: consent && !_launching ? _launch : null,
-                          child: Text(t('Corporate connection',
-                              'Корпоративное подключение'))),
-                      if (!consent)
-                        Text(t('Corporate connection is unavailable.',
-                            'Корпоративное подключение недоступно.')),
-                    ]);
-              },
-            ),
-        ],
-      );
+  Widget _connectionActions(Map<String, dynamic> row) {
+    final id = row['yesdesk_id'] as String?;
+    final validId = id != null && _yesDeskId.hasMatch(id);
+    final online = row['agent_registered'] == true && row['online'] == true;
+    final reason = !online
+        ? t('This computer is unavailable.', 'Компьютер сейчас недоступен.')
+        : !validId
+            ? t('A valid YES Desk ID is required.',
+                'Требуется корректный YES Desk ID.')
+            : null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        FilledButton(
+          onPressed:
+              online && validId && !_launching ? () => _launch(id!) : null,
+          child: Text(t('Connect', 'Подключиться')),
+        ),
+        if (reason != null) Text(reason),
+      ],
+    );
+  }
 
   String _hotelName(String value) =>
-      value.isEmpty ? t('Unassigned', 'Без отеля') : value;
+      value.isEmpty ? t('No hotel', 'Без отеля') : value;
 
   Widget _tree(List hotels) => ListView(children: [
         ListTile(
@@ -535,12 +457,14 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                                   maxCrossAxisExtent: 300, mainAxisExtent: 90),
                           itemBuilder: (_, index) =>
                               Card(child: _record(rows[index])))
-                      : _hotel == null
+                      : _hotel == null && widget.query.trim().isEmpty
                           ? _hotelComputers(rows)
                           : ListView.builder(
                               itemCount: rows.length,
                               itemBuilder: (_, index) => _record(rows[index]));
-              final narrow = bounds.maxWidth < (_treeVisible ? 900 : 690);
+              final narrow = bounds.maxWidth <
+                  MediaQuery.textScalerOf(context)
+                      .scale(_treeVisible ? 900 : 690);
               final catalog = !_treeVisible
                   ? list
                   : narrow
@@ -562,11 +486,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                   const VerticalDivider(width: 1),
                   SizedBox(width: 315, child: _details(selected)),
                 ]);
-              return Column(children: [
-                Expanded(child: catalog),
-                const Divider(height: 1),
-                Expanded(flex: 2, child: _details(selected)),
-              ]);
+              return _details(selected);
             })),
             if (_offset > 0 || data['has_next'] == true)
               Wrap(children: [

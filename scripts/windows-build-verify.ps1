@@ -55,6 +55,12 @@ function Assert-YesDeskMsi([string] $Path, [string] $Version) {
             if (@($files -eq 'YES_Desk.exe').Count -ne 1 -or $files -match '\.msi$|^(rustdesk|YES Desk)\.exe$') {
                 throw 'MSI file table has an unexpected runner or a nested MSI.'
             }
+            $actions = @(Get-MsiStrings $database 'SELECT `Action` FROM `CustomAction`')
+            $propertyNames = @(Get-MsiStrings $database 'SELECT `Property` FROM `Property`')
+            $controlIds = @(Get-MsiStrings $database 'SELECT `Control` FROM `Control`')
+            if (($actions + $propertyNames + $controlIds + $files) -match 'printer') {
+                throw 'The client MSI contains a remote printing option, action or driver.'
+            }
             $services = @(Get-MsiStrings $database 'SELECT `Name` FROM `ServiceInstall`')
             $controls = @(Get-MsiStrings $database 'SELECT `Name` FROM `ServiceControl`')
             if ($services.Count -ne 1 -or $services[0] -ne 'YES Desk' -or

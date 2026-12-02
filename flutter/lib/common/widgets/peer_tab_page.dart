@@ -23,7 +23,6 @@ import 'package:flutter_hbb/yesdesk/connections/desktop_connections_stub.dart'
     if (dart.library.io) 'package:flutter_hbb/yesdesk/connections/desktop_connections.dart';
 import 'package:flutter_hbb/yesdesk/ssh/widgets/ssh_strings.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/corporate_session.dart';
-import 'package:flutter_hbb/yesdesk/enterprise/corporate_account.dart';
 import 'package:flutter_hbb/yesdesk/theme.dart';
 import 'package:flutter_hbb/yesdesk/widgets.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -432,14 +431,6 @@ class _PeerTabPageState extends State<PeerTabPage>
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    if (desktop)
-                                      Align(
-                                        alignment: Alignment.centerRight,
-                                        child: WorkspaceAccount(
-                                            ru: workspaceLanguage
-                                                .toLowerCase()
-                                                .startsWith('ru')),
-                                      ),
                                     Align(
                                       alignment: Alignment.centerLeft,
                                       child: ConstrainedBox(
@@ -521,18 +512,16 @@ class _PeerTabPageState extends State<PeerTabPage>
     };
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Padding(
-        padding: const EdgeInsets.symmetric(horizontal: YesDeskSpace.sm),
-        child: Row(children: [
-          Expanded(
-              child: Text(labels.text('IT workspace', 'Рабочее пространство'),
-                  style: Theme.of(context).textTheme.titleMedium)),
-          WorkspaceAccount(ru: locale.toLowerCase().startsWith('ru')),
-        ]),
-      ),
-      Padding(
-        padding: const EdgeInsets.symmetric(horizontal: YesDeskSpace.sm),
+        padding: const EdgeInsets.symmetric(horizontal: YesDeskSpace.md),
         child: quickConnect,
       ),
+      if (corporateSession.profile != null)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+              YesDeskSpace.md, YesDeskSpace.md, YesDeskSpace.md, YesDeskSpace.xs),
+          child: Text(labels.text('IT workspace', 'Рабочее пространство IT'),
+              style: Theme.of(context).textTheme.titleMedium),
+        ),
       if (professional)
         Wrap(children: [
           ChoiceChip(

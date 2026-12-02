@@ -39,6 +39,11 @@ USER = "S-1-5-21-12-13-14-102"
 
 
 class ContractTests(unittest.TestCase):
+    def test_password_policy_accepts_ten_characters_and_keeps_argon2(self):
+        with self.assertRaises(ValueError):
+            hash_password("123456789")
+        self.assertTrue(hash_password("1234567890").startswith("$argon2id$"))
+
     def test_role_mapping_precedence_and_no_implicit_role(self):
         self.assertEqual(role_for({GROUPS["admin"], GROUPS["user"]}, GROUPS), "admin")
         self.assertEqual(role_for({GROUPS["support"]}, GROUPS), "support")
@@ -678,16 +683,32 @@ class PostgresTests(unittest.TestCase):
         self.assertEqual(client.get("/v2/workspace?q=no-longer-current", headers=headers).json()["rows"], [])
         no_agent = client.get("/v2/workspace", headers=headers, params={"hotel": "South Hotel", "status": "no_agent"})
         self.assertEqual([row["ad_id"] for row in no_agent.json()["rows"]], [str(ad_only)])
-        assignment = f"/v2/catalog/ad/{ad_only}/hotel"
-        self.assertEqual(client.put(assignment, json={"hotel": "Manual Hotel"}).status_code, 401)
-        self.assertEqual(client.put(assignment, headers=headers, json={"hotel": "Manual Hotel"}).status_code, 200)
-        with patch("ad_sync.read_directory", return_value=(snapshot, [], [(USER, "Ирина Тестова")])):
-            self.assertEqual(sync_directory(), 0)
-        rows = client.get("/v2/workspace?q=Manual Hotel", headers=headers).json()["rows"]
-        self.assertEqual([(row["ad_id"], row["manual_hotel"]) for row in rows], [(str(ad_only), "Manual Hotel")])
-        self.assertEqual(client.put(assignment, headers=headers, json={"hotel": None}).status_code, 200)
-        self.assertEqual(client.get("/v2/workspace?q=South Hotel", headers=headers).json()["rows"][0]["ad_id"],
-                         str(ad_only))
+        with psycopg.connect(database_url()) as db:
+            db.execute("UPDATE ad_workstations SET hostname=%s WHERE object_id=%s",
+                       ("А Ирина Тестова", ad_only))
+            db.execute("INSERT INTO catalog_hotel_overrides(source,computer_id,hotel) VALUES ('ad',%s,%s)",
+                       (ad_only, "Manual Hotel"))
+        ranked = client.get("/v2/workspace", headers=headers,
+                            params={"q": "ИРИНА   тестова"}).json()["rows"]
+        self.assertEqual([row["ad_id"] for row in ranked], [str(matched), str(ad_only)])
+        self.assertEqual(ranked[0]["windows_user"], "Ирина Тестова")
+        reverse_name = client.get("/v2/workspace", headers=headers,
+                                  params={"q": "тестова ирина"}).json()["rows"]
+        self.assertEqual([row["ad_id"] for row in reverse_name], [str(matched)])
+        for source, computer in (("ad", ad_only), ("device", self.device)):
+            assignment = f"/v2/catalog/{source}/{computer}/hotel"
+            self.assertEqual(client.put(assignment, json={"hotel": "Other Hotel"}).status_code, 401)
+            self.assertEqual(client.put(assignment, headers=headers,
+                                        json={"hotel": "Other Hotel"}).status_code, 410)
+            self.assertEqual(client.put(assignment, headers=headers, json={"hotel": None}).status_code, 410)
+        catalog = client.get("/v2/workspace", headers=headers).json()
+        self.assertEqual(catalog["hotels"], ["North Hotel", "South Hotel"])
+        self.assertEqual(next(row for row in catalog["rows"] if row["ad_id"] == str(ad_only))["hotel"],
+                         "South Hotel")
+        self.assertEqual(client.get("/v2/workspace?q=Manual Hotel", headers=headers).json()["rows"], [])
+        with psycopg.connect(database_url()) as db:
+            self.assertEqual(db.execute("SELECT hotel FROM catalog_hotel_overrides WHERE computer_id=%s",
+                                        (ad_only,)).fetchone(), ("Manual Hotel",))
         # Conflicting DNS registrations must never attach AD identity to either row.
         with psycopg.connect(database_url()) as db:
             duplicate = uuid4()

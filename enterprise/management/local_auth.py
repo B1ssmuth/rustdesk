@@ -61,9 +61,12 @@ class AdminProof(BaseModel):
     code: SecretStr = Field(min_length=6, max_length=6)
 
 
+MIN_PASSWORD_LENGTH = 10
+
+
 class PasswordChange(BaseModel):
     current: SecretStr = Field(min_length=1, max_length=256)
-    replacement: SecretStr = Field(min_length=14, max_length=256)
+    replacement: SecretStr = Field(min_length=MIN_PASSWORD_LENGTH, max_length=256)
 
 
 class Preference(BaseModel):
@@ -91,8 +94,8 @@ def token_hash(token):
 
 
 def hash_password(password):
-    if not 14 <= len(password) <= 256:
-        raise ValueError("Password must contain 14 to 256 characters")
+    if not MIN_PASSWORD_LENGTH <= len(password) <= 256:
+        raise ValueError(f"Password must contain {MIN_PASSWORD_LENGTH} to 256 characters")
     with HASH_SLOTS:
         return PASSWORDS.hash(password)
 
@@ -486,8 +489,10 @@ def install_routes(app, get_db, bearer, launch_identity):
                 raise ValueError()
         except ValueError:
             raise HTTPException(422, "Invalid OU path") from None
+        q = " ".join(q.split())
         rows = db.execute(
-            """WITH a AS (SELECT *,count(*) OVER (PARTITION BY lower(rtrim(dns_name,'.'))) AS candidates
+            """WITH search AS (SELECT string_to_array(lower(%(q)s),' ') AS terms),
+               a AS (SELECT *,count(*) OVER (PARTITION BY lower(rtrim(dns_name,'.'))) AS candidates
                           FROM ad_workstations),
                d AS (SELECT *,count(*) OVER (PARTITION BY lower(rtrim(dns_name,'.'))) AS candidates
                      FROM devices WHERE enabled),
@@ -496,27 +501,32 @@ def install_routes(app, get_db, bearer, launch_identity):
                      COALESCE(d.hostname,a.hostname) AS hostname,
                      COALESCE(d.dns_name,a.dns_name) AS dns_name,
                      COALESCE(a.ou_path,'{}') AS ou_path,d.yesdesk_id,d.last_heartbeat,
-                     COALESCE(dm.hotel,am.hotel,a.hotel,'') AS hotel,
-                     COALESCE(dm.hotel,am.hotel) AS manual_hotel,
-                     CASE WHEN dm.hotel IS NOT NULL THEN 'device'
-                          WHEN am.hotel IS NOT NULL THEN 'ad' END AS manual_hotel_source,
+                     COALESCE(a.hotel,'') AS hotel,
                      d.agent_hash IS NOT NULL AS agent_registered,COALESCE(d.metadata,'{}') AS metadata,
                      d.agent_hash IS NOT NULL AND
                          COALESCE(d.last_heartbeat > now()-interval '2 minutes', false) AS online,
                      COALESCE(p.favorite,false) AS favorite, COALESCE(p.group_name,'') AS group_name,
-                     person.names[1] AS windows_user, COALESCE(person.names,'{}') AS windows_users
+                     person.names[1] AS windows_user, COALESCE(person.names,'{}') AS windows_users,
+                     COALESCE(person.matches,false) AS active_user_match
                   FROM a FULL OUTER JOIN d
                     ON (CASE WHEN a.candidates=1 THEN lower(NULLIF(rtrim(a.dns_name,'.'),'')) END)
                        = (CASE WHEN d.candidates=1 THEN lower(NULLIF(rtrim(d.dns_name,'.'),'')) END)
-                  LEFT JOIN catalog_hotel_overrides dm ON dm.source='device' AND dm.computer_id=d.id
-                  LEFT JOIN catalog_hotel_overrides am ON am.source='ad' AND am.computer_id=a.object_id
+                  CROSS JOIN search
                   LEFT JOIN local_device_preferences p ON p.device_id=d.id AND p.username=%(username)s
                   LEFT JOIN LATERAL (
-                     SELECT array_agg(COALESCE(u.display_name,w.username)
-                             ORDER BY (w.transport='console') DESC,w.logon_at DESC,w.session_id,w.user_sid) AS names
-                     FROM windows_sessions w LEFT JOIN ad_catalog_users u ON u.sid=w.user_sid
-                     WHERE w.device_id=d.id AND w.current AND w.state='active'
-                       AND d.agent_hash IS NOT NULL AND d.last_heartbeat > now()-interval '2 minutes'
+                     SELECT array_agg(name ORDER BY matches DESC,console DESC,logon_at DESC,session_id,user_sid) AS names,
+                            bool_or(matches) AS matches
+                     FROM (
+                       SELECT COALESCE(u.display_name,w.username) AS name,
+                              w.transport='console' AS console,w.logon_at,w.session_id,w.user_sid,
+                              %(q)s<>'' AND NOT EXISTS (
+                                SELECT 1 FROM unnest(search.terms) AS term
+                                WHERE strpos(lower(COALESCE(u.display_name,w.username)),term)=0
+                              ) AS matches
+                       FROM windows_sessions w LEFT JOIN ad_catalog_users u ON u.sid=w.user_sid
+                       WHERE w.device_id=d.id AND w.current AND w.state='active'
+                         AND d.agent_hash IS NOT NULL AND d.last_heartbeat > now()-interval '2 minutes'
+                     ) active
                   ) person ON true
                )
                SELECT * FROM projected
@@ -526,10 +536,10 @@ def install_routes(app, get_db, bearer, launch_identity):
                  AND CASE %(status)s WHEN 'online' THEN online
                        WHEN 'offline' THEN agent_registered AND NOT online
                        WHEN 'no_agent' THEN NOT agent_registered ELSE true END
-                 AND (%(q)s='' OR strpos(lower(concat_ws(' ',hostname,dns_name,hotel,
+                 AND (%(q)s='' OR active_user_match OR strpos(lower(concat_ws(' ',hostname,dns_name,hotel,
                       array_to_string(windows_users,' '),yesdesk_id,metadata->'addresses',
                       array_to_string(ou_path,' '))),lower(%(q)s))>0)
-               ORDER BY CASE WHEN %(sort)s='heartbeat' THEN last_heartbeat END DESC NULLS LAST,
+               ORDER BY active_user_match DESC, CASE WHEN %(sort)s='heartbeat' THEN last_heartbeat END DESC NULLS LAST,
                         lower(hostname),device_id,ad_id LIMIT 101 OFFSET %(offset)s""",
             dict(username=user["username"], q=q, favorites=favorites, units=units,
                  depth=len(units), hotel=hotel, status=status, sort=sort, offset=offset),
@@ -539,10 +549,6 @@ def install_routes(app, get_db, bearer, launch_identity):
         ).fetchall()
         hotels = db.execute(
             """SELECT hotel FROM ad_workstations WHERE hotel<>''
-               UNION SELECT o.hotel FROM catalog_hotel_overrides o JOIN ad_workstations a
-                   ON o.source='ad' AND o.computer_id=a.object_id
-               UNION SELECT o.hotel FROM catalog_hotel_overrides o JOIN devices d
-                   ON o.source='device' AND o.computer_id=d.id AND d.enabled
                ORDER BY hotel"""
         ).fetchall()
         sync = db.execute("SELECT attempted_at,successful_at,result,computer_count FROM ad_sync_status").fetchone()
@@ -552,22 +558,8 @@ def install_routes(app, get_db, bearer, launch_identity):
 
     @app.put("/v2/catalog/{source}/{computer_id}/hotel")
     def assign_hotel(source: Literal["ad", "device"], computer_id: UUID, payload: HotelAssignment,
-                     db: Db, user: Annotated[dict, Depends(mutation_admin)]):
-        lookup = ("SELECT 1 FROM ad_workstations WHERE object_id=%s" if source == "ad" else
-                  "SELECT 1 FROM devices WHERE id=%s AND enabled")
-        if not db.execute(lookup, (computer_id,)).fetchone():
-            raise HTTPException(404, "Computer unavailable")
-        if payload.hotel is None:
-            db.execute("DELETE FROM catalog_hotel_overrides WHERE source=%s AND computer_id=%s",
-                       (source, computer_id))
-        else:
-            db.execute(
-                """INSERT INTO catalog_hotel_overrides (source,computer_id,hotel) VALUES (%s,%s,%s)
-                   ON CONFLICT (source,computer_id) DO UPDATE SET hotel=excluded.hotel""",
-                (source, computer_id, payload.hotel),
-            )
-        write_audit(db, user["username"], "assign_hotel", computer_id, source)
-        return {"hotel": payload.hotel}
+                     user: Annotated[dict, Depends(mutation_admin)]):
+        raise HTTPException(410, "Hotels are assigned by Active Directory OU")
 
     @app.get("/v2/devices/{device_id}/history")
     def history(device_id: UUID, db: Db, user: Annotated[dict, Depends(directory)]):

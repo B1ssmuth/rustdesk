@@ -198,17 +198,6 @@ def apply_display_name(display_name):
         encoding="utf-8",
     )
 
-def configure_yesdesk_printer():
-    path = Path(sys.argv[0]).parent / "CustomActions/RemotePrinter.cpp"
-    content = path.read_text(encoding="utf-8")
-    for field in ("RD_PRINTER_PORT", "RD_PRINTER_NAME"):
-        content = content.replace(
-            f'{field} = L"RustDesk Printer";', f'{field} = L"YES Desk Printer";'
-        )
-    content = content.replace("RD_KEEP_SHARED_DRIVER = false;", "RD_KEEP_SHARED_DRIVER = true;")
-    path.write_text(content, encoding="utf-8")
-
-
 def replace_app_name_in_custom_actions(app_name):
     custion_actions_dir = Path(sys.argv[0]).parent.joinpath("CustomActions")
     for file_path in chain(custion_actions_dir.glob("*.cpp"), custion_actions_dir.glob("*.h")):
@@ -216,7 +205,6 @@ def replace_app_name_in_custom_actions(app_name):
             lines = f.readlines()
         for i, line in enumerate(lines):
             line = re.sub(r"\bRustDesk\b", app_name, line)
-            line = line.replace(f"{app_name} v4 Printer Driver", "RustDesk v4 Printer Driver")
             lines[i] = line
         with open(file_path, "w", encoding="utf-8") as f:
             f.writelines(lines)
@@ -599,7 +587,5 @@ if __name__ == "__main__":
         sys.exit(-1)
 
     apply_display_name(args.display_name or args.app_name)
-    if args.yesdesk:
-        configure_yesdesk_printer()
-    elif app_name != "RustDesk":
+    if not args.yesdesk and app_name != "RustDesk":
         replace_app_name_in_custom_actions(args.app_name)

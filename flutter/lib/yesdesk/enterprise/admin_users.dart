@@ -121,8 +121,8 @@ class _AdminUsersState extends State<AdminUsers> {
                     autocorrect: false,
                     onChanged: (v) => password = v,
                     decoration: InputDecoration(
-                        labelText: t('Initial password (14+ characters)',
-                            'Первоначальный пароль (от 14 символов)'))),
+                        labelText: t('Initial password (10+ characters)',
+                            'Первоначальный пароль (от 10 символов)'))),
             ],
           )),
           actions: [

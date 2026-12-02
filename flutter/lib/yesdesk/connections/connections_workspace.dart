@@ -659,16 +659,6 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
     });
   }
 
-  Widget _sourcePanel(String title, Widget content) => Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-              child: Text(title)),
-          Expanded(child: content),
-        ],
-      );
-
   @override
   Widget build(BuildContext context) {
     final catalog = _catalog;
@@ -678,13 +668,13 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
         ? profile
         : null;
     final enabled = catalog != null && !_loadFailed && !_writing;
-    final combined = widget.managementAvailable && _query.trim().isNotEmpty;
     final managed = ManagedWorkspace(
         key: _managedWorkspaceKey,
         language: widget.language,
         query: _query,
         tiles: _tiles,
         favorites: _filter == CatalogFilter.favorites,
+        onConnect: (id) => widget.launcher.openRemoteDesktop(id, false),
         api: widget.managementApi);
     final local = _loadFailed
         ? Center(
@@ -751,7 +741,7 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
               ),
             ),
           ),
-          if (widget.managementAvailable && !combined)
+          if (widget.managementAvailable)
             Wrap(children: [
               ChoiceChip(
                   label:
@@ -789,33 +779,7 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
             const LinearProgressIndicator(minHeight: 2),
           const Divider(height: 1),
           Expanded(
-            child: combined
-                ? LayoutBuilder(builder: (context, bounds) {
-                    final personalResult = Expanded(
-                        child: _sourcePanel(
-                            t('Saved and discovered',
-                                'Сохранённые и обнаруженные'),
-                            local));
-                    final corporateResult = Expanded(
-                        child: _sourcePanel(
-                            t('Corporate devices', 'Корпоративные устройства'),
-                            managed));
-                    if (bounds.maxWidth >= 900) {
-                      return Row(children: [
-                        personalResult,
-                        const VerticalDivider(width: 1),
-                        corporateResult
-                      ]);
-                    }
-                    return Column(children: [
-                      personalResult,
-                      const Divider(height: 1),
-                      corporateResult
-                    ]);
-                  })
-                : _managed && widget.managementAvailable
-                    ? managed
-                    : local,
+            child: _managed && widget.managementAvailable ? managed : local,
           ),
         ]),
       ),

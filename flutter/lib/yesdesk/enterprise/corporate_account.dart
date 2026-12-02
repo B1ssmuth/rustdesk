@@ -4,13 +4,17 @@ import 'admin_users.dart';
 import 'corporate_session.dart';
 
 class CorporateAccount extends StatefulWidget {
-  const CorporateAccount({super.key});
+  const CorporateAccount({super.key, this.session});
+
+  final CorporateSession? session;
 
   @override
   State<CorporateAccount> createState() => _CorporateAccountState();
 }
 
 class _CorporateAccountState extends State<CorporateAccount> {
+  CorporateSession get session => widget.session ?? corporateSession;
+
   String? _loginError;
   bool _logoutFailed = false;
   final _username = TextEditingController();
@@ -39,8 +43,8 @@ class _CorporateAccountState extends State<CorporateAccount> {
               autocorrect: false,
               onChanged: (value) => replacement = value,
               decoration: InputDecoration(
-                  labelText: t('New password (14+ characters)',
-                      'Новый пароль (от 14 символов)'))),
+                  labelText: t('New password (10+ characters)',
+                      'Новый пароль (от 10 символов)'))),
         ]),
         actions: [
           TextButton(
@@ -54,10 +58,10 @@ class _CorporateAccountState extends State<CorporateAccount> {
     );
     if (submitted != true || !mounted) return;
     try {
-      await corporateSession.api('/v2/auth/password',
+      await session.api('/v2/auth/password',
           method: 'PUT',
           body: {'current': previous, 'replacement': replacement});
-      await corporateSession.signOut();
+      await session.signOut();
     } catch (_) {
       if (mounted)
         ScaffoldMessenger.of(context).showSnackBar(
@@ -81,22 +85,20 @@ class _CorporateAccountState extends State<CorporateAccount> {
     final ru = Localizations.localeOf(context).languageCode == 'ru';
     String t(String en, String russian) => ru ? russian : en;
     return ListenableBuilder(
-      listenable: corporateSession,
+      listenable: session,
       builder: (context, _) {
-        final profile = corporateSession.profile;
+        final profile = session.profile;
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             if (profile == null) ...[
-              Text(t('Remote access works without a corporate account.',
-                  'Удалённый доступ работает без корпоративного аккаунта.')),
-              if (!corporateSession.configured)
+              if (!session.configured)
                 Text(t('Corporate sign-in is unconfigured.',
                     'Корпоративный вход не настроен.')),
               if (_logoutFailed)
                 Text(t('Could not complete sign-out.',
                     'Не удалось полностью завершить выход.')),
-              if (corporateSession.configured) ...[
+              if (session.configured) ...[
                 TextField(
                     controller: _username,
                     decoration:
@@ -106,45 +108,45 @@ class _CorporateAccountState extends State<CorporateAccount> {
                     obscureText: true,
                     enableSuggestions: false,
                     autocorrect: false,
-                    decoration:
-                        InputDecoration(labelText: t('Password', 'Пароль'))),
+                    decoration: InputDecoration(
+                        labelText: t('Administrator password',
+                            'Пароль администратора'))),
                 TextField(
                     controller: _code,
                     keyboardType: TextInputType.number,
                     maxLength: 6,
                     decoration:
-                        InputDecoration(labelText: t('MFA code', 'Код MFA'))),
+                        InputDecoration(labelText: t('TOTP code', 'Код TOTP'))),
               ],
               OutlinedButton(
-                onPressed:
-                    corporateSession.configured && !corporateSession.signingIn
-                        ? () async {
-                            setState(() => _loginError = null);
-                            try {
-                              await corporateSession.signIn(
-                                  _username.text, _password.text, _code.text);
-                            } catch (error) {
-                              if (mounted)
-                                setState(() => _loginError = switch (error) {
-                                      CorporateApiError(statusCode: 401) => t(
-                                          'Invalid login, password or TOTP.',
-                                          'Неверный логин, пароль или TOTP.'),
-                                      CorporateApiError(statusCode: 403) =>
-                                        t('Access denied.', 'Доступ запрещён.'),
-                                      CorporateApiError(statusCode: 429) => t(
-                                          'Too many attempts. Try again later.',
-                                          'Слишком много попыток. Повторите позже.'),
-                                      _ => t('Corporate sign-in failed.',
-                                          'Не удалось войти в корпоративный аккаунт.'),
-                                    });
-                            } finally {
-                              if (mounted) {
-                                _password.clear();
-                                _code.clear();
-                              }
-                            }
+                onPressed: session.configured && !session.signingIn
+                    ? () async {
+                        setState(() => _loginError = null);
+                        try {
+                          await session.signIn(
+                              _username.text, _password.text, _code.text);
+                        } catch (error) {
+                          if (mounted)
+                            setState(() => _loginError = switch (error) {
+                                  CorporateApiError(statusCode: 401) => t(
+                                      'Invalid login, password or TOTP.',
+                                      'Неверный логин, пароль или TOTP.'),
+                                  CorporateApiError(statusCode: 403) =>
+                                    t('Access denied.', 'Доступ запрещён.'),
+                                  CorporateApiError(statusCode: 429) => t(
+                                      'Too many attempts. Try again later.',
+                                      'Слишком много попыток. Повторите позже.'),
+                                  _ => t('Corporate sign-in failed.',
+                                      'Не удалось войти в корпоративный аккаунт.'),
+                                });
+                        } finally {
+                          if (mounted) {
+                            _password.clear();
+                            _code.clear();
                           }
-                        : null,
+                        }
+                      }
+                    : null,
                 child: Text(t('Sign in with corporate account',
                     'Войти через корпоративную учётную запись')),
               ),
@@ -159,14 +161,14 @@ class _CorporateAccountState extends State<CorporateAccount> {
               }),
               Text(t('Session expires', 'Сеанс действителен до') +
                   ' ${DateTime.fromMillisecondsSinceEpoch(((profile['session_expires_at'] ?? profile['expires_at']) as int) * 1000)}'),
-              if (corporateSession.persistenceFailed)
+              if (session.persistenceFailed)
                 Text(t(
                     'Windows could not save this session. Sign in again after restarting.',
                     'Windows не сохранила сеанс. После перезапуска войдите снова.')),
               Wrap(
                 spacing: 8,
                 children: [
-                  if (corporateSession.isAdmin)
+                  if (session.isAdmin)
                     OutlinedButton(
                       onPressed: () => showDialog<void>(
                           context: context, builder: (_) => AdminUsers(ru: ru)),
@@ -180,7 +182,7 @@ class _CorporateAccountState extends State<CorporateAccount> {
                     onPressed: () async {
                       setState(() => _logoutFailed = false);
                       try {
-                        await corporateSession.signOut();
+                        await session.signOut();
                       } catch (_) {
                         if (mounted) setState(() => _logoutFailed = true);
                       }
@@ -207,7 +209,7 @@ class WorkspaceAccount extends StatelessWidget {
     void open() => showDialog<void>(
           context: context,
           builder: (context) => AlertDialog(
-            title: Text(t('Corporate account', 'Корпоративная учётная запись')),
+            title: Text(t('YES Desk Enterprise', 'YES Desk Enterprise')),
             scrollable: true,
             content: const SizedBox(width: 375, child: CorporateAccount()),
             actions: [
@@ -225,7 +227,7 @@ class WorkspaceAccount extends StatelessWidget {
             return OutlinedButton.icon(
                 onPressed: open,
                 icon: const Icon(Icons.login),
-                label: Text(t('Sign in', 'Войти')));
+                label: Text(t('Sign in to IT', 'Войти в IT')));
           }
           final role = switch (profile['role']) {
             'admin' => t('Administrator', 'Администратор'),
@@ -234,10 +236,21 @@ class WorkspaceAccount extends StatelessWidget {
           };
           return PopupMenuButton<String>(
             tooltip: t('Account menu', 'Меню аккаунта'),
-            onSelected: (action) {
+            onSelected: (action) async {
               if (action == 'users') {
                 showDialog<void>(
                     context: context, builder: (_) => AdminUsers(ru: ru));
+              } else if (action == 'signout') {
+                try {
+                  await corporateSession.signOut();
+                } catch (_) {
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                      content: Text(t('Could not complete sign-out.',
+                          'Не удалось полностью завершить выход.')),
+                    ));
+                  }
+                }
               } else {
                 open();
               }
@@ -246,6 +259,8 @@ class WorkspaceAccount extends StatelessWidget {
               PopupMenuItem(
                   value: 'account',
                   child: Text(t('Account settings', 'Настройки аккаунта'))),
+              PopupMenuItem(
+                  value: 'signout', child: Text(t('Sign out', 'Выйти'))),
               if (corporateSession.isAdmin)
                 PopupMenuItem(
                     value: 'users',

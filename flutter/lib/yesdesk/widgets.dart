@@ -256,74 +256,44 @@ class YesDeskQuickConnect extends StatelessWidget {
   }
 }
 
-/// Keep the main workspace mounted while opening the support panel at a narrow
-/// window size. In wide windows both panes are available at the same time.
 class YesDeskWorkspaceLayout extends StatelessWidget {
   const YesDeskWorkspaceLayout({
     super.key,
     required this.main,
     required this.support,
-    required this.showSupport,
     required this.header,
   });
 
-  static const wideWidth = 1040.0;
-
   final Widget main;
   final Widget support;
-  final bool showSupport;
-  final Widget Function(bool compact) header;
+  final Widget header;
 
   @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final compact = constraints.maxWidth < wideWidth;
-        final sideWidth = compact
-            ? constraints.maxWidth
-            : (constraints.maxWidth * .24).clamp(260.0, 312.0);
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            header(compact),
-            const Divider(height: 1),
-            Expanded(
-              child: Stack(
-                children: [
-                  Positioned.fill(
-                    right: compact ? 0 : sideWidth + 1,
-                    child: Visibility(
-                      visible: !compact || !showSupport,
-                      maintainState: true,
+  Widget build(BuildContext context) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          header,
+          const Divider(height: 1),
+          Expanded(
+            child: CustomScrollView(
+              slivers: [
+                SliverToBoxAdapter(child: support),
+                SliverLayoutBuilder(builder: (context, constraints) {
+                  final minimum = MediaQuery.textScalerOf(context).scale(440);
+                  final remaining = constraints.viewportMainAxisExtent -
+                      constraints.precedingScrollExtent;
+                  return SliverToBoxAdapter(
+                    child: SizedBox(
+                      height: remaining < minimum ? minimum : remaining,
                       child: main,
                     ),
-                  ),
-                  if (!compact)
-                    Positioned(
-                      top: 0,
-                      bottom: 0,
-                      right: sideWidth,
-                      child: const VerticalDivider(width: 1),
-                    ),
-                  Positioned(
-                    top: 0,
-                    bottom: 0,
-                    right: 0,
-                    width: sideWidth,
-                    child: Visibility(
-                      visible: !compact || showSupport,
-                      maintainState: true,
-                      child: support,
-                    ),
-                  ),
-                ],
-              ),
+                  );
+                }),
+              ],
             ),
-          ],
-        );
-      },
-    );
-  }
+          ),
+        ],
+      );
 }
 
 class YesDeskProtectedCredential extends StatefulWidget {

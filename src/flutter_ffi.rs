@@ -183,41 +183,6 @@ pub fn session_start(
     session_start_(&session_id, &id, events2ui)
 }
 
-pub fn session_add_corporate_sync(
-    session_id: SessionID,
-    id: String,
-    device_id: String,
-    endpoint_key_hex: String,
-    management_url: String,
-    operator: String,
-    mode: String,
-    access_token: String,
-) -> SyncReturn<String> {
-    let result = (|| -> ResultType<()> {
-        let api = reqwest::Url::parse(&management_url)?;
-        if api.scheme() != "https" || api.host().is_none() || api.query().is_some()
-            || api.fragment().is_some() || api.password().is_some() || !api.username().is_empty()
-            || mode != "consent" {
-            hbb_common::bail!("Invalid corporate connection parameters");
-        }
-        let mut endpoint_key = [0; 32];
-        hex::decode_to_slice(endpoint_key_hex, &mut endpoint_key)?;
-        let corporate = crate::client::CorporateConnection {
-            device: uuid::Uuid::parse_str(&device_id)?,
-            endpoint_key,
-            api,
-            operator,
-            mode,
-            token: access_token,
-        };
-        let session = session_add(&session_id, &id, false, false, false, false, false,
-            "", false, String::new(), false, None)?;
-        session.lc.write().unwrap().corporate = Some(corporate);
-        Ok(())
-    })();
-    SyncReturn(if result.is_ok() { String::new() } else { "Failed to create corporate session".to_owned() })
-}
-
 pub fn session_start_with_displays(
     events2ui: StreamSink<EventToUI>,
     session_id: SessionID,
@@ -2069,9 +2034,7 @@ pub fn session_printer_response(
     path: String,
     printer_name: String,
 ) {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.printer_response(id, path, printer_name);
-    }
+    let _ = (session_id, id, path, printer_name);
 }
 
 pub fn main_set_home_dir(_home: String) {
@@ -2790,32 +2753,11 @@ pub fn main_audio_support_loopback() -> SyncReturn<bool> {
 }
 
 pub fn main_get_printer_names() -> SyncReturn<String> {
-    #[cfg(target_os = "windows")]
-    return SyncReturn(
-        serde_json::to_string(&crate::platform::windows::get_printer_names().unwrap_or_default())
-            .unwrap_or_default(),
-    );
-    #[cfg(not(target_os = "windows"))]
-    return SyncReturn("".to_owned());
+    SyncReturn(String::new())
 }
 
 pub fn main_get_common(key: String) -> String {
-    if key == "is-printer-installed" {
-        #[cfg(target_os = "windows")]
-        {
-            return match remote_printer::is_rd_printer_installed(&get_app_name()) {
-                Ok(r) => r.to_string(),
-                Err(e) => e.to_string(),
-            };
-        }
-        #[cfg(not(target_os = "windows"))]
-        return false.to_string();
-    } else if key == "is-support-printer-driver" {
-        #[cfg(target_os = "windows")]
-        return crate::platform::is_win_10_or_greater().to_string();
-        #[cfg(not(target_os = "windows"))]
-        return false.to_string();
-    } else if key == "transfer-job-id" {
+    if key == "transfer-job-id" {
         return hbb_common::fs::get_next_job_id().to_string();
     } else if key == "is-remote-modify-enabled-by-control-permissions" {
         return match is_remote_modify_enabled_by_control_permissions() {
@@ -2881,38 +2823,6 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
 }
 
 pub fn main_set_common(_key: String, _value: String) {
-    #[cfg(target_os = "windows")]
-    if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
-        std::thread::spawn(move || {
-            let (success, msg) = match remote_printer::install_update_printer(&get_app_name()) {
-                Ok(_) => (true, "".to_owned()),
-                Err(e) => {
-                    let err = e.to_string();
-                    log::error!("Failed to install/update rd printer: {}", &err);
-                    (false, err)
-                }
-            };
-            if success {
-                // Use `ipc` to notify the server process to update the install option in the registry.
-                // Because `install_update_printer()` may prompt for permissions, there is no need to prompt again here.
-                if let Err(e) = crate::ipc::set_install_option(
-                    crate::platform::REG_NAME_INSTALL_PRINTER.to_string(),
-                    "1".to_string(),
-                ) {
-                    log::error!("Failed to set install printer option: {}", e);
-                }
-            }
-            let data = HashMap::from([
-                ("name", serde_json::json!("install-printer-res")),
-                ("success", serde_json::json!(success)),
-                ("msg", serde_json::json!(msg)),
-            ]);
-            let _res = flutter::push_global_event(
-                flutter::APP_TYPE_MAIN,
-                serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
-            );
-        });
-    }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         use crate::updater::get_download_file_from_url;

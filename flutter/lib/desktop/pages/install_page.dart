@@ -66,7 +66,6 @@ class _InstallPageBodyState extends State<_InstallPageBody>
   late final TextEditingController controller;
   final RxBool startmenu = true.obs;
   final RxBool desktopicon = true.obs;
-  final RxBool printer = true.obs;
   final RxBool showProgress = false.obs;
   final RxBool btnEnabled = true.obs;
 
@@ -81,7 +80,6 @@ class _InstallPageBodyState extends State<_InstallPageBody>
     final installOptions = jsonDecode(bind.installInstallOptions());
     startmenu.value = installOptions['STARTMENUSHORTCUTS'] != '0';
     desktopicon.value = installOptions['DESKTOPSHORTCUTS'] != '0';
-    printer.value = installOptions['PRINTER'] != '0';
   }
 
   @override
@@ -168,7 +166,6 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                   .marginOnly(bottom: 7),
               Option(desktopicon, label: 'Create desktop icon')
                   .marginOnly(bottom: 7),
-              Option(printer, label: 'Install {$appName} Printer'),
               YesDeskPanel(
                 child: ListTile(
                   leading: const Icon(Icons.description_outlined),
@@ -244,7 +241,6 @@ class _InstallPageBodyState extends State<_InstallPageBody>
     final options = [
       if (startmenu.value) 'startmenu',
       if (desktopicon.value) 'desktopicon',
-      if (printer.value) 'printer',
     ].join(' ');
     try {
       final error =

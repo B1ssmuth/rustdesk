@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string] $Msi,
-    [Parameter(Mandatory)][string] $PortableExe
+    [Parameter(Mandatory)][string] $PortableExe,
+    [string] $PreviousMsi
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,9 +24,9 @@ $portable = (Get-Item -LiteralPath $PortableExe).VersionInfo
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $database = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($msiFile, 0))
 
-function Get-YesDeskMsiProperty([string] $Name) {
+function Get-YesDeskMsiProperty([string] $Name, $Source = $database) {
     $query = "SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = '$Name'"
-    $view = $database.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $database, @($query))
+    $view = $Source.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $Source, @($query))
     try {
         [void] $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
         $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
@@ -48,6 +49,18 @@ Assert-YesDesk ($portable.ProductName -eq 'YES Desk') 'Portable EXE product name
 Assert-YesDesk ((Get-YesDeskMsiProperty 'ProductName') -eq 'YES Desk') 'MSI product name is incorrect.'
 Assert-YesDesk ((Get-YesDeskMsiProperty 'Manufacturer') -eq 'YES Apart') 'MSI manufacturer is incorrect.'
 Assert-YesDesk ((Get-YesDeskMsiProperty 'UpgradeCode') -eq '{1A8AC87B-B936-5AA9-AE11-219B6D3A8B59}') 'MSI UpgradeCode is incorrect.'
+$previousCode = $null
+if ($PreviousMsi) {
+    $previousPath = (Resolve-Path -LiteralPath $PreviousMsi).Path
+    $previousDatabase = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($previousPath, 0))
+    try {
+        $previousCode = Get-YesDeskMsiProperty 'ProductCode' $previousDatabase
+        Assert-YesDesk ($previousCode -ne $productCode) 'The upgrade test requires a separate previous product.'
+        Assert-YesDesk ((Get-YesDeskMsiProperty 'UpgradeCode' $previousDatabase) -eq (Get-YesDeskMsiProperty 'UpgradeCode')) 'The previous MSI has a different upgrade family.'
+    } finally {
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($previousDatabase)
+    }
+}
 [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($database)
 [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
 
@@ -87,7 +100,7 @@ Assert-YesDesk ((Get-ChildItem -LiteralPath $portableCache -File -Filter '*.exe'
     Where-Object Name -ne 'RuntimeBroker_rustdesk.exe').Count -eq 1) 'The portable payload contains duplicate runners.'
 Assert-YesDesk ((Get-FileHash -LiteralPath $embeddedMsi).Hash -eq (Get-FileHash -LiteralPath $package).Hash) 'The embedded MSI differs from the standalone artifact.'
 
-$installArgs = "/i `"$package`" /qn /norestart YESDESK_LAUNCH_APP=0 YESDESK_DEFER_SERVICE_START=1 INSTALLPRINTER=0"
+$installArgs = "/i `"$package`" /qn /norestart YESDESK_LAUNCH_APP=0 YESDESK_DEFER_SERVICE_START=1"
 
 # Simulate a registered legacy native installation without providing any app files or settings.
 $blockedLog = Join-Path $temp 'blocked.log'
@@ -102,10 +115,25 @@ try {
     Remove-Item $legacyKey
 }
 
+$config = Join-Path $env:APPDATA 'YES Desk\config'
+$marker = Join-Path $config 'upgrade-smoke.toml'
 $installLog = Join-Path $temp 'install.log'
 try {
+    if ($previousCode) {
+        $previousLog = Join-Path $temp 'previous.log'
+        $code = Invoke-YesDeskMsi "/i `"$previousPath`" /qn /norestart YESDESK_LAUNCH_APP=0 YESDESK_DEFER_SERVICE_START=1 INSTALLPRINTER=0 /l*v `"$previousLog`""
+        Assert-YesDesk ($code -in 0, 3010) "Previous MSI returned $code. Log: $previousLog"
+        New-Item -ItemType Directory -Force $config | Out-Null
+        Set-Content -LiteralPath $marker -Value 'marker = "YES Desk MSI upgrade"'
+        $configHash = (Get-FileHash -LiteralPath $marker).Hash
+    }
     $code = Invoke-YesDeskMsi "$installArgs /l*v `"$installLog`""
     Assert-YesDesk ($code -in 0, 3010) "MSI install returned $code. Log: $installLog"
+    if ($previousCode) {
+        Assert-YesDesk (!(Test-Path (Join-Path $uninstallRoot $previousCode))) 'The major upgrade left the previous product registered.'
+        Assert-YesDesk ((Get-FileHash -LiteralPath $marker).Hash -eq $configHash) 'The major upgrade changed user configuration.'
+        Write-Host 'Major upgrade preserved user configuration.'
+    }
     Assert-AgentAbsent
     Assert-YesDesk (Test-Path -LiteralPath $runner) 'The native runner was not installed.'
     Assert-YesDesk ((Get-ChildItem -LiteralPath $installDirectory -File -Filter '*.exe').Count -eq 1) 'The install root contains duplicate runners.'
@@ -133,6 +161,12 @@ try {
         $uninstallLog = Join-Path $temp 'uninstall.log'
         $code = Invoke-YesDeskMsi "/x $productCode /qn /norestart /l*v `"$uninstallLog`""
         Assert-YesDesk ($code -in 0, 3010) "MSI uninstall returned $code. Log: $uninstallLog"
+    }
+    if ($previousCode) {
+        if (Test-Path (Join-Path $uninstallRoot $previousCode)) {
+            [void] (Invoke-YesDeskMsi "/x $previousCode /qn /norestart")
+        }
+        Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue
     }
 }
 

@@ -92,38 +92,23 @@ void main() {
     }
   }
 
-  testWidgets('compact support panel keeps the connection input mounted',
+  testWidgets('desktop credentials precede the remote input at both widths',
       (tester) async {
     tester.view.physicalSize = const Size(720, 700);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    var supportVisible = false;
     const inputKey = ValueKey('input');
 
-    await tester.pumpWidget(_app(
-      StatefulBuilder(
-        builder: (context, setState) => YesDeskWorkspaceLayout(
-          header: (compact) => TextButton(
-            onPressed: compact
-                ? () => setState(() => supportVisible = !supportVisible)
-                : null,
-            child: const Text('Support'),
-          ),
-          showSupport: supportVisible,
-          main: const Align(
-              alignment: Alignment.topLeft, child: TextField(key: inputKey)),
-          support: const Text('Your desktop'),
-        ),
-      ),
-    ));
-    expect(find.text('Your desktop'), findsNothing);
+    await tester.pumpWidget(_app(const YesDeskWorkspaceLayout(
+      header: Text('YES Desk'),
+      support: Text('Your desktop'),
+      main:
+          Align(alignment: Alignment.topLeft, child: TextField(key: inputKey)),
+    )));
+    expect(tester.getTopLeft(find.text('Your desktop')).dy,
+        lessThan(tester.getTopLeft(find.byKey(inputKey)).dy));
     await tester.enterText(find.byKey(inputKey), 'remote-device');
-    await tester.tap(find.text('Support'));
-    await tester.pumpAndSettle();
-    expect(find.byKey(inputKey), findsNothing);
-    expect(find.text('Your desktop'), findsOneWidget);
-
     tester.view.physicalSize = const Size(1120, 700);
     await tester.pumpAndSettle();
     expect(find.text('remote-device'), findsOneWidget);

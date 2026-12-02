@@ -15,6 +15,8 @@ import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_hbb/plugin/ui_manager.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
+import 'package:flutter_hbb/yesdesk/enterprise/corporate_account.dart';
+import 'package:flutter_hbb/yesdesk/enterprise/corporate_session.dart';
 import 'package:flutter_hbb/yesdesk/theme.dart';
 import 'package:flutter_hbb/yesdesk/widgets.dart';
 import 'package:get/get.dart';
@@ -32,8 +34,6 @@ class DesktopHomePage extends StatefulWidget {
 
 class _DesktopHomePageState extends State<DesktopHomePage>
     with AutomaticKeepAliveClientMixin, WidgetsBindingObserver {
-  final _supportScrollController = ScrollController();
-  late final Widget _logo = loadLogo();
 
   @override
   bool get wantKeepAlive => true;
@@ -47,7 +47,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   Timer? _updateTimer;
   final _closedHelpCards = <String>{};
 
-  bool _showSupport = false;
   final RxBool _block = false.obs;
 
   final GlobalKey _childKey = GlobalKey();
@@ -75,11 +74,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                         child: YesDeskWorkspaceLayout(
                           main: const ConnectionPage(),
                           support: support,
-                          showSupport: _showSupport,
-                          header: (compact) => _buildHeader(
-                            supportToggle: compact,
-                            outgoingOnly: outgoingOnly,
-                          ),
+                          header: _buildHeader(),
                         ),
                       ),
                       if (!outgoingOnly) ...[
@@ -97,13 +92,11 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     );
   }
 
-  Widget _buildHeader({
-    bool supportToggle = false,
-    bool outgoingOnly = false,
-  }) {
+  Widget _buildHeader() {
     final settingsEnabled = !bind.isDisableSettings();
     return Builder(builder: (context) {
       final colors = YesDeskColors.of(context);
+      final ru = Localizations.localeOf(context).languageCode == 'ru';
       return Material(
         color: colors.surface,
         child: Padding(
@@ -113,15 +106,30 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           ),
           child: Row(
             children: [
+              loadIcon(24),
+              const SizedBox(width: YesDeskSpace.xs),
               Expanded(
                 child: Text(
-                  translate('IT Workspace'),
+                  appName,
                   style: Theme.of(context).textTheme.titleMedium,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
-              if (supportToggle) _supportToggle(context, outgoingOnly),
+              ListenableBuilder(
+                listenable: corporateSession,
+                builder: (context, _) {
+                  final signedIn = corporateSession.profile != null;
+                  return Tooltip(
+                    message: signedIn
+                        ? (ru ? 'Вход в IT выполнен' : 'Signed in to IT')
+                        : (ru ? 'Вход в IT не выполнен' : 'Signed out of IT'),
+                    child: Icon(signedIn
+                        ? Icons.verified_user_outlined
+                        : Icons.person_outline),
+                  );
+                },
+              ),
               if (settingsEnabled)
                 YesDeskIconButton(
                   label: translate('Settings'),
@@ -133,36 +141,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         ),
       );
     });
-  }
-
-  Widget _supportToggle(BuildContext context, bool outgoingOnly) {
-    final icon = _showSupport ? Icons.arrow_back_rounded : Icons.badge_outlined;
-    void toggle() => setState(() => _showSupport = !_showSupport);
-    return ListenableBuilder(
-      listenable: gFFI.serverModel,
-      builder: (context, _) {
-        final model = gFFI.serverModel;
-        final showId = !_showSupport && !outgoingOnly && model.hasServerId;
-        final label = translate(_showSupport
-            ? 'Quick Connect'
-            : outgoingOnly
-                ? 'Information'
-                : 'Your Desktop');
-        if (MediaQuery.sizeOf(context).width >=
-            MediaQuery.textScalerOf(context).scale(420)) {
-          return Tooltip(
-            message: label,
-            child: TextButton.icon(
-              onPressed: toggle,
-              icon: Icon(icon, size: 18),
-              label: Text(
-                  showId ? "${translate('ID')} ${model.serverId.text}" : label),
-            ),
-          );
-        }
-        return YesDeskIconButton(label: label, icon: icon, onPressed: toggle);
-      },
-    );
   }
 
   Widget _buildSupport(bool incomingOnly, bool outgoingOnly) {
@@ -180,23 +158,19 @@ class _DesktopHomePageState extends State<DesktopHomePage>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Align(child: _logo),
                 if (!outgoingOnly) ...[
                   Text(translate('Your Desktop'),
                       style: Theme.of(context).textTheme.titleMedium),
                   const SizedBox(height: YesDeskSpace.xs),
-                ],
-                Text(
-                  translate(outgoingOnly
-                      ? 'outgoing_only_desk_tip'
-                      : 'yesdesk_share_id_tip'),
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-                if (!outgoingOnly) ...[
-                  const SizedBox(height: YesDeskSpace.md),
                   _buildCredentials(),
-                  _buildPasswordWarning(),
                 ],
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: WorkspaceAccount(
+                    ru: Localizations.localeOf(context).languageCode == 'ru',
+                  ),
+                ),
+                if (!outgoingOnly) _buildPasswordWarning(),
                 buildHelpCards(),
                 buildPluginEntry(),
               ],
@@ -214,19 +188,18 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       value: gFFI.serverModel,
       child: SizedBox(
         width: incomingOnly ? 280 : null,
-        child: SingleChildScrollView(
-          controller: _supportScrollController,
-          child: incomingOnly
-              ? NotificationListener<SizeChangedLayoutNotification>(
+        child: incomingOnly
+            ? SingleChildScrollView(
+                child: NotificationListener<SizeChangedLayoutNotification>(
                   onNotification: (_) {
                     WidgetsBinding.instance
                         .addPostFrameCallback((_) => _updateWindowSize());
                     return true;
                   },
                   child: SizeChangedLayoutNotifier(child: content),
-                )
-              : content,
-        ),
+                ),
+              )
+            : content,
       ),
     );
   }
@@ -254,44 +227,53 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         final copyPassword = showOneTime && model.hasTemporaryPassword;
         final copyLabel = translate('Copy to clipboard');
 
+        final idField = YesDeskCredential(
+          label: 'YES Desk ID',
+          value: id.isEmpty ? '—' : id,
+          copyLabel: copyLabel,
+          onCopy: model.hasServerId ? () => _copyCredential(id) : null,
+        );
+        final passwordField = YesDeskProtectedCredential(
+          label: translate('One-time Password'),
+          showLabel: translate('yesdesk_show_password'),
+          hideLabel: translate('yesdesk_hide_password'),
+          password: copyPassword ? temporaryPassword : null,
+          copyLabel: copyLabel,
+          onCopy: copyPassword ? () => _copyCredential(temporaryPassword) : null,
+          actions: [
+            if (showOneTime)
+              YesDeskIconButton(
+                label: translate('Refresh Password'),
+                icon: Icons.refresh_rounded,
+                onPressed: () => bind.mainUpdateTemporaryPassword(),
+              ),
+            if (settingsEnabled)
+              YesDeskIconButton(
+                label: translate('Change Password'),
+                icon: Icons.edit_outlined,
+                onPressed: () =>
+                    DesktopSettingPage.switch2page(SettingsTabKey.safety),
+              ),
+          ],
+        );
         return YesDeskPanel(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              YesDeskCredential(
-                label: translate('ID'),
-                value: id.isEmpty ? '—' : id,
-                copyLabel: copyLabel,
-                onCopy: model.hasServerId ? () => _copyCredential(id) : null,
-              ),
-              const Divider(height: YesDeskSpace.lg),
-              YesDeskProtectedCredential(
-                label: translate('One-time Password'),
-                showLabel: translate('yesdesk_show_password'),
-                hideLabel: translate('yesdesk_hide_password'),
-                password: copyPassword ? temporaryPassword : null,
-                copyLabel: copyLabel,
-                onCopy: copyPassword
-                    ? () => _copyCredential(temporaryPassword)
-                    : null,
-                actions: [
-                  if (showOneTime)
-                    YesDeskIconButton(
-                      label: translate('Refresh Password'),
-                      icon: Icons.refresh_rounded,
-                      onPressed: () => bind.mainUpdateTemporaryPassword(),
-                    ),
-                  if (settingsEnabled)
-                    YesDeskIconButton(
-                      label: translate('Change Password'),
-                      icon: Icons.edit_outlined,
-                      onPressed: () =>
-                          DesktopSettingPage.switch2page(SettingsTabKey.safety),
-                    ),
-                ],
-              ),
-            ],
-          ),
+          child: LayoutBuilder(builder: (context, constraints) {
+            final wide = constraints.maxWidth >=
+                MediaQuery.textScalerOf(context).scale(670);
+            return Flex(
+              direction: wide ? Axis.horizontal : Axis.vertical,
+              crossAxisAlignment:
+                  wide ? CrossAxisAlignment.center : CrossAxisAlignment.start,
+              children: [
+                if (wide) Expanded(child: idField) else idField,
+                if (wide)
+                  const SizedBox(width: YesDeskSpace.lg)
+                else
+                  const Divider(height: YesDeskSpace.md),
+                if (wide) Expanded(flex: 2, child: passwordField) else passwordField,
+              ],
+            );
+          }),
         );
       },
     );
@@ -701,7 +683,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
 
   @override
   void dispose() {
-    _supportScrollController.dispose();
     rustDeskWinManager.unregisterActiveWindowListener(onActiveWindowChanged);
     _uniLinksSubscription?.cancel();
     Get.delete<RxBool>(tag: 'stop-service');
