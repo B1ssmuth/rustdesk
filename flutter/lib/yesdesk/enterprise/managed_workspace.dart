@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +11,14 @@ import 'corporate_session.dart';
 
 typedef WorkspaceApi = Future<dynamic> Function(String path,
     {Map<String, String>? query, String method, Map<String, dynamic>? body});
+
+class _DirectoryFolder {
+  _DirectoryFolder(this.label);
+
+  final String label;
+  final children = <String, _DirectoryFolder>{};
+  final computers = <Map<String, dynamic>>[];
+}
 
 class ManagedWorkspace extends StatefulWidget {
   const ManagedWorkspace(
@@ -48,6 +57,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   String? _notice;
   bool _treeVisible = true;
   bool _launching = false;
+  bool _legacyWorkspace = false;
   WorkspaceApi get request => widget.api ?? corporateSession.api;
   String t(String en, String ru) => SshStrings(widget.language).text(en, ru);
 
@@ -82,7 +92,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   }
 
   void _load() {
-    _data = request('/v2/workspace', query: {
+    _data = _loadCatalog({
       'q': widget.query.trim(),
       if (_hotel case final String hotel) 'hotel': hotel,
       'status': _statusFilter,
@@ -90,6 +100,18 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
       'sort': _sort,
       'offset': '$_offset',
     });
+  }
+
+  Future<dynamic> _loadCatalog(Map<String, String> query) async {
+    if (!_legacyWorkspace) {
+      try {
+        return await request('/v2/workspace/ad-tree', query: query);
+      } on CorporateApiError catch (error) {
+        if (error.statusCode != 404) rethrow;
+        _legacyWorkspace = true;
+      }
+    }
+    return request('/v2/workspace', query: query);
   }
 
   String _value(Object? value) => value?.toString() ?? '—';
@@ -337,7 +359,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
             title: Text(t('All hotels', 'Все отели')),
             selected: _hotel == null,
             onTap: () => _choose(null)),
-        for (final hotel in [...hotels.cast<String>(), ''])
+        for (final hotel in {...hotels.whereType<String>(), ''})
           ListTile(
             title: Text(_hotelName(hotel)),
             selected: _hotel == hotel,
@@ -352,21 +374,55 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
         _load();
       });
 
-  Widget _hotelComputers(List<Map<String, dynamic>> rows) {
-    final hotels = <String, List<Map<String, dynamic>>>{};
-    for (final row in rows) {
-      hotels.putIfAbsent(row['hotel'] as String? ?? '', () => []).add(row);
+  Iterable<(String, String)> _folderPath(Map<String, dynamic> row) sync* {
+    if (row['ad_tree'] case final List nodes when nodes.isNotEmpty) {
+      final seen = <String>{};
+      for (final node in nodes.whereType<Map>()) {
+        if (node case {'id': final String id, 'label': final String label}) {
+          if (seen.add(id)) yield (id, label);
+        }
+      }
+      return;
     }
-    return ListView(children: [
-      for (final hotel in hotels.entries)
-        ExpansionTile(
-          key: PageStorageKey(hotel.key),
-          initiallyExpanded: true,
-          title: Text(_hotelName(hotel.key)),
-          childrenPadding: const EdgeInsetsDirectional.only(start: 16),
-          children: hotel.value.map(_record).toList(),
-        ),
-    ]);
+
+    // Older snapshots contain display paths. Use their full prefixes so
+    // identically named departments under different parents stay separate.
+    final hotel = row['hotel'] as String? ?? '';
+    yield ('legacy-hotel:$hotel', hotel);
+    final units = (row['ou_path'] as List? ?? []).whereType<String>().toList();
+    final hotelIndex =
+        units.indexWhere((unit) => unit.toLowerCase() == hotel.toLowerCase());
+    for (var i = hotelIndex + 1; i < units.length; i++) {
+      final prefix = units.take(i + 1).map((unit) => unit.toLowerCase());
+      yield ('legacy-ou:${jsonEncode(prefix.toList())}', units[i]);
+    }
+  }
+
+  Widget _directoryComputers(List<Map<String, dynamic>> rows) {
+    final root = _DirectoryFolder('');
+    for (final row in rows) {
+      var parent = root;
+      for (final (id, label) in _folderPath(row)) {
+        parent = parent.children.putIfAbsent(id, () => _DirectoryFolder(label));
+      }
+      parent.computers.add(row);
+    }
+
+    List<Widget> children(_DirectoryFolder folder, List<String> ancestry) => [
+          for (final child in folder.children.entries)
+            ExpansionTile(
+              key: PageStorageKey(jsonEncode([...ancestry, child.key])),
+              initiallyExpanded: true,
+              title: Text(ancestry.isEmpty
+                  ? _hotelName(child.value.label)
+                  : child.value.label),
+              childrenPadding: const EdgeInsetsDirectional.only(start: 16),
+              children: children(child.value, [...ancestry, child.key]),
+            ),
+          ...folder.computers.map(_record),
+        ];
+
+    return ListView(children: children(root, []));
   }
 
   @override
@@ -473,8 +529,8 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                                   maxCrossAxisExtent: 300, mainAxisExtent: 90),
                           itemBuilder: (_, index) =>
                               Card(child: _record(rows[index])))
-                      : _hotel == null && widget.query.trim().isEmpty
-                          ? _hotelComputers(rows)
+                      : widget.query.trim().isEmpty
+                          ? _directoryComputers(rows)
                           : ListView.builder(
                               itemCount: rows.length,
                               itemBuilder: (_, index) => _record(rows[index]));

@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/desktop/widgets/incoming_connection_layout.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
@@ -116,6 +117,30 @@ class ConnectionManagerState extends State<ConnectionManager>
     with WidgetsBindingObserver {
   final RxBool _controlPageBlock = false.obs;
   final RxBool _sidePageBlock = false.obs;
+  int _resizeRequest = 0;
+
+  bool _isSelected(Client client) {
+    final tab = gFFI.serverModel.tabController.state.value;
+    return tab.selected >= 0 &&
+        tab.selected < tab.tabs.length &&
+        tab.selectedTabInfo.key == client.id.toString();
+  }
+
+  Future<void> fitConnectionWindow(Client client, double? pendingHeight) async {
+    final request = ++_resizeRequest;
+    final viewport = MediaQuery.sizeOf(context);
+    final size = await windowManager.getSize();
+    if (!mounted || request != _resizeRequest || !_isSelected(client)) return;
+    final standard = kConnectionManagerWindowSizeClosedChat;
+    if ((size.width - standard.width).abs() > 2) return;
+    final height = pendingHeight == null
+        ? standard.height
+        : (pendingHeight + max(0.0, size.height - viewport.height))
+            .ceilToDouble();
+    if ((size.height - height).abs() > 1) {
+      await windowManager.setSize(Size(size.width, height));
+    }
+  }
 
   ConnectionManagerState() {
     gFFI.serverModel.tabController.onSelected = (client_id_str) {
@@ -349,16 +374,23 @@ class ConnectionManagerState extends State<ConnectionManager>
 
 Widget buildConnectionCard(Client client) {
   return Consumer<ServerModel>(
-    builder: (context, value, child) {
+    builder: (context, value, child) => Obx(() {
+      // Only the selected tab can resize the shared Windows manager window.
+      final manager = context.findAncestorStateOfType<ConnectionManagerState>();
+      final selected = manager?._isSelected(client) ?? false;
+      final fitWindow = isWindows && selected;
       final pending = !client.authorized && !client.disconnected;
       final showPermissions = !client.disconnected &&
           client.type_() != ClientType.file &&
           client.type_() != ClientType.portForward &&
           client.type_() != ClientType.terminal;
       if (pending) {
-        return ListView(
+        return IncomingConnectionLayout(
           key: ValueKey(client.id),
           padding: const EdgeInsets.all(YesDeskSpace.sm),
+          onWindowHeight: fitWindow
+              ? (height) => manager!.fitConnectionWindow(client, height)
+              : null,
           children: [
             _CmHeader(client: client),
             if (showPermissions) _PrivilegeBoard(client: client),
@@ -366,6 +398,13 @@ Widget buildConnectionCard(Client client) {
             _CmControlPanel(client: client),
           ],
         );
+      }
+      if (fitWindow) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (context.mounted && manager!._isSelected(client)) {
+            manager.fitConnectionWindow(client, null);
+          }
+        });
       }
       return Column(
         mainAxisAlignment: MainAxisAlignment.start,
@@ -382,7 +421,7 @@ Widget buildConnectionCard(Client client) {
           )
         ],
       ).paddingSymmetric(vertical: 4.0, horizontal: 8.0);
-    },
+    }),
   );
 }
 

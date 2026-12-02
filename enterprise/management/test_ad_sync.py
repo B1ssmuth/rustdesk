@@ -2,12 +2,13 @@ from pathlib import Path
 import os
 import unittest
 from unittest.mock import Mock, call, patch
+from uuid import UUID
 
 from ldap3 import Connection, SUBTREE
 from ldap3.core.exceptions import LDAPSocketOpenError, LDAPSocketReceiveError
 import psycopg
 
-from ad_sync import dn_parts, organizational_path, read_directory, search, update
+from ad_sync import catalog_tree, dn_parts, hotel_rules, normalized, organizational_path, read_directory, search, update
 from migrate import migrate
 from settings import database_url
 
@@ -16,6 +17,48 @@ class DirectoryParsingTests(unittest.TestCase):
     def test_escaped_ou_names_are_decoded_in_root_to_leaf_order(self):
         path = dn_parts(r"CN=PC,OU=Support\2C East,OU=Hotels,DC=example,DC=test")
         self.assertEqual(organizational_path(path), ["Hotels", "Support, East"])
+
+    def test_catalog_tree_keeps_distinct_ou_ids_and_uses_dn_ancestry(self):
+        base = "DC=example,DC=test"
+        botanica = f"OU=Botanica,OU=Hotels,{base}"
+        support = f"OU=Support,{botanica}"
+        nested = f"OU=Support,{support}"
+        east = f"OU=Support,CN=East,{botanica}"
+        west = f"OU=Support,CN=West,{botanica}"
+        annex = f"OU=Annex,{support}"
+        other_botanica = f"OU=Botanica,CN=Other,{base}"
+        units = [botanica, support, nested, east, west, annex, other_botanica]
+
+        def entry(dn, number):
+            return {"dn": dn, "raw_attributes": {"objectGUID": [UUID(int=number).bytes_le]}}
+
+        rules = [(normalized(dn_parts(ou)), label) for ou, label in
+                 [(annex, "Annex"), (botanica, "Botanica"), (other_botanica, "Botanica")]]
+        computers = [entry(f"CN=PC,{ou.lower()}", number)
+                     for number, ou in enumerate([nested, east, west, annex, other_botanica], 10)]
+        directory_units = [entry(ou, number) for number, ou in enumerate(units, 1)]
+        # A repeated entry from a page creates one OU for that GUID.
+        with patch("ad_sync.search", side_effect=[directory_units + [directory_units[1]], computers]):
+            tree = catalog_tree(None, base, rules)
+
+        def path(number, field):
+            return [node[field] for node in tree[str(UUID(int=number))]["nodes"]]
+
+        self.assertEqual(path(10, "label"), ["Botanica", "Support", "Support"])
+        self.assertEqual(path(11, "label"), path(12, "label"))
+        self.assertNotEqual(path(11, "id")[-1], path(12, "id")[-1])
+        self.assertEqual(path(11, "id")[0], path(12, "id")[0])
+        self.assertEqual(path(13, "label"), ["Annex"])
+        self.assertEqual(path(14, "label"), ["Botanica"])
+        self.assertNotEqual(path(10, "id")[0], path(14, "id")[0])
+        for number in range(10, 15):
+            ids = path(number, "id")
+            self.assertEqual(len(ids), len(set(ids)))
+
+    def test_hotel_rules_match_longest_escaped_dn_first(self):
+        path = Path(__file__).parent / "testdata" / "ldap-hotels.json"
+        rules = hotel_rules(path, normalized(dn_parts("DC=EXAMPLE,DC=TEST")))
+        self.assertEqual([label for _, label in rules], ["Annex Hotel", "North Hotel"])
 
 
 class DirectorySearchTests(unittest.TestCase):

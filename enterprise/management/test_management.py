@@ -684,6 +684,22 @@ class PostgresTests(unittest.TestCase):
                             for row in merged["rows"]))
         self.assertTrue(any(row["device_id"] is None and row["ad_id"] == str(ad_only)
                             for row in merged["rows"]))
+        nodes = [{"id": "hotel:north", "label": "North Hotel"},
+                 {"id": "ou:front-desk", "label": "Front Desk"}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tree.json"
+            path.write_text(json.dumps({
+                str(matched): {"ou_path": snapshot[0][3], "nodes": nodes},
+                str(ad_only): {"ou_path": ["stale"], "nodes": nodes},
+            }), encoding="utf-8")
+            with patch.dict(os.environ, {"YESDESK_AD_TREE_FILE": str(path)}):
+                rich = client.get("/v2/workspace/ad-tree", headers=headers)
+                self.assertEqual(rich.status_code, 200, rich.text)
+                rich_rows = {row["ad_id"]: row for row in rich.json()["rows"]}
+                self.assertEqual(rich_rows[str(matched)]["ad_tree"], nodes)
+                self.assertNotIn("ad_tree", rich_rows[str(ad_only)])
+                self.assertEqual(client.get("/v2/workspace/ad-tree").status_code, 401)
+                self.assertEqual(client.get("/v2/workspace", headers=headers).json(), merged)
         self.assertEqual(len(client.get("/v2/workspace?q=192.0.2.41", headers=headers).json()["rows"]), 1)
         self.assertEqual(len(client.get("/v2/workspace", headers=headers,
                               params={"ou": '["Workstations","South"]'}).json()["rows"]), 1)

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import ssl
 import sys
+from tempfile import NamedTemporaryFile
 from uuid import UUID
 
 from ldap3 import Connection, NONE, Server, SUBTREE, Tls
@@ -57,6 +58,10 @@ def hotel_rules(path, base):
     return sorted(rules.items(), key=lambda rule: len(rule[0]), reverse=True)
 
 
+def matched_hotel(path, rules):
+    return next(((root, label) for root, label in rules if path[:len(root)] == root), ((), ""))
+
+
 def search(client, base, ldap_filter, attributes):
     cookie = None
     while True:
@@ -98,7 +103,7 @@ def snapshot(client, base, rules):
         raw = entry["raw_attributes"]
         path = dn_parts(entry["dn"])
         canonical = normalized(path)
-        hotel = next((label for root, label in rules if canonical[:len(root)] == root), "")
+        _, hotel = matched_hotel(canonical, rules)
         dns = raw.get("dNSHostName", [])
         sid = raw.get("objectSid", [])
         control = raw.get("userAccountControl", [])
@@ -120,7 +125,38 @@ def snapshot(client, base, rules):
     return rows, sorted(units), users
 
 
-def read_directory():
+def catalog_tree(client, base, rules):
+    """Return each computer's hotel and OU ancestry, indexed by computer GUID."""
+    units = {}
+    for entry in search(client, base, "(objectClass=organizationalUnit)", ["objectGUID"]):
+        parts = dn_parts(entry["dn"])
+        key = normalized(parts)
+        guid = entry["raw_attributes"].get("objectGUID")
+        # A DN includes non-OU containers and distinguishes identically named OUs.
+        identity = (str(UUID(bytes_le=guid[0])) if guid
+                    else json.dumps(key, separators=(",", ":")))
+        units[key] = {"id": f"ou:{identity}", "label": organizational_path(parts)[-1]}
+
+    computers = {}
+    for entry in search(client, base, "(&(objectCategory=computer)(objectClass=computer))",
+                        ["objectGUID"]):
+        parts = dn_parts(entry["dn"])
+        parent = normalized(parts[:-1])
+        root, label = matched_hotel(parent, rules)
+        # The matched OU is represented by the hotel node itself.
+        root_id = (units[root]["id"] if root in units else json.dumps(root, separators=(",", ":")))
+        nodes = [{"id": f"hotel:{root_id}" if root else "hotel:unassigned", "label": label}]
+        for depth in range(len(root) + 1, len(parent) + 1):
+            if unit := units.get(parent[:depth]):
+                nodes.append(unit)
+        guid = UUID(bytes_le=entry["raw_attributes"]["objectGUID"][0])
+        computers[str(guid)] = {"ou_path": organizational_path(parts), "nodes": nodes}
+    if not computers:
+        raise ValueError("Empty or incomplete computer snapshot")
+    return computers
+
+
+def read_directory(read=snapshot):
     host = os.environ["YESDESK_AD_HOST"]
     base = os.environ["YESDESK_AD_BASE"]
     password = Path(os.environ["YESDESK_AD_PASSWORD_FILE"]).read_text(encoding="utf-8").rstrip("\r\n")
@@ -136,12 +172,27 @@ def read_directory():
     try:
         if not client.bind():
             raise ValueError("Directory bind failed")
-        return snapshot(client, base, rules)
+        return read(client, base, rules)
     finally:
         if not client.closed:
             client.unbind()
         elif client.socket is not None:
             client.socket.close()
+
+
+def export_catalog_tree(path):
+    tree = read_directory(catalog_tree)
+    path = Path(path)
+    # Publish atomically so API readers see either complete snapshot.
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            json.dump(tree, output, ensure_ascii=False, separators=(",", ":"))
+            output.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return 0
 
 
 def update():
@@ -196,9 +247,13 @@ def status():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--status", action="store_true", help="Read the last import status")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--status", action="store_true", help="Read the last import status")
+    modes.add_argument("--catalog-tree", metavar="PATH", help="Export AD tree metadata without accessing PostgreSQL")
     args = parser.parse_args()
     try:
+        if args.catalog_tree:
+            return export_catalog_tree(args.catalog_tree)
         return status() if args.status else update()
     except Exception as failure:
         # Connection errors and secret-file exceptions can include configuration.

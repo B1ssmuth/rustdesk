@@ -34,7 +34,7 @@ void main() {
             api: (path, {query, method = 'GET', body}) async {
               calls.add('$method $path');
               return switch (path) {
-                '/v2/workspace' => {
+                '/v2/workspace/ad-tree' => {
                     'rows': [
                       {
                         'device_id': 'catalog-device',
@@ -79,8 +79,10 @@ void main() {
         expect(find.text('Требуется корректный YES Desk ID.'), findsOneWidget);
         expect(launched, isEmpty);
       }
-      expect(calls,
-          ['GET /v2/workspace', 'GET /v2/devices/catalog-device/history']);
+      expect(calls, [
+        'GET /v2/workspace/ad-tree',
+        'GET /v2/devices/catalog-device/history'
+      ]);
     });
   }
 }

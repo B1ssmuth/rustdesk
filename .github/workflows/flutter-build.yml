@@ -161,6 +161,13 @@ jobs:
           Expand-Archive usbmmidd_v2.zip -DestinationPath .
           mv -Force .\usbmmidd_v2 ./rustdesk
 
+      - name: Test YES Desk directory and incoming confirmation layout
+        working-directory: flutter
+        run: >-
+          flutter test --no-pub
+          test/yesdesk_enterprise/managed_workspace_tree_test.dart
+          test/yesdesk_enterprise/incoming_connection_layout_test.dart
+
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@v2
 

@@ -554,6 +554,27 @@ def install_routes(app, get_db, bearer, launch_identity):
                 "ou_paths": [row["ou_path"] for row in paths],
                 "hotels": [row["hotel"] for row in hotels], "sync": sync}
 
+    @app.get("/v2/workspace/ad-tree")
+    def workspace_ad_tree(catalog: Annotated[dict, Depends(workspace)]):
+        catalog["hotels"] = list(dict.fromkeys(catalog["hotels"]))
+        if path := os.environ.get("YESDESK_AD_TREE_FILE"):
+            try:
+                tree = json.loads(Path(path).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return catalog
+            if not isinstance(tree, dict):
+                return catalog
+            for row in catalog["rows"]:
+                entry = tree.get(str(row["ad_id"]))
+                if not isinstance(entry, dict) or entry.get("ou_path") != row["ou_path"]:
+                    continue
+                nodes = entry.get("nodes")
+                # The read-only export and the database snapshot refresh independently.
+                if (isinstance(nodes, list) and nodes and isinstance(nodes[0], dict)
+                        and nodes[0].get("label") == row["hotel"]):
+                    row["ad_tree"] = nodes
+        return catalog
+
     @app.put("/v2/catalog/{source}/{computer_id}/hotel")
     def assign_hotel(source: Literal["ad", "device"], computer_id: UUID, payload: HotelAssignment,
                      user: Annotated[dict, Depends(mutation_admin)]):

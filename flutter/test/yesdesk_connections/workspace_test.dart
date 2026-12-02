@@ -90,7 +90,7 @@ void main() {
           allowProfessional: enabled,
           managementAvailable: enabled,
           managementApi: (path, {query, method = 'GET', body}) async {
-            expect(path, '/v2/workspace');
+            expect(path, '/v2/workspace/ad-tree');
             queries.add(query);
             return {
               'rows': [
@@ -102,7 +102,7 @@ void main() {
                   'agent_registered': false
                 }
               ],
-              'hotels': ['Pilot Hotel'],
+              'hotels': ['Pilot Hotel', 'Pilot Hotel', 'Pilot Hotel'],
               'has_next': false,
               'sync': null,
             };
@@ -123,6 +123,10 @@ void main() {
     expect(find.text('Pilot AD workstation'), findsOneWidget);
     expect(find.textContaining('No inventory agent'), findsOneWidget);
     expect(queries.last?['hotel'], isNull);
+    final sidebar = find.ancestor(
+        of: find.text('All hotels'), matching: find.byType(ListView));
+    expect(find.descendant(of: sidebar, matching: find.text('Pilot Hotel')),
+        findsOneWidget);
     await tester.tap(find.widgetWithText(ListTile, 'Pilot Hotel').first);
     await tester.pumpAndSettle();
     expect(queries.last?['hotel'], 'Pilot Hotel');
