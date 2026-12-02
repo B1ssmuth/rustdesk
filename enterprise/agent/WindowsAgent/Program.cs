@@ -20,7 +20,7 @@ ServiceBase.Run(new AgentService());
 
 sealed class AgentService : ServiceBase
 {
-    internal const string Version = "1.0.3";
+    internal const string Version = "1.0.4";
     private static readonly string Root = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "YESDeskAgent");
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -61,15 +61,16 @@ sealed class AgentService : ServiceBase
             var validatedState = false;
             try
             {
-                var config = ReadConfig();
+                EnsureStateDirectory();
                 validatedState = true;
+                var config = ReadConfig();
                 phase = "domain_identity";
                 var guid = Guid.Parse((string)Registry.GetValue(
                     @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Cryptography", "MachineGuid", "")!);
                 var machine = Wmi("SELECT Model,Domain,TotalPhysicalMemory,PartOfDomain FROM Win32_ComputerSystem",
                     "Model", "Domain", "TotalPhysicalMemory", "PartOfDomain");
                 if (!bool.TryParse(machine[3], out var domainJoined) || !domainJoined)
-                    throw new InvalidDataException("Inventory requires a domain-joined computer.");
+                    throw new EnrollmentFailure("computer_not_domain_joined");
                 phase = "enrollment";
                 var token = await CredentialAsync(client, config, guid, stop.Token);
                 phase = "inventory_collection";
@@ -106,16 +107,17 @@ sealed class AgentService : ServiceBase
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
             catch (Exception error)
             {
-                var http = error as HttpRequestException;
+                var http = error as HttpRequestException ?? error.InnerException as HttpRequestException;
                 var status = (int?)http?.StatusCode;
-                var reason = http?.StatusCode is null && http is not null
+                var reason = error is EnrollmentFailure failure ? failure.Message
+                    : http?.StatusCode is null && http is not null
                     ? http.HttpRequestError.ToString()
                     : error.GetType().Name;
                 if (validatedState) WriteDeploymentStatus(phase, status, reason);
                 if (!reportedFailure)
-                    WriteStatus($"Agent failed at {phase} ({(status is null ? reason : $"HTTP {status}")}). The service will retry.");
+                    WriteStatus($"Agent failed at {phase} ({(status is null ? reason : $"HTTP {status}: {reason}")}). The service will retry.");
                 reportedFailure = true;
-                delay = Math.Min(300, delay * 2);
+                delay = Math.Min(300, Math.Max(status == 429 ? 60 : 10, delay * 2));
             }
             try
             {
@@ -130,9 +132,24 @@ sealed class AgentService : ServiceBase
 
     private sealed record Config(string Api, string? Broker, string? ClientCertificateIssuer);
 
-    private static Config ReadConfig()
+    private static readonly SecurityIdentifier SystemSid = new("S-1-5-18");
+    private static readonly SecurityIdentifier AdminSid = new("S-1-5-32-544");
+
+    private static void EnsureStateDirectory()
     {
         var directory = new DirectoryInfo(Root);
+        if (!directory.Exists)
+        {
+            var security = new DirectorySecurity();
+            security.SetOwner(SystemSid);
+            security.SetAccessRuleProtection(true, false);
+            foreach (var sid in new[] { SystemSid, AdminSid })
+                security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None, AccessControlType.Allow));
+            directory.Create(security);
+            directory.Refresh();
+        }
         if (!directory.Exists || directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
             throw new InvalidDataException();
         var acl = directory.GetAccessControl();
@@ -140,7 +157,13 @@ sealed class AgentService : ServiceBase
         foreach (var file in directory.EnumerateFiles())
             if (file.Attributes.HasFlag(FileAttributes.ReparsePoint) || !TrustedAcl(file.GetAccessControl()))
                 throw new InvalidDataException();
-        var config = JsonSerializer.Deserialize<Config>(File.ReadAllText(Path.Combine(Root, "config.json")), Json)
+    }
+
+    private static Config ReadConfig()
+    {
+        var path = Path.Combine(Root, "config.json");
+        if (!File.Exists(path)) return new Config(AutoEnrollment.ManagementApi, null, null);
+        var config = JsonSerializer.Deserialize<Config>(File.ReadAllText(path), Json)
             ?? throw new InvalidDataException();
         ValidateHttps(config.Api);
         if (config.Broker is not null)
@@ -176,6 +199,8 @@ sealed class AgentService : ServiceBase
         if (File.Exists(state)) return Unprotect(state);
         if (config.Broker is not null) return await BrokerCredentialAsync(config, guid, state, cancel);
         var enrollment = Path.Combine(Root, "enrollment.token");
+        if (!File.Exists(enrollment))
+            return await AutoCredentialAsync(client, config, guid, state, cancel);
         using var response = await client.PostAsJsonAsync(Endpoint(config, "enroll"),
             new { DeviceId = guid, EnrollmentCode = Unprotect(enrollment) }, Json, cancel);
         response.EnsureSuccessStatusCode();
@@ -187,6 +212,34 @@ sealed class AgentService : ServiceBase
         File.Delete(enrollment);
         return token;
     }
+
+    private static async Task<string> AutoCredentialAsync(HttpClient client, Config config, Guid guid,
+        string state, CancellationToken cancel)
+    {
+        var hostname = Environment.MachineName;
+        var (fqdn, sid) = AutoEnrollment.ReadComputerAccount(hostname);
+        var yesdeskId = await AutoEnrollment.ReadDeskIdAsync(cancel);
+        var pending = Path.Combine(Root, "auto-enrollment.pending");
+        var token = PendingToken(pending);
+        await AutoEnrollment.RegisterAsync(client, Endpoint(config, "auto-enroll"), guid, hostname, fqdn, sid,
+            yesdeskId, TokenHash(token), Json, cancel);
+        File.Move(pending, state, false);
+        return token;
+    }
+
+    private static string PendingToken(string path)
+    {
+        if (!File.Exists(path))
+        {
+            var fresh = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
+                .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            Protect(path, fresh);
+        }
+        return Unprotect(path);
+    }
+
+    private static string TokenHash(string token) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(token))).ToLowerInvariant();
 
     private static async Task<string> BrokerCredentialAsync(Config config, Guid guid, string state, CancellationToken cancel)
     {
@@ -206,16 +259,9 @@ sealed class AgentService : ServiceBase
             handler.ClientCertificates.Add(matching[0]);
             using var broker = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(12) };
             var pending = state + ".pending";
-            if (!File.Exists(pending))
-            {
-                var fresh = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
-                    .TrimEnd('=').Replace('+', '-').Replace('/', '_');
-                Protect(pending, fresh);
-            }
-            var token = Unprotect(pending);
-            var hash = Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(token))).ToLowerInvariant();
+            var token = PendingToken(pending);
             using var response = await broker.PostAsJsonAsync(config.Broker!.TrimEnd('/') + "/enroll",
-                new { MachineGuid = guid, TokenHash = hash }, Json, cancel);
+                new { MachineGuid = guid, TokenHash = TokenHash(token) }, Json, cancel);
             response.EnsureSuccessStatusCode();
             using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(cancel));
             if (!body.RootElement.GetProperty("registered").GetBoolean()) throw new InvalidDataException();

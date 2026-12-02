@@ -17,6 +17,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, IPvAnyAddress,
 
 from settings import database_url, https_url
 from local_auth import install_routes, key
+from auto_enrollment import configured_networks, install_route
 from corporate_grants import configured_signer, endpoint_key, install_grant_routes
 
 
@@ -152,7 +153,7 @@ def role_for(groups, dns):
 
 
 def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_max_age=1800,
-               enrolled_agents=False, corporate_signer=None, pilot_device=None):
+               enrolled_agents=False, corporate_signer=None, pilot_device=None, auto_enrollment=None):
     if issuer and (not all(groups.values()) or len(set(groups.values())) != 3):
         raise ValueError("Configure three distinct AD group DNs")
     if not 60 <= directory_max_age <= 3600:
@@ -175,6 +176,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
                     "endpoint_key": bytes(enrolled["public_key"]).hex()}
 
     install_routes(app, get_db, bearer, launch_identity)
+    install_route(app, get_db, auto_enrollment if enrolled_agents else None, directory_max_age)
     if corporate_signer is not None:
         if not enrolled_agents:
             raise ValueError("Corporate grants require Windows agent enrollment")
@@ -535,5 +537,6 @@ def production_app():
                       test_agents=os.environ.get("YESDESK_ENV") == "test",
                       enrolled_agents=os.environ.get("YESDESK_WINDOWS_AGENTS") == "1",
                       corporate_signer=configured_signer(),
+                      auto_enrollment=configured_networks(),
                       pilot_device=UUID(pilot) if pilot else None,
                       directory_max_age=int(os.environ.get("YESDESK_DIRECTORY_MAX_AGE", "1800")))

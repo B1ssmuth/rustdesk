@@ -21,6 +21,8 @@ name: NORTH01
 objectCategory: computer
 objectGUID:: EDAgEEAwQFBgcICQoLDA0A==
 dNSHostName: NORTH01.Example.Test.
+objectSid:: AQUAAAAAAAUVAAAADAAAAA0AAAAOAAAAyQAAAA==
+userAccountControl: 4096
 
 dn: cn=ANNEX01,ou=Annex,ou=North\, Campus,ou=Workstations,dc=example,dc=test
 objectClass: computer
@@ -29,6 +31,8 @@ name: ANNEX01
 objectCategory: computer
 objectGUID:: ERERESIiMzNERFVVVVVVVQ==
 dNSHostName: annex01.example.test
+objectSid:: AQUAAAAAAAUVAAAADAAAAA0AAAAOAAAAygAAAA==
+userAccountControl: 4098
 
 dn: cn=SPARE01,ou=Workstations,dc=example,dc=test
 objectClass: computer

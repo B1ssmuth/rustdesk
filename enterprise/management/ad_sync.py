@@ -94,14 +94,18 @@ def sid_string(raw):
 def snapshot(client, base, rules):
     rows = []
     for entry in search(client, base, "(&(objectCategory=computer)(objectClass=computer))",
-                        ["objectGUID", "dNSHostName", "name"]):
+                        ["objectGUID", "dNSHostName", "name", "objectSid", "userAccountControl"]):
         raw = entry["raw_attributes"]
         path = dn_parts(entry["dn"])
         canonical = normalized(path)
         hotel = next((label for root, label in rules if canonical[:len(root)] == root), "")
         dns = raw.get("dNSHostName", [])
+        sid = raw.get("objectSid", [])
+        control = raw.get("userAccountControl", [])
+        enabled = bool(control) and not (int(control[0]) & 2)
         rows.append((UUID(bytes_le=raw["objectGUID"][0]), dns[0].decode().lower().rstrip(".") if dns else "",
-                     raw["name"][0].decode(), organizational_path(path), hotel))
+                     raw["name"][0].decode(), organizational_path(path), hotel,
+                     sid_string(sid[0]) if sid else None, enabled))
     if not rows:
         raise ValueError("Empty or incomplete computer snapshot")
     units = {tuple(organizational_path(dn_parts(entry["dn"]))) for entry in
@@ -153,7 +157,8 @@ def update():
                 db.execute("DELETE FROM ad_catalog_users")
                 with db.cursor() as cursor:
                     cursor.executemany(
-                        "INSERT INTO ad_workstations (object_id,dns_name,hostname,ou_path,hotel) VALUES (%s,%s,%s,%s,%s)",
+                        "INSERT INTO ad_workstations (object_id,dns_name,hostname,ou_path,hotel,computer_sid,account_enabled) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s)",
                         rows)
                     cursor.executemany("INSERT INTO ad_organizational_units VALUES (%s)",
                                        [(list(path),) for path in units if path])

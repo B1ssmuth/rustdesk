@@ -56,8 +56,13 @@ foreach ($entry in Get-ChildItem -LiteralPath $root -Force) {
 $agentToken = Join-Path $root 'agent.token'
 if ($VerifyExisting) {
     if (!(Test-Path -LiteralPath $agentToken -PathType Leaf)) { throw 'No existing agent identity.' }
-    $existing = Get-Content -LiteralPath (Join-Path $root 'config.json') -Raw | ConvertFrom-Json
-    if ($existing.api -cne $Api.AbsoluteUri.TrimEnd('/')) {
+    $config = Join-Path $root 'config.json'
+    $existingApi = if (Test-Path -LiteralPath $config -PathType Leaf) {
+        (Get-Content -LiteralPath $config -Raw | ConvertFrom-Json).api
+    } else {
+        'https://desk.yesapart.com/management'
+    }
+    if ($existingApi -cne $Api.AbsoluteUri.TrimEnd('/')) {
         throw 'The enrolled agent is bound to another Management API. Review the existing identity before migration.'
     }
     return

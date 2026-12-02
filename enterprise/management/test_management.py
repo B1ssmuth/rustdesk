@@ -386,6 +386,8 @@ class PostgresTests(unittest.TestCase):
                 self.assertEqual(support.status_code, 200, support.text)
                 sup = {"Authorization": "Bearer " + support.json()["token"]}
                 self.assertEqual(client.get("/v2/accounts", headers=sup).status_code, 403)
+                self.assertEqual(client.get("/v2/workspace", headers=sup).status_code, 403)
+                self.assertEqual(client.get("/v2/devices", headers=sup).status_code, 403)
                 self.assertEqual(client.patch("/v2/accounts/local-admin", headers=sup,
                                               json={"display_name": "Changed", "role": "user"}).status_code, 403)
                 reset = client.post("/v2/accounts/local-user/request-mfa-reset", headers=adm,
@@ -642,8 +644,8 @@ class PostgresTests(unittest.TestCase):
         self.assertIsNone(response.json()["sync"])
         self.assertEqual([row["device_id"] for row in response.json()["rows"]], [self.device])
         snapshot = [
-            (matched, "workstation.example.test", "MATCH", ["Workstations", "North", "Front Desk"], "North Hotel"),
-            (ad_only, "directory-only.example.test", "DIRECTORY", ["Workstations", "South"], "South Hotel"),
+            (matched, "workstation.example.test", "MATCH", ["Workstations", "North", "Front Desk"], "North Hotel", "S-1-5-21-12-13-14-201", True),
+            (ad_only, "directory-only.example.test", "DIRECTORY", ["Workstations", "South"], "South Hotel", "S-1-5-21-12-13-14-202", True),
         ]
         with patch("ad_sync.read_directory", return_value=(snapshot, [("Workstations", "Empty")],
                                                            [(USER, "Ирина Тестова")])):

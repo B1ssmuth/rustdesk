@@ -122,12 +122,12 @@ class LdapsTests(unittest.TestCase):
             self.assertEqual(update(), 1)
         with psycopg.connect(database_url()) as db:
             rows = db.execute(
-                "SELECT hostname,dns_name,ou_path,hotel FROM ad_workstations ORDER BY hostname"
+                "SELECT hostname,dns_name,ou_path,hotel,computer_sid,account_enabled FROM ad_workstations ORDER BY hostname"
             ).fetchall()
             self.assertEqual(rows, [
-                ("ANNEX01", "annex01.example.test", ["Workstations", "North, Campus", "Annex"], "Annex Hotel"),
-                ("NORTH01", "north01.example.test", ["Workstations", "North, Campus", "Reception"], "North Hotel"),
-                ("SPARE01", "", ["Workstations"], ""),
+                ("ANNEX01", "annex01.example.test", ["Workstations", "North, Campus", "Annex"], "Annex Hotel", "S-1-5-21-12-13-14-202", False),
+                ("NORTH01", "north01.example.test", ["Workstations", "North, Campus", "Reception"], "North Hotel", "S-1-5-21-12-13-14-201", True),
+                ("SPARE01", "", ["Workstations"], "", None, False),
             ])
             self.assertEqual(db.execute("SELECT * FROM ad_catalog_users").fetchall(),
                              [("S-1-5-21-12-13-14-102", "Fixture Worker")])

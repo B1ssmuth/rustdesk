@@ -80,7 +80,7 @@ class CorporateSession extends ChangeNotifier {
 
   String get _vaultKey => 'Session ${_base!}';
   bool get isAdmin => profile?['role'] == 'admin';
-  bool get canReadDirectory => isAdmin || profile?['role'] == 'support';
+  bool get canReadDirectory => isAdmin;
 
   String? get _validAccess {
     if (_accessExpiry?.isAfter(DateTime.now()) != true) return null;

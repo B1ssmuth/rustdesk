@@ -235,11 +235,6 @@ def install_routes(app, get_db, bearer, launch_identity):
     def account(db: Db, cred: Cred):
         return current_local(db, cred.credentials)
 
-    def directory(user: Annotated[dict, Depends(account)]):
-        if user["role"] not in ("admin", "support"):
-            raise HTTPException(403, "Directory access required")
-        return user
-
     def admin(user: Annotated[dict, Depends(account)]):
         if user["role"] != "admin":
             raise HTTPException(403, "Administrator required")
@@ -448,7 +443,7 @@ def install_routes(app, get_db, bearer, launch_identity):
         return {"id": device_id}
 
     @app.get("/v2/devices")
-    def devices(db: Db, user: Annotated[dict, Depends(directory)], q: str = "",
+    def devices(db: Db, user: Annotated[dict, Depends(admin)], q: str = "",
                 offset: Annotated[int, Query(ge=0)] = 0):
         if len(q) > 100:
             raise HTTPException(422, "Search term too long")
@@ -478,7 +473,7 @@ def install_routes(app, get_db, bearer, launch_identity):
         ).fetchall()
 
     @app.get("/v2/workspace")
-    def workspace(db: Db, user: Annotated[dict, Depends(directory)],
+    def workspace(db: Db, user: Annotated[dict, Depends(admin)],
                   q: Annotated[str, Query(max_length=100)] = "",
                   ou: Annotated[str, Query(max_length=4096)] = "[]",
                   favorites: bool = False,
@@ -565,7 +560,7 @@ def install_routes(app, get_db, bearer, launch_identity):
         raise HTTPException(410, "Hotels are assigned by Active Directory OU")
 
     @app.get("/v2/devices/{device_id}/history")
-    def history(device_id: UUID, db: Db, user: Annotated[dict, Depends(directory)]):
+    def history(device_id: UUID, db: Db, user: Annotated[dict, Depends(admin)]):
         write_audit(db, user["username"], "read_device_history", device_id, "allowed")
         native = db.execute(
             """SELECT w.user_sid AS employee_sid,COALESCE(u.display_name,w.username) AS username,
@@ -588,7 +583,7 @@ def install_routes(app, get_db, bearer, launch_identity):
         ).fetchall()
 
     @app.put("/v2/devices/{device_id}/preferences")
-    def preferences(device_id: UUID, payload: Preference, db: Db, user: Annotated[dict, Depends(directory)]):
+    def preferences(device_id: UUID, payload: Preference, db: Db, user: Annotated[dict, Depends(admin)]):
         row = db.execute(
             """INSERT INTO local_device_preferences
                SELECT %s,id,%s,%s FROM devices WHERE id=%s AND enabled AND agent_hash IS NOT NULL
@@ -612,7 +607,7 @@ def install_routes(app, get_db, bearer, launch_identity):
         ).fetchone() or {"attended": False, "unattended": False}
 
     @app.get("/v2/devices/{device_id}/connection-options")
-    def options(device_id: UUID, db: Db, user: Annotated[dict, Depends(directory)]):
+    def options(device_id: UUID, db: Db, user: Annotated[dict, Depends(admin)]):
         policy = connection_policy(db, user, device_id)
         launch = launch_identity(db, device_id) if policy["attended"] else None
         return {
@@ -644,7 +639,7 @@ def install_routes(app, get_db, bearer, launch_identity):
         return {"policy_stored": True, "endpoint_ready": False}
 
     @app.post("/v2/devices/{device_id}/connection", status_code=501)
-    def connect(device_id: UUID, db: Db, user: Annotated[dict, Depends(directory)],
+    def connect(device_id: UUID, db: Db, user: Annotated[dict, Depends(admin)],
                 mode: Literal["consent", "unattended"] = "consent"):
         policy = connection_policy(db, user, device_id)
         eligible = policy["attended"] if mode == "consent" else policy["unattended"]
