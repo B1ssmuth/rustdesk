@@ -4,7 +4,8 @@
 param(
     [Parameter(Mandatory)][string] $ClientMsi,
     [Parameter(Mandatory)][string] $AgentMsi,
-    [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{40}$')][string] $SignerThumbprint,
+    [Parameter(Mandatory)][string] $ClientManifest,
+    [Parameter(Mandatory)][string] $AgentManifest,
     [Parameter(Mandatory)][uri] $Api,
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?$')][string] $IdServer,
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?$')][string] $RelayServer,
@@ -32,14 +33,19 @@ foreach ($server in @($IdServer, $RelayServer) | Where-Object { $_ }) {
 }
 if (!(Get-CimInstance Win32_ComputerSystem).PartOfDomain) { throw 'Join this computer to the domain first.' }
 
-function Get-SignedPackage([string] $Path, [guid] $Family) {
+function Get-VerifiedPackage([string] $Path, [string] $Manifest, [guid] $Family) {
     $file = Get-Item -LiteralPath $Path
-    if ($file.Extension -ne '.msi' -or $file.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+    if ($file -isnot [IO.FileInfo] -or $file.Extension -ne '.msi' -or
+        $file.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
         throw 'Provide a local MSI in the administrator-controlled staging directory.'
     }
-    $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
-    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $SignerThumbprint) {
-        throw "MSI signature or publisher mismatch for $($file.Name)."
+    $manifestEntry = '^([0-9a-f]{64})[ \t]+\*?' + [regex]::Escape($file.Name) + '$'
+    $hashes = @(Get-Content -LiteralPath $Manifest | ForEach-Object {
+        if ($_ -match $manifestEntry) { $Matches[1] }
+    })
+    if ($hashes.Count -ne 1) { throw "Expected one SHA-256 entry for $($file.Name) in the build manifest." }
+    if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $hashes[0]) {
+        throw "MSI SHA-256 mismatch for $($file.Name)."
     }
     $installer = New-Object -ComObject WindowsInstaller.Installer
     $database = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($file.FullName, 0))
@@ -143,11 +149,14 @@ $report = [ordered] @{ computer = $env:COMPUTERNAME; phase = 'packages'; result 
 try {
     try { $owned = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
     if (!$owned) { throw 'A YES Desk deployment is already running on this computer.' }
-    $client = Get-SignedPackage $ClientMsi '1a8ac87b-b936-5aa9-ae11-219b6d3a8b59'
-    $agent = Get-SignedPackage $AgentMsi '4250c5db-5e09-44ab-816c-4082bb30deb6'
+    $client = Get-VerifiedPackage $ClientMsi $ClientManifest '1a8ac87b-b936-5aa9-ae11-219b6d3a8b59'
+    $agent = Get-VerifiedPackage $AgentMsi $AgentManifest '4250c5db-5e09-44ab-816c-4082bb30deb6'
     $root = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'YESDeskAgent'
-    if (Test-Path -LiteralPath (Join-Path $root 'agent.token') -PathType Leaf) {
+    $agentToken = Join-Path $root 'agent.token'
+    $previousTokenHash = $null
+    if (Test-Path -LiteralPath $agentToken -PathType Leaf) {
         & (Join-Path $PSScriptRoot 'Provision-Agent.ps1') -Api $Api -VerifyExisting
+        $previousTokenHash = (Get-FileHash -LiteralPath $agentToken -Algorithm SHA256).Hash
     }
     $clientExe = Join-Path $env:ProgramFiles 'YES Desk\YES_Desk.exe'
     $previousId = ''
@@ -200,9 +209,13 @@ try {
 
     $report.phase = 'agent_msi'
     Install-Package $agent 'YES Desk Agent'
+    if ($previousTokenHash -and (!(Test-Path -LiteralPath $agentToken -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $agentToken -Algorithm SHA256).Hash -ne $previousTokenHash)) {
+        throw 'The existing agent token changed during installation.'
+    }
     Start-AutomaticService 'YESDeskAgent'
     $report.agent_service = 'Running (Automatic)'
-    $registered = Test-Path -LiteralPath (Join-Path $root 'agent.token') -PathType Leaf
+    $registered = Test-Path -LiteralPath $agentToken -PathType Leaf
     if ($PrepareOnly) {
         $report.result = 'awaiting_verification'
         return
@@ -214,7 +227,7 @@ try {
             (Get-Service -Name YESDeskAgent).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
         }
         $report.agent_service = 'Stopped (provisioning)'
-        $registered = Test-Path -LiteralPath (Join-Path $root 'agent.token') -PathType Leaf
+        $registered = Test-Path -LiteralPath $agentToken -PathType Leaf
     }
     if ($registered) {
         & (Join-Path $PSScriptRoot 'Provision-Agent.ps1') -Api $Api -VerifyExisting
@@ -239,7 +252,7 @@ try {
                 if ($status.http_status) { $observed += " (HTTP $($status.http_status))" }
                 elseif ($status.failure) { $observed += " ($($status.failure))" }
                 if ($status.phase -eq 'inventory_accepted' -and
-                    (Test-Path -LiteralPath (Join-Path $root 'agent.token') -PathType Leaf)) {
+                    (Test-Path -LiteralPath $agentToken -PathType Leaf)) {
                     $report.result = 'inventory_accepted'
                     $report.heartbeat_accepted_at = $status.observed_at
                     return
