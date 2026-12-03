@@ -176,21 +176,22 @@ fn load_endpoint() -> Result<(Trust, reqwest::Url), CorporateDenial> {
         .get_value("ManagementSigningKey")
         .map_err(|_| unavailable)?;
     let mut public_key = [0; 32];
-    hex::decode_to_slice(management_key, &mut public_key).map_err(|_| unavailable)?;
-    let managed = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+    hex::decode_to_slice(&management_key, &mut public_key).map_err(|_| unavailable)?;
+    let managed_binding = key.get_value::<u32, _>("ManagedBinding").unwrap_or(0) == 1;
+    let managed = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(
             r"SOFTWARE\Policies\YES Apart\YES Desk\CorporateAccess",
             KEY_READ | KEY_WOW64_64KEY,
         )
-        .ok()
-        .filter(|policy| policy.get_value::<u32, _>("Enabled").unwrap_or(0) == 1);
+        .ok();
     let unattended = match managed {
         Some(policy) => {
-            key.get_value::<u32, _>("ManagedBinding").unwrap_or(0) == 1
+            managed_binding
+                && policy.get_value::<u32, _>("Enabled").unwrap_or(0) == 1
                 && policy.get_value::<String, _>("ManagementSigningKey").ok()
                     == Some(management_key)
         }
-        None => key.get_value::<u32, _>("AllowUnattended").unwrap_or(0) == 1,
+        None => !managed_binding && key.get_value::<u32, _>("AllowUnattended").unwrap_or(0) == 1,
     };
     let trust = Trust {
         device: Uuid::parse_str(&device).map_err(|_| unavailable)?,

@@ -868,6 +868,7 @@ impl Connection {
                 }
                 Some((instant, value)) = rx_video.recv() => {
                     if !conn.corporate_desktop_available() {
+                        conn.close_corporate_desktop().await;
                         break;
                     }
                     if !conn.video_ack_required {
@@ -968,8 +969,7 @@ impl Connection {
                     }
                     #[cfg(windows)]
                     if conn.corporate_active.is_some() && crate::platform::corporate_rdp_in_use() {
-                        conn.send_close_reason_no_retry("yesdesk_corporate_rdp_in_use").await;
-                        conn.on_close("active Windows RDP session", false).await;
+                        conn.close_corporate_desktop().await;
                         break;
                     }
                     #[cfg(windows)]
@@ -2308,9 +2308,14 @@ impl Connection {
     }
 
     async fn on_message(&mut self, msg: Message) -> bool {
-        if self.corporate_grant_id.is_some() &&
-            (!self.corporate_desktop_available() || !corporate_desktop_message(&msg)) {
-            return false;
+        if self.corporate_grant_id.is_some() {
+            if !self.corporate_desktop_available() {
+                self.close_corporate_desktop().await;
+                return false;
+            }
+            if !corporate_desktop_message(&msg) {
+                return false;
+            }
         }
         #[cfg(windows)]
         if self.corporate_grant_id.is_some()
@@ -3447,6 +3452,17 @@ impl Connection {
             };
         }
         true
+    }
+
+    async fn close_corporate_desktop(&mut self) {
+        #[cfg(windows)]
+        if crate::platform::corporate_rdp_in_use() {
+            self.send_close_reason_no_retry("yesdesk_corporate_rdp_in_use").await;
+            self.on_close("active Windows RDP session", false).await;
+            return;
+        }
+        self.send_close_reason_no_retry("yesdesk_corporate_access_unavailable").await;
+        self.on_close("corporate desktop unavailable", false).await;
     }
 
     async fn admit_corporate(&mut self, admission: corporate_grant::Admission) -> bool {
