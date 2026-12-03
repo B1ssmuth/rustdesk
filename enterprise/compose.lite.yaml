@@ -9,7 +9,6 @@ services:
       YESDESK_AD_PASSWORD_FILE: /run/secrets/ad_password
       YESDESK_AD_CA_FILE: /run/secrets/ad_ca
       YESDESK_MANAGED_ACCESS: ${YESDESK_MANAGED_ACCESS:-off}
-      YESDESK_MANAGED_COMPUTER_OU: ${YESDESK_MANAGED_COMPUTER_OU:?Set the managed workstation OU DN}
       YESDESK_MACHINE_PRINCIPAL: ${YESDESK_MACHINE_PRINCIPAL:?Set the dedicated YESDesk service principal}
       YESDESK_MACHINE_KEYTAB: /run/secrets/machine_keytab
       KRB5RCACHEDIR: /tmp

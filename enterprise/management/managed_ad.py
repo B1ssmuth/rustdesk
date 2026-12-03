@@ -1,6 +1,7 @@
 """Live, certificate-validated Active Directory checks for the managed rollout."""
 from functools import lru_cache
 import os
+import re
 import time
 from uuid import UUID
 
@@ -8,7 +9,7 @@ from ldap3 import Connection
 from ldap3.core.exceptions import LDAPException
 from ldap3.utils.conv import escape_filter_chars
 
-from ad_sync import dn_parts, normalized, read_directory, sid_string
+from ad_sync import dn_parts, normalized, organizational_path, read_directory, sid_string
 
 
 ADMIN_GROUP = "YESDesk-IT-Admins"
@@ -16,6 +17,16 @@ DOMAIN = "mcm.ru"
 DOMAIN_DN = "DC=mcm,DC=ru"
 IN_CHAIN = "1.2.840.113556.1.4.1941"
 ENABLED = "(!(userAccountControl:1.2.840.113556.1.4.803:=2))"
+ACCOUNT_DISABLED = 0x0002
+INTERDOMAIN_TRUST_ACCOUNT = 0x0800
+WORKSTATION_TRUST_ACCOUNT = 0x1000
+SERVER_TRUST_ACCOUNT = 0x2000
+PARTIAL_SECRETS_ACCOUNT = 0x04000000  # Read-only domain controller.
+EXCLUDED_ACCOUNT_FLAGS = (
+    ACCOUNT_DISABLED | INTERDOMAIN_TRUST_ACCOUNT | SERVER_TRUST_ACCOUNT | PARTIAL_SECRETS_ACCOUNT
+)
+SERVER_OUS = {"server", "servers", "domain controllers"}
+WINDOWS_CLIENT_OS = re.compile(rb"windows (?:10|11)(?: .+)?")
 LOOKUP_ERRORS = (LDAPException, OSError, ValueError, KeyError, IndexError, TypeError, OverflowError)
 
 
@@ -24,12 +35,9 @@ def rollout():
     if value not in ("off", "domain"):
         raise ValueError("YESDESK_MANAGED_ACCESS must be off or domain")
     if value == "domain":
-        domain = normalized(dn_parts(DOMAIN_DN))
         base = normalized(dn_parts(os.environ["YESDESK_AD_BASE"]))
-        ou = normalized(dn_parts(os.environ["YESDESK_MANAGED_COMPUTER_OU"]))
-        if (base[:len(domain)] != domain or ou[:len(base)] != base or len(ou) <= len(domain)
-                or any(len(rdn) != 1 or rdn[0][0] != "ou" for rdn in ou[len(domain):])):
-            raise ValueError("Configure a managed computer OU within the mcm.ru directory snapshot")
+        if base != normalized(dn_parts(DOMAIN_DN)):
+            raise ValueError("Configure the mcm.ru domain root as YESDESK_AD_BASE")
     return value
 
 
@@ -107,20 +115,38 @@ def operator_allowed(sid):
     return rollout() != "off" and cached_operator_allowed(sid, int(time.monotonic()) // 5)
 
 
+def is_workstation(raw, parent):
+    controls = raw.get("userAccountControl", [])
+    operating_systems = raw.get("operatingSystem", [])
+    if len(controls) != 1 or len(operating_systems) != 1:
+        return False
+    try:
+        control = int(controls[0])
+    except (ValueError, TypeError):
+        return False
+    if not 0 <= control <= 0xFFFFFFFF or not control & WORKSTATION_TRUST_ACCOUNT or control & EXCLUDED_ACCOUNT_FLAGS:
+        return False
+
+    operating_system = b" ".join(operating_systems[0].lower().split())
+    return (WINDOWS_CLIENT_OS.fullmatch(operating_system) is not None
+            and b"server" not in operating_system
+            and SERVER_OUS.isdisjoint(organizational_path(parent)))
+
+
 def computer_scope(account_name, fqdn, sid):
     if rollout() == "off" or not fqdn.endswith("." + DOMAIN):
         return None
 
     def lookup(client, base, _rules):
         entry = unique(client, base, "(&(objectCategory=computer)(objectClass=computer)"
-                       f"{ENABLED}(userAccountControl:1.2.840.113556.1.4.803:=4096)"
+                       f"{ENABLED}(userAccountControl:1.2.840.113556.1.4.803:={WORKSTATION_TRUST_ACCOUNT})"
                        f"(sAMAccountName={escape_filter_chars(account_name)})"
                        f"(dNSHostName={escape_filter_chars(fqdn)})(objectSid={sid_filter(sid)}))",
-                       ["objectGUID"])
+                       ["objectGUID", "operatingSystem", "userAccountControl"])
         if entry:
-            ou = normalized(dn_parts(os.environ["YESDESK_MANAGED_COMPUTER_OU"]))
             parent = normalized(dn_parts(entry["dn"]))[:-1]
-            return UUID(bytes_le=entry["raw_attributes"]["objectGUID"][0]), parent[:len(ou)] == ou
+            raw = entry["raw_attributes"]
+            return UUID(bytes_le=raw["objectGUID"][0]), is_workstation(raw, parent)
 
     try:
         return read_directory(lookup, timeout=5)

@@ -25,8 +25,7 @@ from settings import database_url
 
 COMPUTER_SID = "S-1-5-21-99-98-97-101"
 OPERATOR_SID = "S-1-5-21-99-98-97-102"
-AD_SETTINGS = {"YESDESK_MANAGED_ACCESS": "domain", "YESDESK_AD_BASE": "DC=mcm,DC=ru",
-               "YESDESK_MANAGED_COMPUTER_OU": "OU=Managed,DC=mcm,DC=ru"}
+AD_SETTINGS = {"YESDESK_MANAGED_ACCESS": "domain", "YESDESK_AD_BASE": "DC=mcm,DC=ru"}
 
 
 def machine_payload(endpoint_key="1" * 64):
@@ -85,32 +84,74 @@ class ManagedDirectoryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 authenticate(Mock(), envelope)
 
-    def test_scope_uses_authenticated_account_and_checks_ou_ancestry(self):
+    def test_domain_rollout_requires_domain_root_without_workstation_ou(self):
+        with patch.dict(os.environ, AD_SETTINGS, clear=True):
+            self.assertEqual(managed_ad.rollout(), "domain")
+            for base in ("OU=Workstations,DC=mcm,DC=ru", "DC=other,DC=ru"):
+                with self.subTest(base=base), patch.dict(os.environ, {"YESDESK_AD_BASE": base}):
+                    with self.assertRaises(ValueError):
+                        managed_ad.rollout()
+
+    def test_scope_uses_authenticated_identity_and_ad_device_classification(self):
         ad_id = uuid4()
+        directory = Mock()
 
-        dn = "CN=MANAGED-PC,OU=Child,OU=Managed,DC=mcm,DC=ru"
-
-        def lookup(_client, base, query, _attrs):
+        def search(base, query, *, attributes, **_kwargs):
             self.assertEqual(base, AD_SETTINGS["YESDESK_AD_BASE"])
+            self.assertIn("(objectCategory=computer)(objectClass=computer)", query)
             self.assertIn("(sAMAccountName=MANAGED-PC$)", query)
             self.assertIn("(dNSHostName=managed-pc.mcm.ru)", query)
             self.assertIn(managed_ad.sid_filter(COMPUTER_SID), query)
             self.assertIn(managed_ad.ENABLED, query)
             self.assertIn("userAccountControl:1.2.840.113556.1.4.803:=4096", query)
-            return {"dn": dn, "raw_attributes": {"objectGUID": [ad_id.bytes_le]}}
+            self.assertCountEqual(attributes, ["objectGUID", "operatingSystem", "userAccountControl"])
 
+        directory.search.side_effect = search
+        cases = (
+            ("workstation", "CN=Computers", [b"Windows 11 Pro"], [b"4096"], True),
+            ("laptop", "OU=Laptops,OU=Branch", [b"Windows 10 Enterprise LTSC"], [b"69632"], True),
+            ("similar OU name", "OU=Servers Support", [b"Windows 11 Pro"], [b"4096"], True),
+            ("server outside server OU", "CN=Computers", [b"Windows Server 2022 Standard"], [b"4096"], False),
+            ("server in nested OU", "OU=Database,OU=Servers,OU=Site", [b"Windows Server 2025"], [b"4096"], False),
+            ("nested server OU overrides client OS", r"OU=Child,OU=Se\72VeRs,OU=Site",
+             [b"Windows 11 Pro"], [b"4096"], False),
+            ("domain controller OU overrides client OS", "OU=Domain Controllers",
+             [b"Windows 11 Pro"], [b"4096"], False),
+            ("domain controller account type", "CN=Computers", [b"Windows 11 Pro"], [b"8192"], False),
+            ("conflicting server trust", "CN=Computers", [b"Windows 11 Pro"], [b"12288"], False),
+            ("read-only domain controller", "CN=Computers", [b"Windows 11 Pro"], [b"67112960"], False),
+            ("disabled computer", "CN=Computers", [b"Windows 11 Pro"], [b"4098"], False),
+            ("missing account type", "CN=Computers", [b"Windows 11 Pro"], [], False),
+            ("invalid account type", "CN=Computers", [b"Windows 11 Pro"], [b"unknown"], False),
+            ("missing OS", "CN=Computers", [], [b"4096"], False),
+            ("unknown OS", "CN=Computers", [b"Windows"], [b"4096"], False),
+            ("non-Windows OS", "CN=Computers", [b"Ubuntu 24.04"], [b"4096"], False),
+            ("ambiguous OS", "CN=Computers", [b"Windows 11 Pro", b"Windows Server"], [b"4096"], False),
+        )
         with patch.dict(os.environ, AD_SETTINGS), patch.object(
-            managed_ad, "read_directory", side_effect=lambda read, **_: read(Mock(), AD_SETTINGS["YESDESK_AD_BASE"], []),
-        ), patch.object(managed_ad, "unique", side_effect=lookup):
-            def check_scope():
-                return managed_ad.computer_scope("MANAGED-PC$", "managed-pc.mcm.ru", COMPUTER_SID)
-
-            self.assertEqual(check_scope(), (ad_id, True))
-            dn = "CN=MANAGED-PC,OU=Managed-Other,DC=mcm,DC=ru"
-            self.assertEqual(check_scope(), (ad_id, False))
-            with patch.dict(os.environ, {"YESDESK_MANAGED_COMPUTER_OU": "DC=mcm,DC=ru"}):
-                with self.assertRaises(ValueError):
-                    managed_ad.rollout()
+            managed_ad, "read_directory",
+            side_effect=lambda read, **_: read(directory, AD_SETTINGS["YESDESK_AD_BASE"], []),
+        ) as read_directory:
+            for name, parent, os_values, controls, allowed in cases:
+                with self.subTest(name=name):
+                    directory.response = [{
+                        "type": "searchResEntry",
+                        "dn": f"CN=MANAGED-PC,{parent},DC=mcm,DC=ru",
+                        "raw_attributes": {
+                            "objectGUID": [ad_id.bytes_le],
+                            "operatingSystem": os_values,
+                            "userAccountControl": controls,
+                        },
+                    }]
+                    self.assertEqual(managed_ad.computer_scope("MANAGED-PC$", "managed-pc.mcm.ru", COMPUTER_SID),
+                                     (ad_id, allowed))
+            directory.response = []
+            self.assertIsNone(managed_ad.computer_scope("MANAGED-PC$", "managed-pc.mcm.ru", COMPUTER_SID))
+            read_directory.side_effect = OSError("LDAPS unavailable")
+            self.assertIsNone(managed_ad.computer_scope("MANAGED-PC$", "managed-pc.mcm.ru", COMPUTER_SID))
+            read_directory.reset_mock()
+            self.assertIsNone(managed_ad.computer_scope("MANAGED-PC$", "managed-pc.other.ru", COMPUTER_SID))
+            read_directory.assert_not_called()
 
 
 @unittest.skipUnless(os.environ.get("YESDESK_INTEGRATION") == "1", "Requires disposable PostgreSQL")
