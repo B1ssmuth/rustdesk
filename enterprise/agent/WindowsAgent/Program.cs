@@ -1,10 +1,11 @@
 using Microsoft.Win32;
+using System.Buffers;
 using System.Management;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Http.Json;
+using System.Net.Security;
 using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.ServiceProcess;
@@ -20,7 +21,8 @@ ServiceBase.Run(new AgentService());
 
 sealed class AgentService : ServiceBase
 {
-    internal const string Version = "1.0.5";
+    internal const string Version = "1.0.7";
+    private const string CorporateSessionKey = @"SOFTWARE\YES Apart\YES Desk\CorporateSession";
     private static readonly string Root = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "YESDeskAgent");
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -72,7 +74,7 @@ sealed class AgentService : ServiceBase
                 if (!bool.TryParse(machine[3], out var domainJoined) || !domainJoined)
                     throw new EnrollmentFailure("computer_not_domain_joined");
                 phase = "enrollment";
-                var token = await CredentialAsync(client, config, guid, stop.Token);
+                var (token, verifiedIdentity) = await CredentialAsync(client, config, guid, stop.Token);
                 phase = "inventory_collection";
                 var cpu = Wmi("SELECT Name FROM Win32_Processor", "Name");
                 var os = Wmi("SELECT Caption,Version FROM Win32_OperatingSystem", "Caption", "Version");
@@ -99,7 +101,8 @@ sealed class AgentService : ServiceBase
                 using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(stop.Token));
                 if (body.RootElement.GetProperty("status").GetString() != "ok")
                     throw new InvalidDataException();
-                await SyncCorporateIdentityAsync(client, config, guid, token, stop.Token);
+                if (verifiedIdentity is { } transport)
+                    await SyncCorporateIdentityAsync(client, config, guid, token, transport, stop.Token);
                 WriteDeploymentStatus("inventory_accepted", (int)response.StatusCode);
                 if (reportedFailure) WriteStatus("Inventory reporting recovered.");
                 reportedFailure = false;
@@ -132,38 +135,38 @@ sealed class AgentService : ServiceBase
     }
 
     private static async Task SyncCorporateIdentityAsync(HttpClient client, Config config,
-        Guid guid, string token, CancellationToken cancel)
+        Guid guid, string token, (string Id, string Key) identity, CancellationToken cancel)
     {
-        using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-        using var policy = machine.OpenSubKey(@"SOFTWARE\YES Apart\YES Desk\CorporateSession", writable: true);
-        if (policy is null || policy.GetValue("AllowUnattended") is not 1) return;
         try
         {
-            var (id, key) = await AutoEnrollment.ReadTransportAsync(cancel);
             using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint(config, "corporate-identity"));
             request.Headers.Authorization = new("Bearer", token);
-            request.Content = JsonContent.Create(new { MachineGuid = guid, YesdeskId = id, EndpointKey = key }, options: Json);
+            request.Content = JsonContent.Create(new
+            {
+                MachineGuid = guid, YesdeskId = identity.Id, EndpointKey = identity.Key
+            }, options: Json);
             using var response = await client.SendAsync(request, cancel);
             response.EnsureSuccessStatusCode();
             using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(cancel));
             var signingKey = body.RootElement.GetProperty("management_signing_key").GetString();
             if (signingKey?.Length != 64 || signingKey.Any(c => !char.IsAsciiHexDigitLower(c)))
                 throw new InvalidDataException();
+            using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using var policy = machine.CreateSubKey(CorporateSessionKey);
             policy.SetValue("DeviceId", guid.ToString());
             policy.SetValue("ManagementUrl", config.Api);
             policy.SetValue("ManagementSigningKey", signingKey);
+            policy.SetValue("ManagedBinding", 1, RegistryValueKind.DWord);
         }
-        catch (Exception error) when (error is EnrollmentFailure or HttpRequestException or
-                                      JsonException or InvalidDataException or KeyNotFoundException ||
+        catch (Exception error) when (error is HttpRequestException or JsonException or
+                                      InvalidDataException or KeyNotFoundException ||
                                       error is OperationCanceledException && !cancel.IsCancellationRequested)
         {
-            // Inventory and enrollment continue if the corporate service is disabled.
-            // Every corporate connection still needs a fresh grant from Management.
             WriteStatus($"Corporate identity refresh failed ({error.GetType().Name}).");
         }
     }
 
-    private sealed record Config(string Api, string? Broker, string? ClientCertificateIssuer);
+    private sealed record Config(string Api);
 
     private static readonly SecurityIdentifier SystemSid = new("S-1-5-18");
     private static readonly SecurityIdentifier AdminSid = new("S-1-5-32-544");
@@ -195,15 +198,20 @@ sealed class AgentService : ServiceBase
     private static Config ReadConfig()
     {
         var path = Path.Combine(Root, "config.json");
-        if (!File.Exists(path)) return new Config(AutoEnrollment.ManagementApi, null, null);
-        var config = JsonSerializer.Deserialize<Config>(File.ReadAllText(path), Json)
-            ?? throw new InvalidDataException();
-        ValidateHttps(config.Api);
-        if (config.Broker is not null)
+        Config config;
+        if (File.Exists(path))
         {
-            ValidateHttps(config.Broker);
-            if (string.IsNullOrWhiteSpace(config.ClientCertificateIssuer)) throw new InvalidDataException();
+            config = JsonSerializer.Deserialize<Config>(File.ReadAllText(path), Json)
+                ?? throw new InvalidDataException();
         }
+        else
+        {
+            using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using var enterprise = machine.OpenSubKey(@"SOFTWARE\YES Apart\YES Desk\Enterprise");
+            var url = enterprise?.GetValue("ManagementUrl") as string ?? AutoEnrollment.ManagementApi;
+            config = new Config(url);
+        }
+        ValidateHttps(config.Api);
         return config;
     }
 
@@ -226,38 +234,66 @@ sealed class AgentService : ServiceBase
     private static Uri Endpoint(Config config, string path) =>
         new(config.Api.TrimEnd('/') + "/v2/agents/" + path);
 
-    private static async Task<string> CredentialAsync(HttpClient client, Config config, Guid guid, CancellationToken cancel)
+    private static async Task<(string Token, (string Id, string Key)? Identity)> CredentialAsync(
+        HttpClient client, Config config, Guid guid, CancellationToken cancel)
     {
         var state = Path.Combine(Root, "agent.token");
-        if (File.Exists(state)) return Unprotect(state);
-        if (config.Broker is not null) return await BrokerCredentialAsync(config, guid, state, cancel);
-        var enrollment = Path.Combine(Root, "enrollment.token");
-        if (!File.Exists(enrollment))
-            return await AutoCredentialAsync(client, config, guid, state, cancel);
-        using var response = await client.PostAsJsonAsync(Endpoint(config, "enroll"),
-            new { DeviceId = guid, EnrollmentCode = Unprotect(enrollment) }, Json, cancel);
-        response.EnsureSuccessStatusCode();
-        using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(cancel));
-        var token = body.RootElement.GetProperty("agent_token").GetString() ?? throw new InvalidDataException();
-        if (token.Length != 43 || token.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '_' or '-')))
-            throw new InvalidDataException();
-        Protect(state, token);
-        File.Delete(enrollment);
-        return token;
+        var registered = File.Exists(state);
+        var pending = Path.Combine(Root, "auto-enrollment.pending");
+        var token = registered ? Unprotect(state) : PendingToken(pending);
+        try
+        {
+            var identity = await AutoEnrollment.ReadTransportAsync(cancel);
+            await EnrollMachineAsync(client, config, guid, token, identity, cancel);
+            if (!registered) File.Move(pending, state, false);
+            return (token, identity);
+        }
+        catch (Exception error) when (registered && (error is EnrollmentFailure or HttpRequestException or
+                                      JsonException or InvalidDataException ||
+                                      error is OperationCanceledException && !cancel.IsCancellationRequested))
+        {
+            // An existing agent token still authorizes inventory. Only Kerberos can renew access.
+            return (token, null);
+        }
     }
 
-    private static async Task<string> AutoCredentialAsync(HttpClient client, Config config, Guid guid,
-        string state, CancellationToken cancel)
+    private static async Task EnrollMachineAsync(HttpClient client, Config config, Guid guid, string token,
+        (string Id, string Key) identity, CancellationToken cancel)
     {
+        var endpoint = Endpoint(config, "managed-enroll");
         var hostname = Environment.MachineName;
         var (fqdn, sid) = AutoEnrollment.ReadComputerAccount(hostname);
-        var yesdeskId = await AutoEnrollment.ReadDeskIdAsync(cancel);
-        var pending = Path.Combine(Root, "auto-enrollment.pending");
-        var token = PendingToken(pending);
-        await AutoEnrollment.RegisterAsync(client, Endpoint(config, "auto-enroll"), guid, hostname, fqdn, sid,
-            yesdeskId, TokenHash(token), Json, cancel);
-        File.Move(pending, state, false);
-        return token;
+        var payload = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            MachineGuid = guid, Hostname = hostname, Fqdn = fqdn, ComputerSid = sid,
+            YesdeskId = identity.Id, TokenHash = TokenHash(token), EndpointKey = identity.Key,
+            RequestId = Guid.NewGuid(), SentAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+        }, Json);
+        using var kerberos = new NegotiateAuthentication(new NegotiateAuthenticationClientOptions
+        {
+            Package = "Kerberos",
+            Credential = CredentialCache.DefaultNetworkCredentials,
+            TargetName = "YESDesk/" + endpoint.IdnHost,
+            RequiredProtectionLevel = ProtectionLevel.EncryptAndSign,
+        });
+        var ticket = kerberos.GetOutgoingBlob(ReadOnlySpan<byte>.Empty, out var status);
+        if (status != NegotiateAuthenticationStatusCode.Completed || ticket is not { Length: > 0 } ||
+            !kerberos.IsAuthenticated || kerberos.Package != "Kerberos")
+            throw new EnrollmentFailure("machine_kerberos_unavailable");
+        var sealedPayload = new ArrayBufferWriter<byte>();
+        if (kerberos.Wrap(payload, sealedPayload, requestEncryption: true, out var encrypted) !=
+            NegotiateAuthenticationStatusCode.Completed || !encrypted)
+            throw new EnrollmentFailure("machine_kerberos_seal_failed");
+
+        using var response = await client.PostAsJsonAsync(endpoint, new
+        {
+            Ticket = Convert.ToBase64String(ticket), Sealed = Convert.ToBase64String(sealedPayload.WrittenSpan)
+        }, Json, cancel);
+        response.EnsureSuccessStatusCode();
+        using var result = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(cancel));
+        if (!result.RootElement.TryGetProperty("registered", out var confirmed) ||
+            confirmed.ValueKind != JsonValueKind.True)
+            throw new InvalidDataException();
     }
 
     private static string PendingToken(string path)
@@ -273,36 +309,6 @@ sealed class AgentService : ServiceBase
 
     private static string TokenHash(string token) =>
         Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(token))).ToLowerInvariant();
-
-    private static async Task<string> BrokerCredentialAsync(Config config, Guid guid, string state, CancellationToken cancel)
-    {
-        using var store = new X509Store(StoreName.My, StoreLocation.LocalMachine);
-        store.Open(OpenFlags.ReadOnly);
-        var available = store.Certificates;
-        try
-        {
-            var now = DateTime.Now;
-            var matching = available.Cast<X509Certificate2>().Where(cert =>
-                cert.HasPrivateKey && cert.NotBefore <= now && cert.NotAfter > now &&
-                string.Equals(cert.Issuer, config.ClientCertificateIssuer, StringComparison.OrdinalIgnoreCase) &&
-                cert.Extensions.OfType<X509EnhancedKeyUsageExtension>().Any(usage =>
-                    usage.EnhancedKeyUsages.Cast<Oid>().Any(oid => oid.Value == "1.3.6.1.5.5.7.3.2"))).ToArray();
-            if (matching.Length != 1) throw new InvalidDataException();
-            using var handler = new HttpClientHandler { AllowAutoRedirect = false };
-            handler.ClientCertificates.Add(matching[0]);
-            using var broker = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(12) };
-            var pending = state + ".pending";
-            var token = PendingToken(pending);
-            using var response = await broker.PostAsJsonAsync(config.Broker!.TrimEnd('/') + "/enroll",
-                new { MachineGuid = guid, TokenHash = TokenHash(token) }, Json, cancel);
-            response.EnsureSuccessStatusCode();
-            using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(cancel));
-            if (!body.RootElement.GetProperty("registered").GetBoolean()) throw new InvalidDataException();
-            File.Move(pending, state, false);
-            return token;
-        }
-        finally { foreach (var cert in available) cert.Dispose(); }
-    }
 
     private static void Protect(string path, string token)
     {

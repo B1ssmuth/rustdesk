@@ -91,6 +91,7 @@ struct Claims {
     endpoint_key: String,
     mode: Mode,
     yesdesk_id: Option<String>,
+    managed: Option<bool>,
     connection: String,
     handshake: String,
     iat: u64,
@@ -147,7 +148,8 @@ fn check_grant(
         return Err(LocalPolicyDenied);
     }
     if claims.mode == Mode::Unattended
-        && claims.yesdesk_id.as_deref() != Some(trust.yesdesk_id.as_str())
+        && (claims.managed != Some(true)
+            || claims.yesdesk_id.as_deref() != Some(trust.yesdesk_id.as_str()))
     {
         return Err(GrantContextMismatch);
     }
@@ -182,7 +184,7 @@ fn load_endpoint() -> Result<(Trust, reqwest::Url), CorporateDenial> {
         yesdesk_id: hbb_common::config::Config::get_id(),
         management_key: sign::PublicKey(public_key),
         consent: key.get_value::<u32, _>("AllowConsent").unwrap_or(0) == 1,
-        unattended: key.get_value::<u32, _>("AllowUnattended").unwrap_or(0) == 1,
+        unattended: key.get_value::<u32, _>("ManagedBinding").unwrap_or(0) == 1,
     };
     let url: String = key.get_value("ManagementUrl").map_err(|_| unavailable)?;
     let url = reqwest::Url::parse(&url).map_err(|_| unavailable)?;
@@ -278,6 +280,10 @@ pub(super) fn challenge(
     if !mode.allowed(&trust) {
         return Err(LocalPolicyDenied);
     }
+    #[cfg(windows)]
+    if mode == Mode::Unattended && crate::platform::corporate_rdp_in_use() {
+        return Err(ActiveRemoteDesktop);
+    }
     let proof = sign_proof(
         transport,
         trust.device,
@@ -361,6 +367,9 @@ pub(super) async fn redeem(
         .map_err(|_| LocalConsentUnavailable)?;
         Some(answer.ok_or(LocalConsentUnavailable)?)
     } else {
+        if crate::platform::corporate_rdp_in_use() {
+            return Err(ActiveRemoteDesktop);
+        }
         if !crate::platform::corporate_service_desktop() {
             return Err(EndpointAdmissionUnavailable);
         }
@@ -592,6 +601,11 @@ mod tests {
             Err(CorporateDenial::GrantContextMismatch)
         );
         claims["yesdesk_id"] = json!("12345678");
+        assert_eq!(
+            check_grant(&sign_grant(&claims), &transport, &trust, 105).map(drop),
+            Err(CorporateDenial::GrantContextMismatch)
+        );
+        claims["managed"] = json!(true);
         assert_eq!(
             check_grant(&sign_grant(&claims), &transport, &trust, 105).map(drop),
             Ok(())

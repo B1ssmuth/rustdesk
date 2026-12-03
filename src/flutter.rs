@@ -1310,7 +1310,7 @@ pub(crate) fn stage_corporate_launch(
         api,
         operator,
         mode: "unattended".to_owned(),
-        token: Arc::new(std::sync::Mutex::new(Some(token))),
+        operator_access: token,
     };
     let mut pending = CORPORATE_LAUNCHES.lock().unwrap();
     let now = std::time::Instant::now();

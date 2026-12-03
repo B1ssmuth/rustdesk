@@ -130,6 +130,17 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    fn corporate_transport_interrupted(&self) {
+        let retry = self.handler.reconnect_count.load(Ordering::SeqCst) == 0;
+        self.handler.ui_handler.msgbox(
+            "error",
+            "Connection Error",
+            if retry { "yesdesk_corporate_transport_interrupted" } else { "yesdesk_corporate_reopen" },
+            "",
+            retry,
+        );
+    }
+
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
         #[cfg(target_os = "windows")]
         let _file_clip_context_holder = {
@@ -233,7 +244,12 @@ impl<T: InvokeUiSession> Remote<T> {
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
-                                        self.handler.on_establish_connection_error(err.to_string());
+                                        if corporate && !corporate_pending {
+                                            log::warn!("Corporate session transport failed: {err}");
+                                            self.corporate_transport_interrupted();
+                                        } else {
+                                            self.handler.on_establish_connection_error(err.to_string());
+                                        }
                                         break;
                                     }
                                     Ok(ref bytes) => {
@@ -242,6 +258,10 @@ impl<T: InvokeUiSession> Remote<T> {
                                             match message.union {
                                                 Some(message::Union::LoginResponse(response)) if corporate_pending => match response.union {
                                                     Some(login_response::Union::PeerInfo(_)) => corporate_pending = false,
+                                                    Some(login_response::Union::Error(error)) => {
+                                                        self.handler.msgbox("error", "Connection Error", &error, "");
+                                                        break;
+                                                    }
                                                     _ => {
                                                         self.handler.msgbox("error", "Connection Error", "Corporate admission denied", "");
                                                         break;
@@ -266,7 +286,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                     }
                                 }
                             } else {
-                                if self.handler.is_restarting_remote_device() {
+                                if corporate && !corporate_pending {
+                                    log::info!("Corporate session transport closed");
+                                    self.corporate_transport_interrupted();
+                                } else if corporate {
+                                    self.handler.msgbox("error", "Connection Error", "Corporate endpoint disconnected before admission", "");
+                                } else if self.handler.is_restarting_remote_device() {
                                     log::info!("Restart remote device");
                                     self.handler.msgbox("restarting", "Restarting remote device", "remote_restarting_tip", "");
                                 } else {

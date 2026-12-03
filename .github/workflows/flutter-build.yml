@@ -94,6 +94,13 @@ jobs:
           . ./scripts/windows-build-verify.ps1
           Assert-YesDeskAgentMsi (Join-Path $packages 'YESDesk-Agent-x64.msi')
 
+      - name: Upload YES Desk Agent MSI
+        uses: actions/upload-artifact@v4
+        with:
+          name: YESDesk-Agent-x64
+          path: ${{ runner.temp }}/yesdesk-agent-msi/YESDesk-Agent-x64.msi
+          if-no-files-found: error
+
       - name: Restore bridge files
         uses: actions/download-artifact@master
         with:

@@ -156,7 +156,7 @@ def catalog_tree(client, base, rules):
     return computers
 
 
-def read_directory(read=snapshot):
+def read_directory(read=snapshot, *, timeout=None):
     host = os.environ["YESDESK_AD_HOST"]
     base = os.environ["YESDESK_AD_BASE"]
     password = Path(os.environ["YESDESK_AD_PASSWORD_FILE"]).read_text(encoding="utf-8").rstrip("\r\n")
@@ -165,9 +165,9 @@ def read_directory(read=snapshot):
     rules = hotel_rules(os.environ.get("YESDESK_AD_HOTEL_RULES_FILE"), normalized(dn_parts(base)))
     tls = Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=os.environ["YESDESK_AD_CA_FILE"])
     port = int(os.environ.get("YESDESK_AD_PORT", "636"))
-    server = Server(host, port=port, use_ssl=True, tls=tls, get_info=NONE, connect_timeout=10)
+    server = Server(host, port=port, use_ssl=True, tls=tls, get_info=NONE, connect_timeout=timeout or 10)
     client = Connection(server, user=os.environ["YESDESK_AD_BIND"], password=password,
-                        read_only=True, auto_referrals=False, receive_timeout=20,
+                        read_only=True, auto_referrals=False, receive_timeout=timeout or 20,
                         raise_exceptions=True)
     try:
         if not client.bind():

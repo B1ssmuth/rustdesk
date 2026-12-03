@@ -132,17 +132,19 @@ class RdpProfile {
 
 /// Use the Windows warning mode while leaving certificate validation to MSTSC.
 /// Group Policy can require strict server authentication.
-String rdpConnectionFile(RdpProfile profile) {
+String rdpConnectionFile(RdpProfile profile, {bool? fullscreen}) {
   return [
     'full address:s:${profile.endpoint.address}',
     if (profile.username.isNotEmpty) 'username:s:${profile.username}',
     'authentication level:i:2',
     'enablecredsspsupport:i:1',
     'autoreconnection enabled:i:1',
-    'screen mode id:i:${profile.fullscreen ? 2 : 1}',
+    'screen mode id:i:${(fullscreen ?? profile.fullscreen) ? 2 : 1}',
     'desktopwidth:i:${profile.width}',
     'desktopheight:i:${profile.height}',
     'smart sizing:i:${profile.scaleToWindow ? 1 : 0}',
+    'dynamic resolution:i:${profile.scaleToWindow ? 0 : 1}',
+    'displayconnectionbar:i:1',
     'redirectclipboard:i:${profile.clipboard ? 1 : 0}',
     'drivestoredirect:s:',
     'redirectprinters:i:0',

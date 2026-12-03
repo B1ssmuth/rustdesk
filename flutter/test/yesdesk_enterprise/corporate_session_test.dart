@@ -138,7 +138,8 @@ void main() {
     expect(vault.entries, isEmpty);
   });
 
-  test('AD sign-in requires the AD route and exposes the server MFA marker', () async {
+  test('AD sign-in requires the AD route and exposes the server MFA marker',
+      () async {
     final domain = client((uri, method, bearer, body) async {
       expect(uri.path, '/pilot/v2/auth/ad/session');
       expect(method, 'POST');
@@ -159,6 +160,36 @@ void main() {
           activeDirectory: true),
       throwsA(isA<CorporateApiError>()),
     );
+  });
+
+  test('AD authenticator setup grants a session only after confirmation',
+      () async {
+    var attempts = 0;
+    final domain = client((uri, method, bearer, body) async {
+      expect(uri.path, '/pilot/v2/auth/ad/session');
+      expect(method, 'POST');
+      expect(bearer, isNull);
+      if (++attempts == 1) {
+        expect(body, {'username': 'fixture@mcm.ru', 'password': 'secret'});
+        return {'totp_setup': 'setup-challenge', 'totp_secret': 'BASE32'};
+      }
+      expect(body, {
+        'username': 'fixture@mcm.ru',
+        'password': 'secret',
+        'setup': 'setup-challenge',
+        'code': '123456',
+      });
+      return session('access')..['refresh_token'] = 'refresh';
+    });
+    final setup = await domain.signIn('fixture@mcm.ru', 'secret', '',
+        activeDirectory: true);
+    expect(setup?.secret, 'BASE32');
+    expect(domain.profile, isNull);
+    expect(vault.entries, isEmpty);
+    await domain.signIn('fixture@mcm.ru', 'secret', '123456',
+        activeDirectory: true, totpSetup: setup!.challenge);
+    expect(domain.profile, isNotNull);
+    expect(vault.entries.values, ['refresh']);
   });
 
   test('older API falls back to memory-only login', () async {

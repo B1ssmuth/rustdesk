@@ -123,9 +123,10 @@ class CorporateSession extends ChangeNotifier {
     }
   }
 
-  Future<void> signIn(String username, String password, String code,
-      {bool activeDirectory = false}) async {
-    if (!configured || signingIn || _validAccess != null) return;
+  Future<({String challenge, String secret})?> signIn(
+      String username, String password, String code,
+      {bool activeDirectory = false, String? totpSetup}) async {
+    if (!configured || signingIn || _validAccess != null) return null;
     signingIn = true;
     notifyListeners();
     try {
@@ -134,17 +135,27 @@ class CorporateSession extends ChangeNotifier {
         'username': username.trim().toLowerCase(),
         'password': password,
         if (code.isNotEmpty) 'code': code.trim(),
+        if (activeDirectory && totpSetup != null) 'setup': totpSetup,
       };
       Map<String, dynamic> result;
       try {
         result = await _request(
             activeDirectory ? '/v2/auth/ad/session' : '/v2/auth/session',
-            method: 'POST', body: credentials) as Map<String, dynamic>;
+            method: 'POST',
+            body: credentials) as Map<String, dynamic>;
       } on CorporateApiError catch (error) {
         if (activeDirectory || error.statusCode != 404) rethrow;
         result =
             await _request('/v2/auth/login', method: 'POST', body: credentials)
                 as Map<String, dynamic>;
+      }
+      if (activeDirectory &&
+          result['totp_setup'] is String &&
+          result['totp_secret'] is String) {
+        return (
+          challenge: result['totp_setup'] as String,
+          secret: result['totp_secret'] as String,
+        );
       }
       _refreshToken = result['refresh_token'] as String?;
       final refresh = _refreshToken;
@@ -153,6 +164,7 @@ class CorporateSession extends ChangeNotifier {
         _persistenceFailed = !_vault.write(_vaultKey, refresh);
       }
       _startRevalidation();
+      return null;
     } catch (_) {
       _clear();
       rethrow;

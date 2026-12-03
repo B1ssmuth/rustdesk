@@ -1,0 +1,13 @@
+services:
+  api:
+    environment:
+      YESDESK_MANAGED_ACCESS: ${YESDESK_MANAGED_ACCESS:-off}
+      YESDESK_MANAGED_COMPUTER_OU: ${YESDESK_MANAGED_COMPUTER_OU:?Set the managed workstation OU DN}
+      YESDESK_MACHINE_PRINCIPAL: ${YESDESK_MACHINE_PRINCIPAL:?Set the dedicated YESDesk service principal}
+      YESDESK_MACHINE_KEYTAB: /run/secrets/machine_keytab
+    secrets: [machine_keytab]
+    tmpfs:
+      - /tmp:mode=1777,size=16m
+secrets:
+  machine_keytab:
+    file: ${YESDESK_MACHINE_KEYTAB_PATH:?Set the dedicated AES Kerberos keytab path}

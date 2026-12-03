@@ -522,6 +522,7 @@ const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 
 extern "C" {
     fn get_current_session(rdp: BOOL) -> DWORD;
+    fn has_active_rdp_session() -> BOOL;
     fn is_session_locked(session_id: DWORD) -> BOOL;
     fn LaunchProcessWin(
         cmd: *const u16,
@@ -1231,6 +1232,11 @@ pub(crate) fn corporate_user_desktop() -> bool {
         return false;
     }
     corporate_input_desktop(false)
+}
+
+pub(crate) fn corporate_rdp_in_use() -> bool {
+    (is_physical_console_session() != Some(true) || is_locked() || is_prelogin())
+        && unsafe { has_active_rdp_session() == TRUE }
 }
 
 pub(crate) fn corporate_service_desktop() -> bool {

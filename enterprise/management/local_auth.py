@@ -16,7 +16,7 @@ from uuid import UUID
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import JSONResponse
@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 import psycopg
 
 from ad_login import verify_ad
+import managed_ad
 from settings import database_url
 
 
@@ -42,6 +43,14 @@ class Login(BaseModel):
     username: str = Field(pattern=USERNAME)
     password: SecretStr = Field(min_length=1, max_length=256)
     code: SecretStr | None = Field(default=None, min_length=6, max_length=6)
+
+
+class AdLogin(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(pattern=r"^[a-z0-9._-]{3,64}(?:@mcm\.ru)?$")
+    password: SecretStr = Field(min_length=1, max_length=256)
+    code: SecretStr | None = Field(default=None, min_length=6, max_length=6)
+    setup: SecretStr | None = Field(default=None, max_length=512)
 
 
 class Account(Login):
@@ -138,7 +147,7 @@ def write_audit(db, username, action, target, outcome):
                (f"local:{username}", action, str(target), outcome))
 
 
-def current_local(db, token):
+def current_local(db, token, *, check_ad=True):
     access = ACCESS_TOKEN.fullmatch(token)
     legacy = token.startswith("ls_") and len(token) == 46
     if not access and not legacy:
@@ -146,6 +155,9 @@ def current_local(db, token):
     digest = token_hash(token)
     user = db.execute(
         """SELECT a.username,a.display_name,a.role,
+                  (SELECT m.sid FROM managed_ad_accounts ma
+                   JOIN local_ad_identities m USING(username)
+                   WHERE ma.username=a.username) AS managed_sid,
                   floor(extract(epoch FROM t.expires_at))::bigint AS expires_at,
                   floor(extract(epoch FROM s.expires_at))::bigint AS session_expires_at,
                   EXISTS(SELECT 1 FROM local_ad_mfa_sessions m JOIN local_ad_identities i ON i.sid=m.sid
@@ -158,6 +170,13 @@ def current_local(db, token):
     ).fetchone()
     if user is None:
         raise HTTPException(401, "Invalid session")
+    managed_sid = user.pop("managed_sid")
+    if managed_sid:
+        if not user["ad_mfa"] or (check_ad and not managed_ad.operator_allowed(managed_sid)):
+            if check_ad and user["ad_mfa"]:
+                revoke_managed_sessions(db, user["username"])
+            raise HTTPException(401, "Invalid session")
+        user["managed_ad"] = True
     if legacy:
         del user["session_expires_at"]
     if not user["ad_mfa"]:
@@ -170,7 +189,14 @@ def local_session_hash(access_token):
     return access[1] if access else token_hash(access_token)
 
 
-def issue_access(db, username, refresh_token):
+def revoke_managed_sessions(db, username):
+    deleted = db.execute("DELETE FROM local_sessions WHERE username=%s", (username,)).rowcount
+    if deleted:
+        write_audit(db, username, "ad_session_revoked", username, "directory_authorization_unavailable")
+    db.commit()
+
+
+def issue_access(db, username, refresh_token, *, check_ad=True):
     session_hash = token_hash(refresh_token)
     anchor = db.execute(
         """SELECT expires_at, floor(extract(epoch FROM clock_timestamp()))::bigint AS now
@@ -193,7 +219,7 @@ def issue_access(db, username, refresh_token):
            ON CONFLICT (token_hash) DO NOTHING""",
         (token_hash(access_token), username, min(expires, anchor["expires_at"])),
     )
-    return {"token": access_token, "profile": current_local(db, access_token)}
+    return {"token": access_token, "profile": current_local(db, access_token, check_ad=check_ad)}
 
 
 def start_local_session(db, username, renewable, ad_sid=None):
@@ -214,7 +240,7 @@ def start_local_session(db, username, renewable, ad_sid=None):
         db.execute("INSERT INTO local_ad_mfa_sessions VALUES (%s,%s)", (token_hash(token), ad_sid))
     write_audit(db, username, "login", username, "ad_mfa" if ad_sid else "allowed")
     if renewable:
-        return {**issue_access(db, username, token), "refresh_token": token}
+        return {**issue_access(db, username, token, check_ad=not bool(ad_sid)), "refresh_token": token}
     return {"token": token, "profile": current_local(db, token)}
 
 
@@ -274,8 +300,9 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
 
     def password_login(payload, db, renewable):
         limit_attempt(db, payload.username)
-        user = db.execute("SELECT * FROM local_accounts WHERE username=%s FOR UPDATE",
-                          (payload.username,)).fetchone()
+        user = db.execute("""SELECT * FROM local_accounts a WHERE username=%s
+                             AND NOT EXISTS (SELECT 1 FROM managed_ad_accounts m WHERE m.username=a.username)
+                             FOR UPDATE""", (payload.username,)).fetchone()
         valid = check_password(user["password_hash"] if user else DUMMY_HASH,
                                payload.password.get_secret_value())
         if valid and user and user["enabled"]:
@@ -287,18 +314,88 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         db.commit()
         raise HTTPException(401, "Invalid credentials")
 
-    @app.post("/v2/auth/ad/session")
-    def ad_session(payload: Login, db: Db):
-        limit_attempt(db, payload.username)
+    def managed_ad_session(payload, identity, db):
+        sid, display_name = identity
+        db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
         user = db.execute(
-            """SELECT a.*,m.sid FROM local_accounts a JOIN local_ad_identities m USING(username)
-               WHERE a.username=%s AND a.enabled AND a.role='admin' FOR UPDATE OF a,m""",
-            (payload.username,),
+            """SELECT a.* FROM local_accounts a JOIN local_ad_identities i USING(username)
+               WHERE i.sid=%s FOR UPDATE OF a""", (sid,),
         ).fetchone()
-        code = payload.code.get_secret_value() if payload.code else None
-        if (user and consume_totp(db, user, code) and
-                verify_ad(user["sid"], payload.password.get_secret_value())):
-            return start_local_session(db, payload.username, renewable=True, ad_sid=user["sid"])
+        if user and (not user["enabled"] or user["role"] != "admin"):
+            return None
+        if not user or not user["totp_secret"]:
+            if not payload.code and not payload.setup:
+                secret = secrets.token_bytes(20)
+                setup = key().encrypt(sid.encode("ascii") + b"\0" + secret).decode("ascii")
+                write_audit(db, payload.username, "ad_totp_setup", sid, "started")
+                return {"totp_setup": setup, "totp_secret": base64.b32encode(secret).decode("ascii")}
+            if not payload.setup or not payload.code:
+                return None
+            try:
+                material = key().decrypt(payload.setup.get_secret_value().encode(), ttl=300)
+            except InvalidToken:
+                return None
+            expected_sid, _, secret = material.partition(b"\0")
+            if expected_sid != sid.encode("ascii") or len(secret) != 20:
+                return None
+            code = payload.code.get_secret_value()
+            if not code.isascii() or not code.isdigit():
+                return None
+            now = int(time.time()) // 30
+            step = next((step for step in (now-1, now, now+1)
+                         if hmac.compare_digest(totp_code(secret, step), code)), None)
+            if step is None:
+                return None
+            if user:
+                username = user["username"]
+                db.execute(
+                    """UPDATE local_accounts SET totp_secret=%s,totp_step=%s,mfa_reset_requested_at=NULL
+                       WHERE username=%s""", (key().encrypt(secret), step, username),
+                )
+            else:
+                username = "ad-" + token_hash(sid)[:48]
+                row = db.execute(
+                    """INSERT INTO local_accounts(username,display_name,role,password_hash,totp_secret,totp_step)
+                       VALUES (%s,%s,'admin',%s,%s,%s) ON CONFLICT DO NOTHING RETURNING username""",
+                    (username, display_name, DUMMY_HASH, key().encrypt(secret), step),
+                ).fetchone()
+                if not row:
+                    return None
+                db.execute("INSERT INTO local_ad_identities VALUES (%s,%s)", (username, sid))
+            write_audit(db, username, "ad_totp_setup", sid, "confirmed")
+        else:
+            if payload.setup or not consume_totp(
+                db, user, payload.code.get_secret_value() if payload.code else None,
+            ):
+                return None
+            username = user["username"]
+        managed = db.execute(
+            """INSERT INTO managed_ad_accounts VALUES (%s) ON CONFLICT DO NOTHING RETURNING username""",
+            (username,),
+        ).fetchone()
+        if managed:
+            db.execute("DELETE FROM local_sessions WHERE username=%s", (username,))
+        return start_local_session(db, username, renewable=True, ad_sid=sid)
+
+    @app.post("/v2/auth/ad/session")
+    def ad_session(payload: AdLogin, db: Db):
+        limit_attempt(db, payload.username.removesuffix("@mcm.ru"))
+        password = payload.password.get_secret_value()
+        if managed_ad.rollout() != "off":
+            identity = managed_ad.authenticate_operator(payload.username, password)
+            result = managed_ad_session(payload, identity, db) if identity else None
+            if result:
+                return result
+        elif not payload.setup:
+            user = db.execute(
+                """SELECT a.*,m.sid FROM local_accounts a JOIN local_ad_identities m USING(username)
+                   WHERE a.username=%s AND a.enabled AND a.role='admin'
+                     AND NOT EXISTS (SELECT 1 FROM managed_ad_accounts ma WHERE ma.username=a.username)
+                   FOR UPDATE OF a,m""", (payload.username,),
+            ).fetchone()
+            code = payload.code.get_secret_value() if payload.code else None
+            if user and consume_totp(db, user, code) and verify_ad(user["sid"], password):
+                return start_local_session(db, payload.username, renewable=True, ad_sid=user["sid"])
         db.rollback()
         write_audit(db, payload.username, "ad_login", payload.username, "denied")
         db.commit()
@@ -358,6 +455,8 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
     @app.put("/v2/auth/password")
     def change_password(payload: PasswordChange, db: Db, cred: Cred,
                         user: Annotated[dict, Depends(account)]):
+        if user.get("managed_ad"):
+            raise HTTPException(403, "Password is managed by Active Directory")
         limit_attempt(db, user["username"])
         row = db.execute("SELECT password_hash FROM local_accounts WHERE username=%s AND enabled FOR UPDATE",
                          (user["username"],)).fetchone()
@@ -642,20 +741,28 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         return row
 
     def connection_policy(db, user, device_id, session_hash):
-        return db.execute(
-            """SELECT COALESCE(p.attended, true) AS attended,
-                      (%(unattended)s AND COALESCE(p.unattended_until > clock_timestamp(),false)
+        managed = managed_ad.rollout() != "off"
+        row = db.execute(
+            """SELECT (g.username IS NOT NULL AND COALESCE(p.attended,true)) AS attended,
+                      (%(unattended)s AND g.username IS NOT NULL
+                       AND COALESCE(p.unattended_until > clock_timestamp(),false)
                        AND EXISTS (
                          SELECT 1 FROM local_ad_mfa_sessions s JOIN local_ad_identities m ON m.sid=s.sid
-                         WHERE s.token_hash=%(session)s AND m.username=g.username
-                       )) AS unattended
-               FROM local_device_grants g JOIN devices d ON d.id=g.device_id
+                         WHERE s.token_hash=%(session)s AND m.username=%(username)s
+                       )) AS unattended,d.agent_hash
+               FROM devices d LEFT JOIN local_device_grants g ON g.device_id=d.id AND g.username=%(username)s
                LEFT JOIN corporate_access_policy p ON p.device_id=d.id
-               WHERE g.username=%(username)s AND d.id=%(device)s AND d.enabled AND d.windows_enrollment
+               WHERE d.id=%(device)s AND d.enabled AND d.windows_enrollment
                  AND d.agent_hash IS NOT NULL AND d.last_heartbeat > now()-interval '2 minutes'""",
             {"username": user["username"], "device": device_id,
-             "unattended": unattended, "session": session_hash},
-        ).fetchone() or {"attended": False, "unattended": False}
+             "unattended": unattended and not managed, "session": session_hash},
+        ).fetchone()
+        if not row:
+            return {"attended": False, "unattended": False}
+        if managed:
+            row["unattended"] = (unattended and user.get("managed_ad", False) and
+                                 managed_ad.device_lease(db, device_id, row["agent_hash"]))
+        return {"attended": row["attended"], "unattended": row["unattended"]}
 
     @app.get("/v2/devices/{device_id}/connection-options")
     def options(device_id: UUID, db: Db, cred: Cred, user: Annotated[dict, Depends(admin)]):
