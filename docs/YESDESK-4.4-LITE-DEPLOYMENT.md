@@ -20,7 +20,7 @@
 1. Сохраните настройки синхронизации AD и существующие секреты 4.3. Уберите `YESDESK_CORPORATE_PILOT_DEVICE`. Задайте `YESDESK_MANAGED_COMPUTER_OU` (например, `OU=Workstations,DC=mcm,DC=ru`), `YESDESK_MACHINE_PRINCIPAL` и `YESDESK_MACHINE_KEYTAB_PATH`. Убедитесь, что `YESDESK_WINDOWS_AGENTS=1` задан в конфигурации API. Оставьте `YESDESK_MANAGED_ACCESS=off` на время обновления. В каталоге `enterprise` выполните
 
    ~~~sh
-   set -- -f compose.yaml -f compose.unattended.yaml -f compose.lite.yaml
+   set -- -f compose.yaml -f compose.lite.yaml
    docker compose "$@" build api migrate
    docker compose "$@" run --rm migrate
    docker compose "$@" up -d api

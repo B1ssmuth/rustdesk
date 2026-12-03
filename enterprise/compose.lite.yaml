@@ -1,14 +1,27 @@
 services:
   api:
     environment:
+      YESDESK_CORPORATE_SIGNING_KEY_FILE: /run/secrets/corporate_signing_key
+      YESDESK_AD_HOST: ${YESDESK_AD_HOST:?Set the domain controller FQDN}
+      YESDESK_AD_PORT: ${YESDESK_AD_PORT:-636}
+      YESDESK_AD_BASE: ${YESDESK_AD_BASE:?Set the directory LDAP base}
+      YESDESK_AD_BIND: ${YESDESK_AD_BIND:?Set the read-only LDAP bind account}
+      YESDESK_AD_PASSWORD_FILE: /run/secrets/ad_password
+      YESDESK_AD_CA_FILE: /run/secrets/ad_ca
       YESDESK_MANAGED_ACCESS: ${YESDESK_MANAGED_ACCESS:-off}
       YESDESK_MANAGED_COMPUTER_OU: ${YESDESK_MANAGED_COMPUTER_OU:?Set the managed workstation OU DN}
       YESDESK_MACHINE_PRINCIPAL: ${YESDESK_MACHINE_PRINCIPAL:?Set the dedicated YESDesk service principal}
       YESDESK_MACHINE_KEYTAB: /run/secrets/machine_keytab
       KRB5RCACHEDIR: /tmp
-    secrets: [machine_keytab]
+    secrets: [corporate_signing_key, ad_password, ad_ca, machine_keytab]
     tmpfs:
       - /tmp:mode=1777,size=16m
 secrets:
+  corporate_signing_key:
+    file: ${YESDESK_CORPORATE_SIGNING_KEY_PATH:?Set the protected Ed25519 PEM file}
+  ad_password:
+    file: ${YESDESK_AD_PASSWORD_PATH:?Set the protected LDAP password file}
+  ad_ca:
+    file: ${YESDESK_AD_CA_PATH:?Set the corporate CA bundle for LDAPS}
   machine_keytab:
     file: ${YESDESK_MACHINE_KEYTAB_PATH:?Set the dedicated AES Kerberos keytab path}
