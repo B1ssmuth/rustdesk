@@ -244,9 +244,9 @@ sealed class AgentService : ServiceBase
         try
         {
             var identity = await AutoEnrollment.ReadTransportAsync(cancel);
-            await EnrollMachineAsync(client, config, guid, token, identity, cancel);
+            var managed = await EnrollMachineAsync(client, config, guid, token, identity, cancel);
             if (!registered) File.Move(pending, state, false);
-            return (token, identity);
+            return (token, managed ? identity : null);
         }
         catch (Exception error) when (registered && (error is EnrollmentFailure or HttpRequestException or
                                       JsonException or InvalidDataException ||
@@ -257,7 +257,7 @@ sealed class AgentService : ServiceBase
         }
     }
 
-    private static async Task EnrollMachineAsync(HttpClient client, Config config, Guid guid, string token,
+    private static async Task<bool> EnrollMachineAsync(HttpClient client, Config config, Guid guid, string token,
         (string Id, string Key) identity, CancellationToken cancel)
     {
         var endpoint = Endpoint(config, "managed-enroll");
@@ -292,8 +292,11 @@ sealed class AgentService : ServiceBase
         response.EnsureSuccessStatusCode();
         using var result = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(cancel));
         if (!result.RootElement.TryGetProperty("registered", out var confirmed) ||
-            confirmed.ValueKind != JsonValueKind.True)
+            confirmed.ValueKind != JsonValueKind.True ||
+            !result.RootElement.TryGetProperty("managed_access", out var managed) ||
+            managed.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             throw new InvalidDataException();
+        return managed.GetBoolean();
     }
 
     private static string PendingToken(string path)

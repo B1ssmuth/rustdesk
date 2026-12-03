@@ -85,22 +85,29 @@ class ManagedDirectoryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 authenticate(Mock(), envelope)
 
-    def test_scope_uses_authenticated_account_and_managed_ou(self):
+    def test_scope_uses_authenticated_account_and_checks_ou_ancestry(self):
         ad_id = uuid4()
 
+        dn = "CN=MANAGED-PC,OU=Child,OU=Managed,DC=mcm,DC=ru"
+
         def lookup(_client, base, query, _attrs):
-            self.assertEqual(base, AD_SETTINGS["YESDESK_MANAGED_COMPUTER_OU"])
+            self.assertEqual(base, AD_SETTINGS["YESDESK_AD_BASE"])
             self.assertIn("(sAMAccountName=MANAGED-PC$)", query)
             self.assertIn("(dNSHostName=managed-pc.mcm.ru)", query)
             self.assertIn(managed_ad.sid_filter(COMPUTER_SID), query)
             self.assertIn(managed_ad.ENABLED, query)
             self.assertIn("userAccountControl:1.2.840.113556.1.4.803:=4096", query)
-            return {"raw_attributes": {"objectGUID": [ad_id.bytes_le]}}
+            return {"dn": dn, "raw_attributes": {"objectGUID": [ad_id.bytes_le]}}
 
         with patch.dict(os.environ, AD_SETTINGS), patch.object(
-            managed_ad, "read_directory", side_effect=lambda read, **_: read(Mock(), "unused", []),
+            managed_ad, "read_directory", side_effect=lambda read, **_: read(Mock(), AD_SETTINGS["YESDESK_AD_BASE"], []),
         ), patch.object(managed_ad, "unique", side_effect=lookup):
-            self.assertEqual(managed_ad.computer_scope("MANAGED-PC$", "managed-pc.mcm.ru", COMPUTER_SID), ad_id)
+            def check_scope():
+                return managed_ad.computer_scope("MANAGED-PC$", "managed-pc.mcm.ru", COMPUTER_SID)
+
+            self.assertEqual(check_scope(), (ad_id, True))
+            dn = "CN=MANAGED-PC,OU=Managed-Other,DC=mcm,DC=ru"
+            self.assertEqual(check_scope(), (ad_id, False))
             with patch.dict(os.environ, {"YESDESK_MANAGED_COMPUTER_OU": "DC=mcm,DC=ru"}):
                 with self.assertRaises(ValueError):
                     managed_ad.rollout()
@@ -138,7 +145,7 @@ class ManagedAccessTests(unittest.TestCase):
             managed_ad, "authenticate_operator",
             side_effect=lambda name, pw: (OPERATOR_SID, "Domain fixture") if name == "fixture" and pw == "pw" else None,
         ), patch.object(managed_ad, "operator_allowed", return_value=True) as member, patch.object(
-            managed_ad, "computer_scope", return_value=ad_id,
+            managed_ad, "computer_scope", return_value=(ad_id, True),
         ) as computer, patch("managed_enrollment.authenticate") as kerberos:
             cli = TestClient(create_app(None, None, None, {}, enrolled_agents=True,
                                         corporate_signer=signer, unattended=True, machine_acceptor=Mock()))
@@ -152,7 +159,14 @@ class ManagedAccessTests(unittest.TestCase):
             kerberos.return_value = ("MANAGED-PC$", payload)
             computer.return_value = None
             self.assertEqual(cli.post(PATH, json=envelope).status_code, 403)
-            computer.return_value = ad_id
+            computer.return_value = (ad_id, False)
+            outside = cli.post(PATH, json=envelope)
+            self.assertEqual(outside.status_code, 200, outside.text)
+            self.assertEqual(outside.json(), {"registered": True, "managed_access": False})
+            with psycopg.connect(database_url()) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM managed_device_leases").fetchone(), (0,))
+            computer.return_value = (ad_id, True)
+            kerberos.return_value = ("MANAGED-PC$", payload.model_copy(update={"request_id": uuid4()}))
             self.assertEqual(cli.post(PATH, json=envelope).status_code, 200)
             self.assertEqual(cli.post(PATH, json=envelope).status_code, 403)
             for attr, value in [("yesdesk_id", "33333333"), ("token_hash", "1" * 64), ("endpoint_key", "2" * 64)]:
@@ -219,6 +233,13 @@ class ManagedAccessTests(unittest.TestCase):
             kerberos.return_value = ("MANAGED-PC$", payload.model_copy(update={"request_id": uuid4()}))
             self.assertEqual(cli.post(PATH, json=envelope).status_code, 200)
             self.assertEqual(cli.post(grants + "/status", json=status).status_code, 204)
+            computer.return_value = (ad_id, False)
+            kerberos.return_value = ("MANAGED-PC$", payload.model_copy(update={"request_id": uuid4()}))
+            self.assertFalse(cli.post(PATH, json=envelope).json()["managed_access"])
+            self.assertEqual(cli.post(grants + "/status", json=status).status_code, 403)
+            computer.return_value = (ad_id, True)
+            kerberos.return_value = ("MANAGED-PC$", payload.model_copy(update={"request_id": uuid4()}))
+            self.assertTrue(cli.post(PATH, json=envelope).json()["managed_access"])
             member.return_value = False
             self.assertEqual(cli.post(grants + "/status", json=status).status_code, 403)
             self.assertEqual(cli.get("/v2/auth/me", headers=auth).status_code, 401)

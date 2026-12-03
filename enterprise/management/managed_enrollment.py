@@ -70,7 +70,7 @@ def authenticate(acceptor, envelope):
     return account, payload
 
 
-def register_managed(db, payload, ad_id, max_age):
+def register_managed(db, payload, ad_id, in_scope, max_age):
     db.execute("SET LOCAL lock_timeout='3s'")
     db.execute("LOCK TABLE devices IN SHARE ROW EXCLUSIVE MODE")
     device = db.execute(
@@ -95,6 +95,10 @@ def register_managed(db, payload, ad_id, max_age):
             return False
     else:
         register_auto(db, payload, "machine-kerberos", max_age)
+
+    if not in_scope:
+        db.execute("DELETE FROM managed_device_leases WHERE device_id=%s", (payload.machine_guid,))
+        return True
 
     key = bytes.fromhex(payload.endpoint_key)
     conflicts = db.execute(
@@ -129,9 +133,10 @@ def install_route(app, get_db, acceptor, max_age):
 
     def enroll(body):
         account, payload = authenticate(acceptor, KerberosEnvelope.model_validate_json(body))
-        ad_id = managed_ad.computer_scope(account, payload.fqdn, payload.computer_sid)
-        if ad_id is None:
-            raise HTTPException(403, "machine_outside_managed_scope")
+        match = managed_ad.computer_scope(account, payload.fqdn, payload.computer_sid)
+        if match is None:
+            raise HTTPException(403, "directory_machine_identity_mismatch")
+        ad_id, in_scope = match
         with db_connection() as db:
             db.execute("DELETE FROM managed_enrollment_requests WHERE expires_at<clock_timestamp()")
             nonce = db.execute(
@@ -141,9 +146,9 @@ def install_route(app, get_db, acceptor, max_age):
             ).fetchone()
             if not nonce:
                 raise HTTPException(403, "machine_request_replayed")
-            if not register_managed(db, payload, ad_id, max_age):
+            if not register_managed(db, payload, ad_id, in_scope, max_age):
                 raise HTTPException(403, "device_identity_conflict")
-        return {"registered": True}
+        return {"registered": True, "managed_access": in_scope}
 
     @app.post(PATH)
     async def managed_enroll(request: Request):

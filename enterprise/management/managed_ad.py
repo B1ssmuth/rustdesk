@@ -111,15 +111,16 @@ def computer_scope(account_name, fqdn, sid):
     if rollout() == "off" or not fqdn.endswith("." + DOMAIN):
         return None
 
-    def lookup(client, _base, _rules):
-        ou = os.environ["YESDESK_MANAGED_COMPUTER_OU"]
-        entry = unique(client, ou, "(&(objectCategory=computer)(objectClass=computer)"
+    def lookup(client, base, _rules):
+        entry = unique(client, base, "(&(objectCategory=computer)(objectClass=computer)"
                        f"{ENABLED}(userAccountControl:1.2.840.113556.1.4.803:=4096)"
                        f"(sAMAccountName={escape_filter_chars(account_name)})"
                        f"(dNSHostName={escape_filter_chars(fqdn)})(objectSid={sid_filter(sid)}))",
                        ["objectGUID"])
         if entry:
-            return UUID(bytes_le=entry["raw_attributes"]["objectGUID"][0])
+            ou = normalized(dn_parts(os.environ["YESDESK_MANAGED_COMPUTER_OU"]))
+            parent = normalized(dn_parts(entry["dn"]))[:-1]
+            return UUID(bytes_le=entry["raw_attributes"]["objectGUID"][0]), parent[:len(ou)] == ou
 
     try:
         return read_directory(lookup, timeout=5)
