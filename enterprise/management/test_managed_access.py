@@ -4,11 +4,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 from uuid import uuid4
 
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import psycopg
 from psycopg.rows import dict_row
@@ -16,7 +17,7 @@ import gssapi
 
 from app import create_app
 from corporate_grants import EndpointProof, proof_bytes
-from managed_enrollment import PATH, KerberosEnvelope, ManagedEnrollment, authenticate
+from managed_enrollment import PATH, KerberosDenied, KerberosEnvelope, ManagedEnrollment, authenticate, install_route
 from local_auth import token_hash, totp_code
 import managed_ad
 from migrate import migrate
@@ -32,6 +33,102 @@ def machine_payload(endpoint_key="1" * 64):
     return ManagedEnrollment(endpoint_key=endpoint_key,machine_guid=uuid4(), hostname="MANAGED-PC", fqdn="managed-pc.mcm.ru",
                           computer_sid=COMPUTER_SID, yesdesk_id="10203040", token_hash=token_hash("M" * 43),
                              sent_at=int(time.time()), request_id=uuid4())
+
+
+class ManagedKerberosTests(unittest.TestCase):
+    def setUp(self):
+        self.payload = machine_payload()
+        self.envelope = KerberosEnvelope(ticket="dGlja2V0", sealed="c2VhbGVk")
+        self.context = Mock(complete=True, mech=gssapi.MechType.kerberos, initiator_name="MANAGED-PC$@MCM.RU")
+        self.context.step.return_value = None
+        self.context.unwrap.return_value = Mock(
+            encrypted=True, qop=0, message=self.payload.model_dump_json().encode(),
+        )
+        self.acceptor = Mock()
+        self.enterContext(patch("managed_enrollment.gssapi.SecurityContext", return_value=self.context))
+
+    def test_one_leg_kerberos_binds_machine_account_and_confidential_payload(self):
+        self.assertEqual(authenticate(self.acceptor, self.envelope), ("MANAGED-PC$", self.payload))
+        self.context.step.assert_called_once_with(b"ticket")
+        self.context.unwrap.assert_called_once_with(b"sealed")
+
+    def test_mismatched_identity_non_private_payload_and_stale_request_are_denied(self):
+        for invalid_name, stage in (
+            ("MANAGED-PC@MCM.RU", "machine_principal"),
+            ("MANAGED-PC$@OTHER.RU", "machine_principal"),
+            ("OTHER-PC$@MCM.RU", "hostname_binding"),
+        ):
+            with self.subTest(invalid_name=invalid_name):
+                self.context.initiator_name = invalid_name
+                with self.assertRaisesRegex(KerberosDenied, f"^{stage}$"):
+                    authenticate(self.acceptor, self.envelope)
+        self.context.initiator_name = "MANAGED-PC$@MCM.RU"
+        message = self.context.unwrap.return_value
+        for encrypted, qop in ((False, 0), (True, 1)):
+            with self.subTest(encrypted=encrypted, qop=qop):
+                message.encrypted, message.qop = encrypted, qop
+                with self.assertRaisesRegex(KerberosDenied, "^privacy$"):
+                    authenticate(self.acceptor, self.envelope)
+        message.encrypted, message.qop = True, 0
+        message.message = self.payload.model_copy(
+            update={"sent_at": self.payload.sent_at - 61},
+        ).model_dump_json().encode()
+        with self.assertRaisesRegex(KerberosDenied, "^freshness$"):
+            authenticate(self.acceptor, self.envelope)
+
+    def test_context_must_complete_with_kerberos_and_no_reply(self):
+        for complete, mech, reply, stage in (
+            (False, gssapi.MechType.kerberos, None, "context_incomplete"),
+            (False, gssapi.MechType.kerberos, b"continue", "context_incomplete"),
+            (True, gssapi.MechType.kerberos, b"ap-rep", "unexpected_acceptor_token"),
+            (True, gssapi.OID.from_int_seq("1.3.6.1.5.5.2"), None, "wrong_mechanism"),
+        ):
+            with self.subTest(stage=stage, reply=reply):
+                self.context.complete = complete
+                self.context.mech = mech
+                self.context.step.return_value = reply
+                with self.assertRaisesRegex(KerberosDenied, f"^{stage}$"):
+                    authenticate(self.acceptor, self.envelope)
+        self.context.unwrap.assert_not_called()
+
+    def assert_http_denial(self, envelope, log_fields):
+        app = FastAPI()
+        get_db = Mock()
+        install_route(app, get_db, self.acceptor, 60)
+        with patch.object(managed_ad, "computer_scope") as computer_scope, self.assertLogs("uvicorn.error") as logs:
+            response = TestClient(app).post(PATH, json=envelope)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json(), {"detail": "machine_authentication_failed"})
+        self.assertEqual([record.getMessage() for record in logs.records], [
+            f"managed_enroll outcome=kerberos_denied {log_fields}",
+        ])
+        self.assertIsNone(logs.records[0].exc_info)
+        computer_scope.assert_not_called()
+        get_db.assert_not_called()
+
+    def test_error_token_does_not_hide_deferred_gss_accept_failure(self):
+        error = gssapi.exceptions.GSSError(1 << 16, 123, token=b"private-error-token")
+        self.context.step.return_value = error.token
+        with patch.object(type(self.context), "complete", new_callable=PropertyMock, create=True) as complete:
+            complete.side_effect = error
+            self.assert_http_denial(self.envelope.model_dump(), "stage=gss_accept gss_major=65536 gss_minor=123")
+            complete.assert_called_once_with()
+        self.context.unwrap.assert_not_called()
+
+    def test_unwrap_failure_logs_only_gss_codes(self):
+        self.context.unwrap.side_effect = gssapi.exceptions.GSSError(6 << 16, 456, token=b"private-error-token")
+        self.assert_http_denial(self.envelope.model_dump(), "stage=gss_unwrap gss_major=393216 gss_minor=456")
+
+    def test_malformed_requests_log_only_the_failed_stage(self):
+        self.context.unwrap.return_value.message = b"private-invalid-json"
+        for envelope, stage in (
+            ({"ticket": "private-ticket"}, "envelope"),
+            ({"ticket": "private-ticket", "sealed": self.envelope.sealed}, "ticket_base64"),
+            ({"ticket": self.envelope.ticket, "sealed": "private-sealed"}, "sealed_base64"),
+            (self.envelope.model_dump(), "payload"),
+        ):
+            with self.subTest(stage=stage):
+                self.assert_http_denial(envelope, f"stage={stage}")
 
 
 class ManagedDirectoryTests(unittest.TestCase):
@@ -60,29 +157,6 @@ class ManagedDirectoryTests(unittest.TestCase):
             managed_ad, "read_directory", side_effect=lambda read, **_: read(Directory(), AD_SETTINGS["YESDESK_AD_BASE"], []),
         ):
             self.assertIsNone(managed_ad.authenticate_operator("fixture@mcm.ru", "password"))
-
-    def test_kerberos_binds_machine_account_and_confidential_payload(self):
-        payload = machine_payload()
-        context = Mock(complete=True, mech=gssapi.MechType.kerberos, initiator_name="MANAGED-PC$@MCM.RU")
-        context.step.return_value = None
-        context.unwrap.return_value = Mock(encrypted=True, qop=0, message=payload.model_dump_json().encode())
-        envelope = KerberosEnvelope(ticket="dGlja2V0", sealed="c2VhbGVk")
-        with patch("managed_enrollment.gssapi.SecurityContext", return_value=context):
-            self.assertEqual(authenticate(Mock(), envelope), ("MANAGED-PC$", payload))
-            for invalid_name in ("MANAGED-PC@MCM.RU", "MANAGED-PC$@OTHER.RU", "OTHER-PC$@MCM.RU"):
-                with self.subTest(invalid_name=invalid_name):
-                    context.initiator_name = invalid_name
-                    with self.assertRaises(ValueError):
-                        authenticate(Mock(), envelope)
-            context.initiator_name = "MANAGED-PC$@MCM.RU"
-            context.unwrap.return_value.encrypted = False
-            with self.assertRaises(ValueError):
-                authenticate(Mock(), envelope)
-            context.unwrap.return_value.encrypted = True
-            context.unwrap.return_value.message = payload.model_copy(
-                update={"sent_at": payload.sent_at - 61}).model_dump_json().encode()
-            with self.assertRaises(ValueError):
-                authenticate(Mock(), envelope)
 
     def test_domain_rollout_requires_domain_root_without_workstation_ou(self):
         with patch.dict(os.environ, AD_SETTINGS, clear=True):
@@ -194,7 +268,7 @@ class ManagedAccessTests(unittest.TestCase):
             # Bare directory attributes and transport keys never create a verified lease.
             self.assertEqual(cli.post("/v2/agents/auto-enroll", json=payload.model_dump(mode="json")).status_code, 403)
             self.assertEqual(cli.post(PATH, json=payload.model_dump(mode="json")).status_code, 403)
-            kerberos.side_effect = ValueError()
+            kerberos.side_effect = KerberosDenied("gss_accept")
             self.assertEqual(cli.post(PATH, json=envelope).status_code, 403)
             kerberos.side_effect = None
             kerberos.return_value = ("MANAGED-PC$", payload)

@@ -275,6 +275,9 @@ sealed class AgentService : ServiceBase
             Credential = CredentialCache.DefaultNetworkCredentials,
             TargetName = "YESDesk/" + endpoint.IdnHost,
             RequiredProtectionLevel = ProtectionLevel.EncryptAndSign,
+            // HTTPS authenticates Management. Enrollment sends one SSPI token
+            // and the sealed payload in the same request.
+            RequireMutualAuthentication = false,
         });
         var ticket = kerberos.GetOutgoingBlob(ReadOnlySpan<byte>.Empty, out var status);
         if (status != NegotiateAuthenticationStatusCode.Completed || ticket is not { Length: > 0 } ||

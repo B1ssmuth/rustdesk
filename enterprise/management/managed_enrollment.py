@@ -37,6 +37,13 @@ class ManagedEnrollment(AutoEnrollment):
     sent_at: int = Field(strict=True)
 
 
+class KerberosDenied(ValueError):
+    def __init__(self, stage, *, gss_status=None):
+        super().__init__(stage)
+        self.stage = stage
+        self.gss_status = gss_status
+
+
 def configured_acceptor():
     principal = os.environ["YESDESK_MACHINE_PRINCIPAL"]
     if not re.fullmatch(r"YESDesk/[a-z0-9.-]+@" + re.escape(REALM), principal):
@@ -49,24 +56,47 @@ def configured_acceptor():
 
 
 def authenticate(acceptor, envelope):
-    context = gssapi.SecurityContext(creds=acceptor, usage="accept")
-    # SSPI uses the Kerberos package directly. TLS authenticates the server and
-    # the Kerberos session key binds the whole enrollment request to the ticket.
-    response = context.step(b64decode(envelope.ticket, validate=True))
-    if response or not context.complete or context.mech != gssapi.MechType.kerberos:
-        raise ValueError("Invalid Kerberos context")
-    initiator = str(context.initiator_name)
-    if not MACHINE_PRINCIPAL.fullmatch(initiator):
-        raise ValueError("Invalid machine principal")
-    message = context.unwrap(b64decode(envelope.sealed, validate=True))
-    if not message.encrypted or message.qop != 0:
-        raise ValueError("Enrollment requires Kerberos privacy")
-    payload = ManagedEnrollment.model_validate_json(message.message)
+    stage = "ticket_base64"
+    try:
+        ticket = b64decode(envelope.ticket, validate=True)
+        stage = "gss_accept"
+        context = gssapi.SecurityContext(creds=acceptor, usage="accept")
+        response = context.step(ticket)
+        # python-gssapi can return an error token and raise on the next access.
+        # Always read complete before interpreting the output token.
+        if not context.complete:
+            raise KerberosDenied("context_incomplete")
+        if context.mech != gssapi.MechType.kerberos:
+            raise KerberosDenied("wrong_mechanism")
+        # The agent completes SSPI and seals the payload before sending the
+        # request. This exchange has no leg for an acceptor token.
+        if response:
+            raise KerberosDenied("unexpected_acceptor_token")
+
+        stage = "machine_principal"
+        initiator = str(context.initiator_name)
+        if not MACHINE_PRINCIPAL.fullmatch(initiator):
+            raise KerberosDenied(stage)
+        stage = "sealed_base64"
+        sealed = b64decode(envelope.sealed, validate=True)
+        stage = "gss_unwrap"
+        message = context.unwrap(sealed)
+        if not message.encrypted or message.qop != 0:
+            raise KerberosDenied("privacy")
+        stage = "payload"
+        payload = ManagedEnrollment.model_validate_json(message.message)
+    except KerberosDenied:
+        raise
+    except gssapi.exceptions.GSSError as error:
+        raise KerberosDenied(stage, gss_status=(error.maj_code, error.min_code)) from None
+    except ValueError:
+        raise KerberosDenied(stage) from None
+
     if abs(int(time.time()) - payload.sent_at) > 60:
-        raise ValueError("Stale machine request")
+        raise KerberosDenied("freshness")
     account = initiator.split("@", 1)[0]
     if account.casefold() != (payload.hostname + "$").casefold():
-        raise ValueError("Machine principal mismatch")
+        raise KerberosDenied("hostname_binding")
     return account, payload
 
 
@@ -132,7 +162,11 @@ def install_route(app, get_db, acceptor, max_age):
     db_connection = contextmanager(get_db)
 
     def enroll(body):
-        account, payload = authenticate(acceptor, KerberosEnvelope.model_validate_json(body))
+        try:
+            envelope = KerberosEnvelope.model_validate_json(body)
+        except ValidationError:
+            raise KerberosDenied("envelope") from None
+        account, payload = authenticate(acceptor, envelope)
         match = managed_ad.computer_scope(account, payload.fqdn, payload.computer_sid)
         if match is None:
             raise HTTPException(403, "directory_machine_identity_mismatch")
@@ -163,8 +197,12 @@ def install_route(app, get_db, acceptor, max_age):
             return await run_in_threadpool(enroll, body)
         except ClientDisconnect:
             raise HTTPException(400, "client_disconnected") from None
-        except (ValueError, ValidationError, gssapi.exceptions.GSSError):
-            log.info("managed_enroll outcome=kerberos_denied")
+        except KerberosDenied as error:
+            if error.gss_status is None:
+                log.info("managed_enroll outcome=kerberos_denied stage=%s", error.stage)
+            else:
+                log.info("managed_enroll outcome=kerberos_denied stage=%s gss_major=%d gss_minor=%d",
+                         error.stage, *error.gss_status)
             raise HTTPException(403, "machine_authentication_failed") from None
         except psycopg.Error:
             log.warning("managed_enroll outcome=database_unavailable")
