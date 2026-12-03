@@ -6,7 +6,7 @@ YES Desk is a corporate remote support workspace built on the RustDesk engine. I
 
 For Windows installation, migration from older builds and rollback, see the [YES Desk Windows installation guide](docs/YESDESK-WINDOWS-INSTALLATION.md).
 
-[YES Desk 4.3 build, deployment and acceptance](docs/YESDESK-4.3-DEPLOYMENT.md)
+[YES Desk 4.4 build, deployment and acceptance](docs/YESDESK-4.4-DEPLOYMENT.md)
 
 ## Downloads and support
 

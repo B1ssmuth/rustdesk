@@ -44,7 +44,9 @@ class RdpLauncher {
       Process.start(executable, args, runInShell: false);
 
   /// Returns the process exit status, which is not an RDP connection status.
-  Future<({Future<int> exitCode})> launch(RdpProfile profile) async {
+  Future<({Future<int> exitCode})> launch(RdpProfile profile,
+      {bool? fullscreen}) async {
+    final fullScreen = fullscreen ?? profile.fullscreen;
     final executable = _executable();
     final directory = await (_temporaryRoot ?? Directory.systemTemp)
         .createTemp('yesdesk-rdp-');
@@ -52,11 +54,13 @@ class RdpLauncher {
       final file = File(p.join(directory.path, 'session.rdp'));
       // MSTSC's Unicode connection file format uses a UTF-16LE BOM.
       final bytes = <int>[0xff, 0xfe];
-      for (final unit in rdpConnectionFile(profile).codeUnits) {
+      for (final unit
+          in rdpConnectionFile(profile, fullscreen: fullScreen).codeUnits) {
         bytes.addAll([unit & 0xff, unit >> 8]);
       }
       await file.writeAsBytes(bytes, flush: true);
-      final process = await _start(executable, [file.path]);
+      final process =
+          await _start(executable, [file.path, if (fullScreen) '/f']);
       process.stdout.drain<void>().ignore();
       process.stderr.drain<void>().ignore();
       _clients.update(profile.id, (count) => count + 1, ifAbsent: () => 1);

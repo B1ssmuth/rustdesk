@@ -967,6 +967,12 @@ impl Connection {
                         }
                     }
                     #[cfg(windows)]
+                    if conn.corporate_active.is_some() && crate::platform::corporate_rdp_in_use() {
+                        conn.send_close_reason_no_retry("yesdesk_corporate_rdp_in_use").await;
+                        conn.on_close("active Windows RDP session", false).await;
+                        break;
+                    }
+                    #[cfg(windows)]
                     conn.portable_check();
                     raii::AuthedConnID::check_wake_lock_on_setting_changed();
                     if let Some((instant, minute)) = conn.auto_disconnect_timer.as_ref() {
@@ -2322,10 +2328,11 @@ impl Connection {
         }
         if let Some(denial) = self.process_corporate(&msg).await {
             log::warn!("Corporate access rejected on connection {}: {:?}", self.inner.id(), denial);
-            let error = if denial == CorporateDenial::UnboundTransport {
-                "yesdesk_corporate_transport_required"
-            } else {
-                "yesdesk_corporate_access_unavailable"
+            let error = match denial {
+                CorporateDenial::UnboundTransport => "yesdesk_corporate_transport_required",
+                #[cfg(windows)]
+                CorporateDenial::ActiveRemoteDesktop => "yesdesk_corporate_rdp_in_use",
+                _ => "yesdesk_corporate_access_unavailable",
             };
             self.send_login_error(error).await;
             return false;
@@ -4987,6 +4994,8 @@ pub(super) enum CorporateDenial {
     EndpointRedemptionDenied,
     EndpointRedemptionUnavailable,
     EndpointAdmissionUnavailable,
+    #[cfg(windows)]
+    ActiveRemoteDesktop,
 }
 
 fn verify_corporate_channel<'a>(

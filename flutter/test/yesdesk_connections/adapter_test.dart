@@ -99,7 +99,8 @@ void main() {
         final contents = String.fromCharCodes(units);
         expect(contents, contains('full address:s:windows.example:3389'));
         expect(contents, contains('username:s:оператор'));
-        expect(contents, contains('authentication level:i:1'));
+        expect(contents, contains('authentication level:i:2'));
+        expect(contents, contains('enablecredsspsupport:i:1'));
         expect(contents, isNot(contains('password')));
         // The pipe keeps a real child alive until the test releases it.
         final process =

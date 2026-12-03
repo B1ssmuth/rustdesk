@@ -18,6 +18,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, IPvAnyAddress,
 from settings import database_url, https_url
 from local_auth import SESSION_LOCK, install_routes, key
 from auto_enrollment import configured_networks, install_route
+import managed_ad
 from corporate_grants import configured_signer, endpoint_key, install_grant_routes
 
 
@@ -176,10 +177,13 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
             return {"device_id": str(device_id), "yesdesk_id": device["yesdesk_id"],
                     "endpoint_key": bytes(enrolled["public_key"]).hex()}
 
+    managed = managed_ad.rollout() != "off"
+    if managed and (not unattended or pilot_device is not None):
+        raise ValueError("Managed access requires unattended and replaces the single-device pilot")
     if unattended and corporate_signer is None:
         raise ValueError("Unattended access requires a corporate signing key")
     install_routes(app, get_db, bearer, launch_identity, unattended)
-    install_route(app, get_db, auto_enrollment if enrolled_agents else None, directory_max_age)
+    install_route(app, get_db, auto_enrollment if enrolled_agents and not managed else None, directory_max_age)
     if corporate_signer is not None:
         if not enrolled_agents:
             raise ValueError("Corporate grants require Windows agent enrollment")
@@ -383,14 +387,17 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
                     (pilot_device is not None and payload.machine_guid != pilot_device)):
                 deny("identity_denied")
             db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
+            public_key = bytes.fromhex(payload.endpoint_key)
+            if managed and not managed_ad.device_lease(db, payload.machine_guid, digest(token), public_key):
+                deny("managed_device_verification_required")
             row = db.execute(
                 """INSERT INTO corporate_transport_keys (device_id,agent_hash,public_key,valid_until)
                    SELECT d.id,d.agent_hash,%(key)s,clock_timestamp()+interval '2 minutes'
-                   FROM devices d JOIN corporate_access_policy p ON p.device_id=d.id
+                   FROM devices d LEFT JOIN corporate_access_policy p ON p.device_id=d.id
                    WHERE d.id=%(device)s AND d.yesdesk_id=%(id)s AND d.agent_hash=%(agent)s
                      AND d.enabled AND d.windows_enrollment
                      AND d.last_heartbeat>clock_timestamp()-interval '2 minutes'
-                     AND p.unattended_until>clock_timestamp()
+                     AND (%(managed)s OR p.unattended_until>clock_timestamp())
                      AND NOT EXISTS (SELECT 1 FROM corporate_transport_keys k
                          WHERE k.public_key=%(key)s AND k.device_id<>d.id)
                    ON CONFLICT (device_id) DO UPDATE SET valid_until=GREATEST(
@@ -398,8 +405,8 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
                    WHERE corporate_transport_keys.agent_hash=excluded.agent_hash
                      AND corporate_transport_keys.public_key=excluded.public_key
                    RETURNING device_id""",
-                dict(key=bytes.fromhex(payload.endpoint_key), device=payload.machine_guid,
-                     id=payload.yesdesk_id, agent=digest(token)),
+                dict(key=public_key, device=payload.machine_guid,
+                     id=payload.yesdesk_id, agent=digest(token), managed=managed),
             ).fetchone()
             if not row:
                 deny("registration_or_key_mismatch")

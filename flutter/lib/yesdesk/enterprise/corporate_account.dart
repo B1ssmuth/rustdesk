@@ -85,14 +85,23 @@ class _CorporateAccountState extends State<CorporateAccount> {
           t('Enter your login and password.', 'Введите логин и пароль.'));
       return;
     }
-    if ((_activeDirectory || _code.text.isNotEmpty) && _code.text.length != 6) {
+    if (_code.text.isNotEmpty && _code.text.length != 6) {
       setState(() => _loginError =
           t('Enter all six TOTP digits.', 'Введите все шесть цифр TOTP.'));
       return;
     }
     try {
-      await session.signIn(_username.text, _password.text, _code.text,
+      final username = _username.text;
+      final password = _password.text;
+      final setup = await session.signIn(username, password, _code.text,
           activeDirectory: _activeDirectory);
+      if (setup != null && mounted) {
+        final code = await _confirmTotpSetup(ru, setup.secret);
+        if (code != null && mounted) {
+          await session.signIn(username, password, code,
+              activeDirectory: true, totpSetup: setup.challenge);
+        }
+      }
     } catch (error) {
       if (mounted) {
         setState(() => _loginError = switch (error) {
@@ -122,6 +131,56 @@ class _CorporateAccountState extends State<CorporateAccount> {
     _password.dispose();
     _code.dispose();
     super.dispose();
+  }
+
+  Future<String?> _confirmTotpSetup(bool ru, String secret) {
+    String t(String en, String russian) => ru ? russian : en;
+    var code = '';
+    return showDialog<String>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: Text(t('Set up TOTP', 'Настройка TOTP')),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(t(
+                  'Add this key to your authenticator app (6 digits, 30 seconds, SHA-1).',
+                  'Добавьте ключ в приложение-аутентификатор (6 цифр, 30 секунд, SHA-1).')),
+              const SizedBox(height: YesDeskSpace.sm),
+              SelectableText(secret),
+              const SizedBox(height: YesDeskSpace.sm),
+              TextField(
+                autofocus: true,
+                keyboardType: TextInputType.number,
+                inputFormatters: [
+                  FilteringTextInputFormatter.digitsOnly,
+                  LengthLimitingTextInputFormatter(6),
+                ],
+                onChanged: (value) => update(() => code = value),
+                onSubmitted: (_) {
+                  if (code.length == 6) Navigator.pop(context, code);
+                },
+                decoration:
+                    InputDecoration(labelText: t('TOTP code', 'Код TOTP')),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(t('Cancel', 'Отмена')),
+            ),
+            FilledButton(
+              onPressed:
+                  code.length == 6 ? () => Navigator.pop(context, code) : null,
+              child: Text(t('Confirm', 'Подтвердить')),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   @override
@@ -179,7 +238,11 @@ class _CorporateAccountState extends State<CorporateAccount> {
                         textInputAction: TextInputAction.done,
                         onSubmitted: (_) => _signIn(ru),
                         decoration: InputDecoration(
-                            labelText: t('TOTP code', 'Код TOTP')),
+                            labelText: t('TOTP code', 'Код TOTP'),
+                            helperText: _activeDirectory
+                                ? t('Leave blank to set up a new authenticator.',
+                                    'Для первой настройки оставьте поле пустым.')
+                                : null),
                       ),
                       CheckboxListTile(
                         contentPadding: EdgeInsets.zero,
@@ -241,9 +304,10 @@ class _CorporateAccountState extends State<CorporateAccount> {
                       child: Text(t('Administration → Users',
                           'Администрирование → Пользователи')),
                     ),
-                  OutlinedButton(
-                      onPressed: () => _changePassword(ru),
-                      child: Text(t('Change password', 'Сменить пароль'))),
+                  if (profile['managed_ad'] != true)
+                    OutlinedButton(
+                        onPressed: () => _changePassword(ru),
+                        child: Text(t('Change password', 'Сменить пароль'))),
                   OutlinedButton(
                     onPressed: () async {
                       setState(() => _logoutFailed = false);

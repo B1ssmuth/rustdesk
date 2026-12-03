@@ -21,7 +21,8 @@ class ConnectionLauncher {
   final OpenSshTab openSshTab;
   final RdpLauncher rdp;
 
-  Future<({Future<int>? clientExit})> launch(ConnectionProfile profile) async {
+  Future<({Future<int>? clientExit})> launch(ConnectionProfile profile,
+      {bool? rdpFullscreen}) async {
     if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) {
       throw UnsupportedError('Desktop connections require a desktop OS');
     }
@@ -39,7 +40,7 @@ class ConnectionLauncher {
         await openSshTab(transport, profile.type == ConnectionType.sftp);
         return (clientExit: null);
       case RdpOptions(:final transport):
-        final client = await rdp.launch(transport);
+        final client = await rdp.launch(transport, fullscreen: rdpFullscreen);
         return (clientExit: client.exitCode);
     }
   }

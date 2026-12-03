@@ -1276,7 +1276,14 @@ impl<T: InvokeUiSession> Session<T> {
         // 1. If current session is connecting, do not reconnect.
         // 2. If the connection is established, send `Data::Close`.
         // 3. If the connection is disconnected, do nothing.
+        let corporate = self.lc.read().unwrap().corporate.is_some();
         let mut connection_round_state_lock = self.connection_round_state.lock().unwrap();
+        if corporate && self.reconnect_count.load(Ordering::SeqCst) != 0 {
+            self.ui_handler.msgbox(
+                "error", "Connection Error", "yesdesk_corporate_reopen", "", false,
+            );
+            return;
+        }
         if self.thread.lock().unwrap().is_some() {
             match connection_round_state_lock.state {
                 ConnectionState::Connecting => return,
@@ -1285,6 +1292,7 @@ impl<T: InvokeUiSession> Session<T> {
             }
         }
         let round = connection_round_state_lock.new_round();
+        self.reconnect_count.fetch_add(1, Ordering::SeqCst);
         drop(connection_round_state_lock);
 
         let cloned = self.clone();
@@ -1294,7 +1302,6 @@ impl<T: InvokeUiSession> Session<T> {
             self.lc.write().unwrap().force_relay = true;
         }
         self.lc.write().unwrap().peer_info = None;
-        self.reconnect_count.fetch_add(1, Ordering::SeqCst);
         let mut lock = self.thread.lock().unwrap();
         // No need to join the previous thread, because it will exit automatically.
         // And the previous thread will not change important states.
@@ -1729,7 +1736,8 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         let direct = self.lc.read().unwrap().direct;
         let received = self.lc.read().unwrap().received;
         let retry_for_relay = direct == Some(true) && !received;
-        let retry = check_if_retry(msgtype, title, text, retry_for_relay);
+        let retry = self.lc.read().unwrap().corporate.is_none()
+            && check_if_retry(msgtype, title, text, retry_for_relay);
         self.ui_handler.msgbox(msgtype, title, text, link, retry);
     }
 

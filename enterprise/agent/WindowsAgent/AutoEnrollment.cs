@@ -108,13 +108,17 @@ static partial class AutoEnrollment
         }
     }
 
-    internal static async Task RegisterAsync(HttpClient client, Uri endpoint, Guid guid, string hostname,
+    internal static async Task<bool> RegisterAsync(HttpClient client, Uri endpoint, Guid guid, string hostname,
         string fqdn, string computerSid, string yesdeskId, string tokenHash, JsonSerializerOptions json,
-        CancellationToken cancel)
+        CancellationToken cancel, string? endpointKey = null)
     {
-        using var response = await client.PostAsJsonAsync(endpoint,
-            new { MachineGuid = guid, Hostname = hostname, Fqdn = fqdn, ComputerSid = computerSid,
-                  YesdeskId = yesdeskId, TokenHash = tokenHash }, json, cancel);
+        var payload = new Dictionary<string, object>
+        {
+            ["machine_guid"] = guid, ["hostname"] = hostname, ["fqdn"] = fqdn,
+            ["computer_sid"] = computerSid, ["yesdesk_id"] = yesdeskId, ["token_hash"] = tokenHash
+        };
+        if (endpointKey is not null) payload["endpoint_key"] = endpointKey;
+        using var response = await client.PostAsJsonAsync(endpoint, payload, json, cancel);
         try { response.EnsureSuccessStatusCode(); }
         catch (HttpRequestException error)
         {
@@ -149,5 +153,6 @@ static partial class AutoEnrollment
         using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(cancel));
         if (!body.RootElement.GetProperty("registered").GetBoolean())
             throw new EnrollmentFailure("invalid_enrollment_response");
+        return body.RootElement.TryGetProperty("managed_access", out var managedAccess) && managedAccess.GetBoolean();
     }
 }

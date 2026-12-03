@@ -580,6 +580,30 @@ extern "C"
         return rdp_or_console;
     }
 
+    BOOL has_active_rdp_session()
+    {
+        PWTS_SESSION_INFOW sessions;
+        DWORD count;
+        if (!WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &sessions, &count))
+            return FALSE;
+        BOOL active = FALSE;
+        for (DWORD i = 0; i < count && !active; ++i)
+        {
+            if (sessions[i].State != WTSActive)
+                continue;
+            LPWSTR data;
+            DWORD size;
+            if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sessions[i].SessionId,
+                                           WTSClientProtocolType, &data, &size))
+            {
+                active = size >= sizeof(USHORT) && *reinterpret_cast<USHORT *>(data) == 2;
+                WTSFreeMemory(data);
+            }
+        }
+        WTSFreeMemory(sessions);
+        return active;
+    }
+
     BOOL is_session_locked(DWORD session_id)
     {
         if (session_id == 0xFFFFFFFF) {

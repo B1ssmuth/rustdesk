@@ -1763,13 +1763,11 @@ pub(crate) struct CorporateConnection {
     pub(crate) api: reqwest::Url,
     pub(crate) operator: String,
     pub(crate) mode: String,
-    pub(crate) token: Arc<Mutex<Option<String>>>,
+    pub(crate) operator_access: String,
 }
 
 impl CorporateConnection {
     async fn exchange(&self, conn: &mut Stream, binding: &[u8]) -> ResultType<()> {
-        let token = self.token.lock().unwrap().take()
-            .ok_or_else(|| anyhow!("Start a new corporate connection from the directory"))?;
         #[derive(Deserialize)]
         struct Proof {
             operator: String,
@@ -1793,6 +1791,12 @@ impl CorporateConnection {
                 let bytes = conn.next().await.ok_or_else(|| hbb_common::anyhow::anyhow!("Corporate endpoint disconnected"))??;
                 match Message::parse_from_bytes(&bytes)?.union {
                     Some(message::Union::CorporateChallenge(challenge)) => return Ok(challenge),
+                    Some(message::Union::LoginResponse(response)) => {
+                        if let Some(login_response::Union::Error(error)) = response.union {
+                            bail!(error);
+                        }
+                        bail!("Unexpected corporate handshake response");
+                    }
                     Some(message::Union::Hash(_) | message::Union::TestDelay(_)) => {}
                     Some(message::Union::Misc(misc)) if misc.has_permission_info() => {}
                     _ => bail!("Unexpected corporate handshake response"),
@@ -1827,11 +1831,13 @@ impl CorporateConnection {
             .pop_if_empty().extend(["v2", "devices", challenge.device_id.as_str(), "session-grants"]);
         let client = reqwest::Client::builder().https_only(true).no_proxy()
             .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build()?;
-        let response = client.post(url).bearer_auth(token)
+        let response = client.post(url).bearer_auth(&self.operator_access)
             .header(reqwest::header::CONTENT_TYPE, "application/json").body(challenge.issue_proof).send().await
             .map_err(|_| hbb_common::anyhow::anyhow!("Management grant request failed"))?;
-        if response.status().as_u16() != 201 {
-            bail!("Management denied the corporate grant");
+        match response.status().as_u16() {
+            201 => {}
+            401 => bail!("yesdesk_corporate_reopen"),
+            _ => bail!("Management denied the corporate grant"),
         }
         let mut response = response;
         let mut body = Vec::new();
@@ -3786,6 +3792,11 @@ pub trait Interface: Send + Clone + 'static + Sized {
         let title = "Connection Error";
         let text = err.to_string();
         let lc = self.get_lch();
+        if lc.read().unwrap().corporate.is_some() {
+            log::warn!("Corporate connection could not be established: {err}");
+            self.msgbox("error", title, &text, "");
+            return;
+        }
         let direct = lc.read().unwrap().direct;
         let received = lc.read().unwrap().received;
 

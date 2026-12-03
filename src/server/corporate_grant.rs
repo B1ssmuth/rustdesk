@@ -177,12 +177,27 @@ fn load_endpoint() -> Result<(Trust, reqwest::Url), CorporateDenial> {
         .map_err(|_| unavailable)?;
     let mut public_key = [0; 32];
     hex::decode_to_slice(management_key, &mut public_key).map_err(|_| unavailable)?;
+    let managed = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(
+            r"SOFTWARE\Policies\YES Apart\YES Desk\CorporateAccess",
+            KEY_READ | KEY_WOW64_64KEY,
+        )
+        .ok()
+        .filter(|policy| policy.get_value::<u32, _>("Enabled").unwrap_or(0) == 1);
+    let unattended = match managed {
+        Some(policy) => {
+            key.get_value::<u32, _>("ManagedBinding").unwrap_or(0) == 1
+                && policy.get_value::<String, _>("ManagementSigningKey").ok()
+                    == Some(management_key)
+        }
+        None => key.get_value::<u32, _>("AllowUnattended").unwrap_or(0) == 1,
+    };
     let trust = Trust {
         device: Uuid::parse_str(&device).map_err(|_| unavailable)?,
         yesdesk_id: hbb_common::config::Config::get_id(),
         management_key: sign::PublicKey(public_key),
         consent: key.get_value::<u32, _>("AllowConsent").unwrap_or(0) == 1,
-        unattended: key.get_value::<u32, _>("AllowUnattended").unwrap_or(0) == 1,
+        unattended,
     };
     let url: String = key.get_value("ManagementUrl").map_err(|_| unavailable)?;
     let url = reqwest::Url::parse(&url).map_err(|_| unavailable)?;
@@ -278,6 +293,10 @@ pub(super) fn challenge(
     if !mode.allowed(&trust) {
         return Err(LocalPolicyDenied);
     }
+    #[cfg(windows)]
+    if mode == Mode::Unattended && crate::platform::corporate_rdp_in_use() {
+        return Err(ActiveRemoteDesktop);
+    }
     let proof = sign_proof(
         transport,
         trust.device,
@@ -361,6 +380,9 @@ pub(super) async fn redeem(
         .map_err(|_| LocalConsentUnavailable)?;
         Some(answer.ok_or(LocalConsentUnavailable)?)
     } else {
+        if crate::platform::corporate_rdp_in_use() {
+            return Err(ActiveRemoteDesktop);
+        }
         if !crate::platform::corporate_service_desktop() {
             return Err(EndpointAdmissionUnavailable);
         }

@@ -15,7 +15,11 @@ import jwt
 from pydantic import BaseModel, ConfigDict, Field
 import psycopg
 
-from local_auth import SESSION_LOCK, USERNAME, current_local, local_session_hash, token_hash, write_audit
+import managed_ad
+
+from local_auth import (
+    SESSION_LOCK, USERNAME, current_local, local_session_hash, revoke_managed_sessions, token_hash, write_audit,
+)
 
 
 ISSUER = "yesdesk-management"
@@ -68,12 +72,10 @@ def proof_bytes(purpose, device_id, proof, grant_hash=""):
     )).encode("ascii")
 
 
-def endpoint_key(db, device_id):
-    return db.execute(
-        """SELECT public_key,agent_hash FROM corporate_transport_keys
-           WHERE device_id=%s AND valid_until>clock_timestamp() FOR SHARE""",
-        (device_id,),
-    ).fetchone()
+def endpoint_key(db, device_id, *, lock=True):
+    query = """SELECT public_key,agent_hash FROM corporate_transport_keys
+               WHERE device_id=%s AND valid_until>clock_timestamp()"""
+    return db.execute(query + (" FOR SHARE" if lock else ""), (device_id,)).fetchone()
 
 
 def verify_proof(key, purpose, device_id, proof, grant_hash=""):
@@ -90,7 +92,25 @@ def verify_proof(key, purpose, device_id, proof, grant_hash=""):
     return True
 
 
-def session_entitlement(db, username, device_id, session_hash, agent_hash, mode):
+def session_entitlement(db, username, device_id, session_hash, agent_hash, mode, *, verified_ad=False, public_key=None):
+    if mode == "unattended" and managed_ad.rollout() != "off":
+        if not verified_ad or not managed_ad.device_lease(db, device_id, agent_hash, public_key):
+            return None
+        return db.execute(
+            """SELECT floor(extract(epoch FROM s.expires_at))::bigint AS session_end,
+                      NULL AS policy_end,d.yesdesk_id
+               FROM local_accounts a JOIN local_sessions s USING(username)
+               JOIN managed_ad_accounts ma USING(username)
+               JOIN local_ad_identities i USING(username)
+               JOIN local_ad_mfa_sessions m ON m.token_hash=s.token_hash AND m.sid=i.sid
+               JOIN devices d ON d.id=%(device)s
+               WHERE a.username=%(username)s AND s.token_hash=%(session)s
+                 AND a.enabled AND a.role='admin' AND s.expires_at>clock_timestamp()
+                 AND d.enabled AND d.windows_enrollment AND d.agent_hash=%(agent)s
+                 AND d.last_heartbeat>clock_timestamp()-interval '2 minutes'
+               FOR SHARE OF a,s,d""",
+            dict(username=username, device=device_id, session=session_hash, agent=agent_hash),
+        ).fetchone()
     # Recheck the account, session, device grant, enrollment and server policy.
     return db.execute(
         """SELECT floor(extract(epoch FROM s.expires_at))::bigint AS session_end,
@@ -125,7 +145,6 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
 
     @app.post("/v2/devices/{device_id}/session-grants", status_code=201)
     def issue(device_id: UUID, proof: EndpointProof, db: Db, cred: Cred):
-        db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
         action = "session_grant_issue"
         try:
             if cred is None:
@@ -133,6 +152,7 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
             user = current_local(db, cred.credentials)
         except HTTPException as error:
             deny(db, "unverified", action, device_id, "operator_session_denied", error.status_code)
+        db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
         operator = user["username"]
         if proof.mode == "unattended" and not unattended:
             deny(db, operator, action, device_id, "unattended_disabled")
@@ -144,12 +164,13 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         if not verify_proof(enrolled, "issue", device_id, proof):
             deny(db, operator, action, device_id, "endpoint_proof_denied")
         session_hash = local_session_hash(cred.credentials)
-        rights = session_entitlement(db, operator, device_id, session_hash, enrolled["agent_hash"], proof.mode)
+        rights = session_entitlement(db, operator, device_id, session_hash, enrolled["agent_hash"], proof.mode,
+                                     verified_ad=user.get("managed_ad", False), public_key=bytes(enrolled["public_key"]))
         if not rights:
             deny(db, operator, action, device_id, "entitlement_denied")
         now = int(time.time())
         expiry = min(now + LIFETIME, proof.timestamp + LIFETIME, rights["session_end"], user["expires_at"])
-        if proof.mode == "unattended":
+        if proof.mode == "unattended" and rights["policy_end"] is not None:
             expiry = min(expiry, rights["policy_end"])
         if expiry <= now:
             deny(db, operator, action, device_id, "expired_context")
@@ -201,9 +222,27 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
             deny(db, claims["sub"], action, grant_id, "context_mismatch")
         if pilot_device is not None and device_id != pilot_device:
             deny(db, claims["sub"], action, grant_id, "outside_pilot")
+        # Verify the bound endpoint before triggering a directory lookup.
+        digest = token_hash(proof.grant)
+        verified_ad = False
+        if proof.mode == "unattended" and managed_ad.rollout() != "off":
+            enrolled = endpoint_key(db, device_id, lock=False)
+            if not verify_proof(enrolled, purpose, device_id, proof, digest):
+                deny(db, claims["sub"], action, grant_id, "endpoint_proof_denied")
+            anchor = db.execute(
+                """SELECT i.sid FROM corporate_session_grants g
+                   JOIN managed_ad_accounts a USING(username) JOIN local_ad_identities i USING(username)
+                   JOIN local_ad_mfa_sessions m ON m.token_hash=g.session_hash AND m.sid=i.sid
+                   WHERE g.id=%s AND g.token_hash=%s AND g.revoked_at IS NULL""", (grant_id, digest),
+            ).fetchone()
+            if not anchor:
+                deny(db, claims["sub"], action, grant_id, "entitlement_revoked")
+            verified_ad = managed_ad.operator_allowed(anchor["sid"])
+            if not verified_ad:
+                revoke_managed_sessions(db, claims["sub"])
+                deny(db, claims["sub"], action, grant_id, "entitlement_revoked")
         db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
         row = db.execute("SELECT * FROM corporate_session_grants WHERE id=%s FOR UPDATE", (grant_id,)).fetchone()
-        digest = token_hash(proof.grant)
         if (not row or row["certificate_fingerprint"] is not None or row["revoked_at"] or
                 bool(row["consumed_at"]) != active or row["mode"] != proof.mode or
                 not hmac.compare_digest(row["token_hash"], digest)):
@@ -214,7 +253,8 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
                 claims["endpoint"] != token_hash(claims["endpoint_key"])):
             deny(db, claims["sub"], action, grant_id, "endpoint_proof_denied")
         rights = session_entitlement(db, row["username"], device_id, row["session_hash"],
-                                     enrolled["agent_hash"], proof.mode)
+                                     enrolled["agent_hash"], proof.mode, verified_ad=verified_ad,
+                                     public_key=bytes(enrolled["public_key"]))
         if not rights or (proof.mode == "unattended" and claims.get("yesdesk_id") != rights["yesdesk_id"]):
             deny(db, claims["sub"], action, grant_id, "entitlement_revoked")
         return claims, grant_id
@@ -252,7 +292,8 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         except HTTPException as error:
             deny(db, "unverified", "session_grant_revoke", grant_id, "operator_session_denied", error.status_code)
         operator = user["username"]
-        emergency_admin = user["role"] == "admin" and user.get("ad_mfa", False)
+        emergency_admin = (user["role"] == "admin" and user.get("ad_mfa", False) and
+                           (managed_ad.rollout() == "off" or user.get("managed_ad", False)))
         row = db.execute(
             """UPDATE corporate_session_grants SET revoked_at=clock_timestamp()
                WHERE id=%s AND revoked_at IS NULL

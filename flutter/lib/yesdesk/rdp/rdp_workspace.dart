@@ -30,6 +30,7 @@ class RdpWorkspaceState extends State<RdpWorkspace> {
   late final _launcher = widget.launcher ?? RdpLauncher();
   List<RdpProfile> _profiles = [];
   final Set<String> _launching = {};
+  final Map<String, bool> _displayModes = {};
   bool _loading = true;
   bool _loadFailed = false;
   bool _saving = false;
@@ -82,7 +83,10 @@ class RdpWorkspaceState extends State<RdpWorkspace> {
       builder: (_) =>
           _RdpProfileDialog(language: widget.language, profile: profile),
     );
-    if (mounted && updated != null) await _update(() => _store.save(updated));
+    if (mounted && updated != null) {
+      _displayModes.remove(updated.id);
+      await _update(() => _store.save(updated));
+    }
   }
 
   Future<void> _delete(RdpProfile profile) async {
@@ -102,6 +106,7 @@ class RdpWorkspaceState extends State<RdpWorkspace> {
       ),
     );
     if (mounted && confirmed == true) {
+      _displayModes.remove(profile.id);
       await _update(() => _store.delete(profile.id));
     }
   }
@@ -110,7 +115,8 @@ class RdpWorkspaceState extends State<RdpWorkspace> {
     if (_launching.contains(profile.id)) return;
     setState(() => _launching.add(profile.id));
     try {
-      final client = await _launcher.launch(profile);
+      final client = await _launcher.launch(profile,
+          fullscreen: _displayModes[profile.id]);
       _notify(_text('Opened Windows Remote Desktop Connection.',
           'Клиент удалённых рабочих столов Windows запущен.'));
       unawaited(_watchClient(client.exitCode, profile.endpoint));
@@ -209,6 +215,25 @@ class RdpWorkspaceState extends State<RdpWorkspace> {
                               ? null
                               : () => _connect(profile),
                           child: Text(_text('Connect', 'Подключить')),
+                        ),
+                        DropdownButton<bool>(
+                          value:
+                              _displayModes[profile.id] ?? profile.fullscreen,
+                          items: [
+                            DropdownMenuItem(
+                              value: false,
+                              child: Text(_text('Window', 'Окно')),
+                            ),
+                            DropdownMenuItem(
+                              value: true,
+                              child: Text(_text('Full screen', 'Полный экран')),
+                            ),
+                          ],
+                          onChanged: (value) {
+                            if (value != null) {
+                              setState(() => _displayModes[profile.id] = value);
+                            }
+                          },
                         ),
                         IconButton(
                           tooltip: _text('Edit profile', 'Изменить профиль'),

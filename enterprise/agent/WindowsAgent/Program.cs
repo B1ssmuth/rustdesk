@@ -20,7 +20,9 @@ ServiceBase.Run(new AgentService());
 
 sealed class AgentService : ServiceBase
 {
-    internal const string Version = "1.0.5";
+    internal const string Version = "1.0.6";
+    private const string CorporateSessionKey = @"SOFTWARE\YES Apart\YES Desk\CorporateSession";
+    private const string ManagedPolicyKey = @"SOFTWARE\Policies\YES Apart\YES Desk\CorporateAccess";
     private static readonly string Root = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "YESDeskAgent");
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -72,7 +74,12 @@ sealed class AgentService : ServiceBase
                 if (!bool.TryParse(machine[3], out var domainJoined) || !domainJoined)
                     throw new EnrollmentFailure("computer_not_domain_joined");
                 phase = "enrollment";
-                var token = await CredentialAsync(client, config, guid, stop.Token);
+                var managed = ReadManagedPolicy();
+                (string Id, string Key)? identity = managed is null
+                    ? null : await AutoEnrollment.ReadTransportAsync(stop.Token);
+                var (token, inScope) = managed is not null && identity is { } transport
+                    ? await ManagedCredentialAsync(managed, guid, transport, stop.Token)
+                    : (await CredentialAsync(client, config, guid, stop.Token), true);
                 phase = "inventory_collection";
                 var cpu = Wmi("SELECT Name FROM Win32_Processor", "Name");
                 var os = Wmi("SELECT Caption,Version FROM Win32_OperatingSystem", "Caption", "Version");
@@ -99,7 +106,8 @@ sealed class AgentService : ServiceBase
                 using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(stop.Token));
                 if (body.RootElement.GetProperty("status").GetString() != "ok")
                     throw new InvalidDataException();
-                await SyncCorporateIdentityAsync(client, config, guid, token, stop.Token);
+                if (inScope)
+                    await SyncCorporateIdentityAsync(client, config, managed, guid, token, identity, stop.Token);
                 WriteDeploymentStatus("inventory_accepted", (int)response.StatusCode);
                 if (reportedFailure) WriteStatus("Inventory reporting recovered.");
                 reportedFailure = false;
@@ -132,14 +140,17 @@ sealed class AgentService : ServiceBase
     }
 
     private static async Task SyncCorporateIdentityAsync(HttpClient client, Config config,
-        Guid guid, string token, CancellationToken cancel)
+        ManagedPolicy? managed, Guid guid, string token, (string Id, string Key)? identity,
+        CancellationToken cancel)
     {
         using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-        using var policy = machine.OpenSubKey(@"SOFTWARE\YES Apart\YES Desk\CorporateSession", writable: true);
-        if (policy is null || policy.GetValue("AllowUnattended") is not 1) return;
+        using var policy = managed is null
+            ? machine.OpenSubKey(CorporateSessionKey, writable: true)
+            : machine.CreateSubKey(CorporateSessionKey);
+        if (policy is null || managed is null && policy.GetValue("AllowUnattended") is not 1) return;
         try
         {
-            var (id, key) = await AutoEnrollment.ReadTransportAsync(cancel);
+            var (id, key) = identity ?? await AutoEnrollment.ReadTransportAsync(cancel);
             using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint(config, "corporate-identity"));
             request.Headers.Authorization = new("Bearer", token);
             request.Content = JsonContent.Create(new { MachineGuid = guid, YesdeskId = id, EndpointKey = key }, options: Json);
@@ -147,11 +158,13 @@ sealed class AgentService : ServiceBase
             response.EnsureSuccessStatusCode();
             using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(cancel));
             var signingKey = body.RootElement.GetProperty("management_signing_key").GetString();
-            if (signingKey?.Length != 64 || signingKey.Any(c => !char.IsAsciiHexDigitLower(c)))
+            if (signingKey?.Length != 64 || signingKey.Any(c => !char.IsAsciiHexDigitLower(c)) ||
+                managed is not null && signingKey != managed.SigningKey)
                 throw new InvalidDataException();
             policy.SetValue("DeviceId", guid.ToString());
             policy.SetValue("ManagementUrl", config.Api);
             policy.SetValue("ManagementSigningKey", signingKey);
+            policy.SetValue("ManagedBinding", managed is null ? 0 : 1, RegistryValueKind.DWord);
         }
         catch (Exception error) when (error is EnrollmentFailure or HttpRequestException or
                                       JsonException or InvalidDataException or KeyNotFoundException ||
@@ -164,6 +177,63 @@ sealed class AgentService : ServiceBase
     }
 
     private sealed record Config(string Api, string? Broker, string? ClientCertificateIssuer);
+    private sealed record ManagedPolicy(string Broker, string Issuer, string SigningKey);
+
+    private static ManagedPolicy? ReadManagedPolicy()
+    {
+        using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using var policy = machine.OpenSubKey(ManagedPolicyKey);
+        if (policy?.GetValue("Enabled") is not 1) return null;
+        if (policy.GetValue("BrokerUrl") is not string broker ||
+            policy.GetValue("ClientCertificateIssuer") is not string issuer || string.IsNullOrWhiteSpace(issuer) ||
+            policy.GetValue("ManagementSigningKey") is not string signingKey || signingKey.Length != 64 ||
+            signingKey.Any(c => !char.IsAsciiHexDigitLower(c)))
+            throw new EnrollmentFailure("managed_policy_incomplete");
+        ValidateHttps(broker);
+        return new(broker, issuer, signingKey);
+    }
+
+    private static async Task<(string Token, bool InScope)> ManagedCredentialAsync(ManagedPolicy policy, Guid guid,
+        (string Id, string Key) transport, CancellationToken cancel)
+    {
+        var state = Path.Combine(Root, "agent.token");
+        var registered = File.Exists(state);
+        var pending = Path.Combine(Root, "auto-enrollment.pending");
+        var token = registered ? Unprotect(state) : PendingToken(pending);
+        var hostname = Environment.MachineName;
+        var (fqdn, sid) = AutoEnrollment.ReadComputerAccount(hostname);
+        using var store = new X509Store(StoreName.My, StoreLocation.LocalMachine);
+        store.Open(OpenFlags.ReadOnly);
+        var certificates = store.Certificates;
+        try
+        {
+            var now = DateTime.Now;
+            var certificate = certificates.Cast<X509Certificate2>().Where(cert =>
+                cert.HasPrivateKey && cert.NotBefore <= now && cert.NotAfter > now &&
+                string.Equals(cert.Issuer, policy.Issuer, StringComparison.OrdinalIgnoreCase) &&
+                cert.GetNameInfo(X509NameType.DnsFromAlternativeName, false)
+                    .Equals(fqdn, StringComparison.OrdinalIgnoreCase) &&
+                cert.Extensions["1.3.6.1.4.1.311.25.2"] is not null &&
+                cert.Extensions.OfType<X509EnhancedKeyUsageExtension>().Any(usage =>
+                    usage.EnhancedKeyUsages.Cast<Oid>().Any(oid => oid.Value == "1.3.6.1.5.5.7.3.2")))
+                .OrderByDescending(cert => cert.NotBefore).FirstOrDefault();
+            if (certificate is null) throw new EnrollmentFailure("managed_machine_certificate_unavailable");
+            using var handler = new HttpClientHandler
+            {
+                AllowAutoRedirect = false,
+                CheckCertificateRevocationList = true,
+                UseProxy = false
+            };
+            handler.ClientCertificates.Add(certificate);
+            using var broker = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(12) };
+            var inScope = await AutoEnrollment.RegisterAsync(broker,
+                new Uri(policy.Broker.TrimEnd('/') + "/managed-enroll"),
+                guid, hostname, fqdn, sid, transport.Id, TokenHash(token), Json, cancel, transport.Key);
+            if (!registered) File.Move(pending, state, false);
+            return (token, inScope);
+        }
+        finally { foreach (var cert in certificates) cert.Dispose(); }
+    }
 
     private static readonly SecurityIdentifier SystemSid = new("S-1-5-18");
     private static readonly SecurityIdentifier AdminSid = new("S-1-5-32-544");
@@ -195,9 +265,19 @@ sealed class AgentService : ServiceBase
     private static Config ReadConfig()
     {
         var path = Path.Combine(Root, "config.json");
-        if (!File.Exists(path)) return new Config(AutoEnrollment.ManagementApi, null, null);
-        var config = JsonSerializer.Deserialize<Config>(File.ReadAllText(path), Json)
-            ?? throw new InvalidDataException();
+        Config config;
+        if (File.Exists(path))
+        {
+            config = JsonSerializer.Deserialize<Config>(File.ReadAllText(path), Json)
+                ?? throw new InvalidDataException();
+        }
+        else
+        {
+            using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using var enterprise = machine.OpenSubKey(@"SOFTWARE\YES Apart\YES Desk\Enterprise");
+            var url = enterprise?.GetValue("ManagementUrl") as string ?? AutoEnrollment.ManagementApi;
+            config = new Config(url, null, null);
+        }
         ValidateHttps(config.Api);
         if (config.Broker is not null)
         {

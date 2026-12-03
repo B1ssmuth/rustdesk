@@ -207,13 +207,15 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
     await _write(() => widget.repository.saveFolder(result));
   }
 
-  Future<void> _connect(ConnectionProfile profile) async {
+  Future<void> _connect(ConnectionProfile profile,
+      {bool? rdpFullscreen}) async {
     if (!widget.allowProfessional &&
         profile.type != ConnectionType.remoteDesktop) return;
     if (!_launching.add(profile.id)) return;
     setState(() {});
     try {
-      final result = await widget.launcher.launch(profile);
+      final result =
+          await widget.launcher.launch(profile, rdpFullscreen: rdpFullscreen);
       if (result.clientExit case final exit?) unawaited(_watchClient(exit));
       if (profile.type == ConnectionType.remoteDesktop ||
           profile.type == ConnectionType.rdp) {
@@ -478,8 +480,25 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
                 '${material.formatShortDate(last)} '
                 '${material.formatTimeOfDay(TimeOfDay.fromDateTime(last))}'),
           Wrap(spacing: 8, children: [
-            FilledButton(
-                onPressed: () => _connect(profile), child: Text(l.connect)),
+            if (profile.options is RdpOptions)
+              PopupMenuButton<bool>(
+                tooltip: t('RDP display mode', 'Режим экрана RDP'),
+                onSelected: (fullscreen) =>
+                    _connect(profile, rdpFullscreen: fullscreen),
+                itemBuilder: (_) => [
+                  PopupMenuItem(value: false, child: Text(t('Window', 'Окно'))),
+                  PopupMenuItem(
+                      value: true,
+                      child: Text(t('Full screen', 'Полный экран'))),
+                ],
+                child: Padding(
+                  padding: const EdgeInsets.all(YesDeskSpace.sm),
+                  child: Text(l.connect),
+                ),
+              )
+            else
+              FilledButton(
+                  onPressed: () => _connect(profile), child: Text(l.connect)),
             TextButton(
                 onPressed: () => _edit(profile: profile), child: Text(l.edit)),
           ]),

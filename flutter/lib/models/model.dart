@@ -120,6 +120,7 @@ class FfiModel with ChangeNotifier {
   bool _touchMode = false;
   late VirtualMouseMode virtualMouseMode;
   Timer? _timer;
+  bool corporateConnection = false;
   var _reconnects = 1;
   DateTime? _offlineReconnectStartTime;
   bool _viewOnly = false;
@@ -798,7 +799,7 @@ class FfiModel with ChangeNotifier {
           sessionId, type, title, text, link, hasRetry, dialogManager);
     } else {
       var hasRetry = evt['hasRetry'] == 'true';
-      if (!hasRetry) {
+      if (!hasRetry && !corporateConnection) {
         hasRetry = shouldAutoRetryOnOffline(type, title, text);
       }
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
@@ -3519,6 +3520,7 @@ class FFI {
     List<int>? displays,
   }) {
     closed = false;
+    ffiModel.corporateConnection = corporateLaunch != null;
     if (isMobile) mobileReset();
     assert(
         (!(isPortForward && isViewCamera)) &&

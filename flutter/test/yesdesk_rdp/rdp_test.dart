@@ -60,7 +60,9 @@ void main() {
     expect(RdpEndpoint.parse('valid', 65536), isNull);
   });
 
-  test('generated file uses the Windows certificate warning mode and opts into CredSSP', () {
+  test(
+      'generated file uses the Windows certificate warning mode and opts into CredSSP',
+      () {
     final direct = rdpConnectionFile(_profile());
     final viaGateway = rdpConnectionFile(_profile(gateway: 'gw.example.com'));
     for (final content in [direct, viaGateway]) {
@@ -71,6 +73,8 @@ void main() {
       expect(content, contains('full address:s:srv.example.com:3390\r\n'));
       expect(content, contains('screen mode id:i:2\r\n'));
       expect(content, contains('smart sizing:i:1\r\n'));
+      expect(content, contains('dynamic resolution:i:0\r\n'));
+      expect(content, contains('displayconnectionbar:i:1\r\n'));
       expect(content, contains('redirectclipboard:i:1\r\n'));
       expect(content, isNot(contains('password')));
     }
@@ -155,8 +159,9 @@ void main() {
       temporaryRoot: directory,
       start: (executable, args) async {
         expect(executable, exe);
-        expect(args, hasLength(1));
-        final file = File(args.single);
+        final fullScreen = files.isEmpty;
+        expect(args.skip(1), fullScreen ? ['/f'] : isEmpty);
+        final file = File(args.first);
         final bytes = await file.readAsBytes();
         expect(bytes.take(2), [0xff, 0xfe]);
         final decoded = String.fromCharCodes([
@@ -165,6 +170,7 @@ void main() {
         ]);
         expect(decoded, contains(r'DOMAIN\пользователь'));
         expect(decoded, contains('authentication level:i:2'));
+        expect(decoded, contains('screen mode id:i:${fullScreen ? 2 : 1}'));
         files.add(file);
         final process = _MstscProcess();
         processes.add(process);
@@ -172,7 +178,8 @@ void main() {
       },
     );
     final first = await launcher.launch(_profile());
-    final second = await launcher.launch(_profile(gateway: 'gw.example.com'));
+    final second = await launcher.launch(_profile(gateway: 'gw.example.com'),
+        fullscreen: false);
     expect(files.first.path, isNot(files.last.path));
     processes[0].exit.complete(5);
     expect(await first.exitCode, 5);
@@ -253,7 +260,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.pump(const Duration(seconds: 5));
     await tester.pumpAndSettle();
-    await waitFor(find.textContaining(
-        'certificate identity for srv.example.com:3389'));
+    await waitFor(
+        find.textContaining('certificate identity for srv.example.com:3389'));
   });
 }
