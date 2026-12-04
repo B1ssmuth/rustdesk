@@ -344,8 +344,6 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
             """SELECT a.* FROM local_accounts a JOIN local_ad_identities i USING(username)
                WHERE i.sid=%s FOR UPDATE OF a""", (sid,),
         ).fetchone()
-        if user and (not user["enabled"] or user["role"] != "admin"):
-            return None
         if not user or not user["totp_secret"]:
             if not payload.code and not payload.setup:
                 secret = secrets.token_bytes(20)
@@ -394,7 +392,10 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
             username = user["username"]
             confirmed = False
         db.execute("UPDATE local_ad_identities SET login=%s WHERE username=%s", (login, username))
-        db.execute("UPDATE local_accounts SET display_name=%s WHERE username=%s", (display_name, username))
+        db.execute(
+            "UPDATE local_accounts SET display_name=%s,role='admin',enabled=true WHERE username=%s",
+            (display_name, username),
+        )
         if confirmed:
             write_audit(db, username, "ad_totp_setup", sid, "confirmed")
         managed = db.execute(

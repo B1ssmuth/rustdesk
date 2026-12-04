@@ -16,6 +16,9 @@ void main() {
       var allowed = false;
       var dismissed = false;
       await tester.pumpWidget(MaterialApp(
+        theme: ThemeData.light(),
+        darkTheme: ThemeData.dark(),
+        themeMode: dpi == 1.25 ? ThemeMode.dark : ThemeMode.light,
         home: Scaffold(
           body: Column(
             children: [
@@ -25,7 +28,9 @@ void main() {
                   padding: const EdgeInsets.all(8),
                   onWindowHeight: (height) => measured = height,
                   children: [
-                    const SizedBox(height: 90, child: Text('Requester')),
+                    const SizedBox(
+                        height: 90,
+                        child: Text('Богданов Илья Андреевич · i.bogdanov')),
                     const SizedBox(height: 105, child: Text('Permissions')),
                     YesDeskConsentActions(
                       allowLabel: 'Allow',

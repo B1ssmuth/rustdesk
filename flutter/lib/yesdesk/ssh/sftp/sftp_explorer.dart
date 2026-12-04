@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
+import '../../date_time.dart';
 import '../../theme.dart';
 import '../../widgets.dart';
 import '../services/ssh_transport.dart';
@@ -497,7 +498,7 @@ class _SftpExplorerState extends State<SftpExplorer> {
                     content: SelectableText(
                       '$path\n'
                       '${l.text('Size', 'Размер')}  ${attrs.size ?? '—'}\n'
-                      '${l.text('Modified', 'Изменён')}  ${_date(attrs.modifyTime)}\n'
+                      '${l.text('Modified', 'Изменён')}  ${formatYesDeskTime(attrs.modifyTime)}\n'
                       '${l.text('Permissions', 'Права')}  ${mode == null ? '—' : (mode.value & 0xfff).toRadixString(8).padLeft(4, '0')}\n'
                       'UID  ${attrs.userID ?? '—'}   GID  ${attrs.groupID ?? '—'}',
                     ),
@@ -511,14 +512,6 @@ class _SftpExplorerState extends State<SftpExplorer> {
       case _Action.edit:
         await _editText(files, path, parent);
     }
-  }
-
-  String _date(int? seconds) {
-    if (seconds == null) return '—';
-    final date = DateTime.fromMillisecondsSinceEpoch(seconds * 1000);
-    final year = date.year;
-    String pad(int number) => number.toString().padLeft(2, '0');
-    return '$year-${pad(date.month)}-${pad(date.day)} ${pad(date.hour)}:${pad(date.minute)}';
   }
 
   List<SftpName> get _visible {
@@ -757,7 +750,7 @@ class _SftpExplorerState extends State<SftpExplorer> {
                                         l.text('Link', 'Ссылка')
                                       else if (entry.attr.size != null)
                                         '${entry.attr.size} ${l.text('B', 'Б')}',
-                                      _date(entry.attr.modifyTime),
+                                      formatYesDeskTime(entry.attr.modifyTime),
                                     ].join('   ')),
                                     onTap: () {
                                       Focus.of(context).requestFocus();

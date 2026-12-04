@@ -210,7 +210,10 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
       subtitle: Text(
           [
             if (_columns.contains('user')) _activeEmployee(row),
-            if (_columns.contains('status')) _status(row),
+            if (_columns.contains('status') &&
+                (!_columns.contains('user') ||
+                    row['windows_user_state'] != 'offline'))
+              _status(row),
             if (_columns.contains('id')) _value(row['yesdesk_id']),
           ].join(' · '),
           maxLines: widget.tiles ? 2 : 1,

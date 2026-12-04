@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../date_time.dart';
 import '../ssh/widgets/ssh_dialogs.dart';
 import '../ssh/widgets/ssh_strings.dart';
 import '../theme.dart';
@@ -452,8 +453,7 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
   }
 
   Widget _details(ConnectionProfile profile) {
-    final last = profile.lastConnectedAt?.toLocal();
-    final material = MaterialLocalizations.of(context);
+    final last = profile.lastConnectedAt;
     return Material(
       color: YesDeskColors.of(context).surface,
       child: ListView(
@@ -477,8 +477,7 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
           if (profile.tags.isNotEmpty) Text(profile.tags.join(', ')),
           if (last != null)
             Text('${t('Last used', 'Последний запуск')} · '
-                '${material.formatShortDate(last)} '
-                '${material.formatTimeOfDay(TimeOfDay.fromDateTime(last))}'),
+                '${formatYesDeskTime(last)}'),
           Wrap(spacing: 8, children: [
             if (profile.options is RdpOptions)
               PopupMenuButton<bool>(

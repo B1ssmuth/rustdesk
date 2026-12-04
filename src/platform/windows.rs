@@ -1292,9 +1292,19 @@ pub(crate) fn request_corporate_console_consent(operator: &str, timeout: u32) ->
         ) -> BOOL;
     }
     let session = CorporateConsoleConsent::current()?;
-    let mut title: Vec<u16> = "YES Desk corporate access".encode_utf16().chain(Some(0)).collect();
-    let mut message: Vec<u16> = format!("Verified YES Desk operator: {operator}\nAllow this connection?\nYes — Allow. No — Decline.")
-        .encode_utf16().chain(Some(0)).collect();
+    let mut title: Vec<u16> = crate::lang::translate("yesdesk_corporate_consent_title".into())
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut message: Vec<u16> = format!(
+        "{} {operator}\n{}\n{}",
+        crate::lang::translate("yesdesk_corporate_consent_operator".into()),
+        crate::lang::translate("yesdesk_corporate_consent_question".into()),
+        crate::lang::translate("yesdesk_corporate_consent_actions".into()),
+    )
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
     let mut response = 0;
     let ok = unsafe {
         WTSSendMessageW(

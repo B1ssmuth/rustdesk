@@ -116,6 +116,11 @@ void main() {
       addTearDown(tester.view.resetDevicePixelRatio);
       final calls = <String>[];
       final launched = <String>[];
+      final userStatus = online
+          ? 'Богданов Илья — Активен'
+          : registered
+              ? 'Не в сети. Последний пользователь: Богданов Илья'
+              : 'Состояние неизвестно. Последний пользователь: Богданов Илья';
       await tester.pumpWidget(MaterialApp(
         theme: ThemeData(extensions: [YesDeskColors.light]),
         home: Scaffold(
@@ -140,6 +145,11 @@ void main() {
                         'online': online,
                         'yesdesk_id': id,
                         'windows_user': 'Богданов Илья',
+                        'windows_user_state': online
+                            ? 'active'
+                            : registered
+                                ? 'offline'
+                                : 'unknown',
                         'metadata': <String, dynamic>{},
                         'group_name': '',
                       },
@@ -154,12 +164,10 @@ void main() {
         ),
       ));
       await tester.pumpAndSettle();
-      expect(find.textContaining('Богданов Илья'),
-          online ? findsOneWidget : findsNothing);
+      expect(find.textContaining(userStatus), findsOneWidget);
       await tester.tap(find.text('YESSPB-006'));
       await tester.pumpAndSettle();
-      expect(
-          find.text('Богданов Илья'), online ? findsOneWidget : findsNothing);
+      expect(find.text(userStatus), findsOneWidget);
       expect(find.text('Без отеля'), findsWidgets);
       expect(find.text('Привязать к отелю'), findsNothing);
       final connect = find.widgetWithText(FilledButton, 'Подключиться');

@@ -317,6 +317,8 @@ class ManagedAccessTests(unittest.TestCase):
             result = cli.post(login, json={**credentials, "code": code, "setup": setup["totp_setup"]})
             self.assertEqual(result.status_code, 200, result.text)
             operator = result.json()
+            self.assertEqual(operator["profile"]["login"], "fixture")
+            self.assertEqual(operator["profile"]["display_name"], "Domain fixture")
             self.assertTrue(operator["profile"]["managed_ad"])
             self.assertEqual(cli.post(login, json={**credentials, "code": code}).status_code, 401)
             auth = {"Authorization": "Bearer " + operator["token"]}
@@ -333,8 +335,6 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertEqual(cli.post(path + "/connection?mode=unattended", headers=auth).status_code, 200)
 
             def proof(purpose, nonce, grant=None, *, timestamp=None, signing_key=endpoint):
-                self.assertEqual(operator["profile"]["login"], "fixture")
-                self.assertEqual(operator["profile"]["display_name"], "Domain fixture")
                 body = dict(operator=operator["profile"]["username"], mode="unattended",
                             connection_id=nonce, handshake=nonce.hex + uuid4().hex,
                             timestamp=int(time.time()) if timestamp is None else timestamp, signature="0" * 128)
@@ -364,6 +364,16 @@ class ManagedAccessTests(unittest.TestCase):
                 return nonce, token, claims
 
             nonce, token, claims = issue_grant()
+            unverified = cli.post(grants + "/identity", json=proof("redeem", nonce, token))
+            self.assertEqual(unverified.status_code, 403)
+            identity = cli.post(grants + "/identity", json=proof("identity", nonce, token))
+            self.assertEqual(identity.status_code, 200, identity.text)
+            self.assertEqual(identity.json(), {"login": "fixture", "display_name": "Domain fixture"})
+            audit = cli.get("/v2/audit", headers=auth)
+            self.assertEqual(audit.status_code, 200, audit.text)
+            self.assertTrue(any(event["actor"] == "ad:fixture" and
+                                event["actor_display_name"] == "Domain fixture"
+                                for event in audit.json()))
             self.assertEqual(cli.post(grants + "/status", json=proof("status", nonce, token)).status_code, 403)
             now = int(time.time())
             for reason, kwargs in (
