@@ -13,7 +13,7 @@ function Assert-X64Executable([string] $Path, [string] $OriginalName) {
     if ($OriginalName) {
         $version = (Get-Item -LiteralPath $Path).VersionInfo
         if ($version.OriginalFilename -ne $OriginalName -or $version.ProductName -ne 'YES Desk' -or
-            $version.CompanyName -ne 'YES Apart') { throw "Unexpected YES Desk file metadata: $Path." }
+            $version.CompanyName -ne 'YES iTech') { throw "Unexpected YES Desk file metadata: $Path." }
     }
 }
 
@@ -41,7 +41,7 @@ function Assert-YesDeskMsi([string] $Path, [string] $Version) {
         try {
             $properties = @{
                 ProductName = 'YES Desk'
-                Manufacturer = 'YES Apart'
+                Manufacturer = 'YES iTech'
                 UpgradeCode = '{1A8AC87B-B936-5AA9-AE11-219B6D3A8B59}'
                 ProductVersion = $Version
             }
@@ -83,11 +83,16 @@ function Assert-YesDeskMsi([string] $Path, [string] $Version) {
     }
 }
 
-function Assert-YesDeskAgentMsi([string] $Path) {
+function Assert-YesDeskAgentMsi([string] $Path, [string] $Version = "4.4.1") {
     $installer = New-Object -ComObject WindowsInstaller.Installer
     try {
         $database = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($Path, 0))
         try {
+            $publisher = Get-MsiStrings $database 'SELECT `Value` FROM `Property` WHERE `Property` = ''Manufacturer'''
+            $productVersion = Get-MsiStrings $database 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductVersion'''
+            if ($publisher -ne 'YES iTech' -or $productVersion -ne $Version) {
+                throw 'The agent MSI publisher or version is incorrect.'
+            }
             $files = @(Get-MsiStrings $database 'SELECT `FileName` FROM `File`' | ForEach-Object { ($_ -split '\|')[-1] })
             $services = @(Get-MsiStrings $database 'SELECT `Name` FROM `ServiceInstall`')
             $controls = @(Get-MsiStrings $database 'SELECT `Name` FROM `ServiceControl`')

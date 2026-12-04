@@ -21,7 +21,7 @@ ServiceBase.Run(new AgentService());
 
 sealed class AgentService : ServiceBase
 {
-    internal const string Version = "1.0.7";
+    internal const string Version = "4.4.1";
     private const string CorporateSessionKey = @"SOFTWARE\YES Apart\YES Desk\CorporateSession";
     private static readonly string Root = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "YESDeskAgent");
@@ -30,6 +30,10 @@ sealed class AgentService : ServiceBase
     private readonly CancellationTokenSource stop = new();
     private readonly SemaphoreSlim changed = new(0, 1);
     private Task? worker;
+    private readonly object sessionLock = new();
+    private Dictionary<int, Wts.Session> observedSessions = new();
+    private readonly Queue<Logoff> recentLogoffs = new();
+    private sealed record Logoff(int SessionId, string Sid, DateTimeOffset LogonAt, DateTimeOffset EndedAt);
 
     public AgentService()
     {
@@ -42,6 +46,17 @@ sealed class AgentService : ServiceBase
 
     protected override void OnSessionChange(SessionChangeDescription change)
     {
+        if (change.Reason == SessionChangeReason.SessionLogoff)
+        {
+            lock (sessionLock)
+            {
+                if (observedSessions.Remove(change.SessionId, out var session))
+                {
+                    if (recentLogoffs.Count == 128) recentLogoffs.Dequeue();
+                    recentLogoffs.Enqueue(new(session.SessionId, session.Sid, session.LogonAt, DateTimeOffset.UtcNow));
+                }
+            }
+        }
         try { changed.Release(); } catch (SemaphoreFullException) { }
     }
 
@@ -80,13 +95,21 @@ sealed class AgentService : ServiceBase
                 var os = Wmi("SELECT Caption,Version FROM Win32_OperatingSystem", "Caption", "Version");
                 var disks = DriveInfo.GetDrives().Where(d => d.DriveType == DriveType.Fixed && d.IsReady)
                     .Take(32).Select(d => new { Name = d.Name, Bytes = d.TotalSize }).ToArray();
+                var sessions = Wts.Snapshot();
+                Logoff[] logoffs;
+                lock (sessionLock)
+                {
+                    if (sessions is not null)
+                        observedSessions = sessions.ToDictionary(session => session.SessionId);
+                    logoffs = recentLogoffs.ToArray();
+                }
                 using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint(config, "inventory"));
                 request.Headers.Authorization = new("Bearer", token);
                 request.Content = JsonContent.Create(new
                 {
                     MachineGuid = guid, Hostname = Environment.MachineName, Domain = machine[1],
                     Model = machine[0], RamBytes = long.Parse(machine[2]), Cpu = cpu[0],
-                    Os = $"{os[0]} {os[1]}", Disks = disks, Sessions = Wts.Snapshot(),
+                    Os = $"{os[0]} {os[1]}", Disks = disks, Sessions = sessions, Logoffs = logoffs,
                     AgentVersion = Version,
                     Addresses = NetworkInterface.GetAllNetworkInterfaces()
                         .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up)
@@ -101,6 +124,17 @@ sealed class AgentService : ServiceBase
                 using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(stop.Token));
                 if (body.RootElement.GetProperty("status").GetString() != "ok")
                     throw new InvalidDataException();
+                if (sessions is not null)
+                {
+                    lock (sessionLock)
+                    {
+                        var acknowledged = logoffs.ToHashSet();
+                        while (recentLogoffs.TryPeek(out var logoff) && acknowledged.Contains(logoff) &&
+                               !sessions.Any(session => session.SessionId == logoff.SessionId &&
+                                                        session.Sid == logoff.Sid && session.LogonAt == logoff.LogonAt))
+                            recentLogoffs.Dequeue();
+                    }
+                }
                 if (verifiedIdentity is { } transport)
                     await SyncCorporateIdentityAsync(client, config, guid, token, transport, stop.Token);
                 WriteDeploymentStatus("inventory_accepted", (int)response.StatusCode);

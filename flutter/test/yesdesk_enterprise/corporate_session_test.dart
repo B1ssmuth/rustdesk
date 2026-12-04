@@ -34,6 +34,8 @@ Map<String, dynamic> session(String access, {int accessSeconds = 300}) {
     'profile': {
       'username': 'operator',
       'role': 'admin',
+      'managed_ad': true,
+      'ad_mfa': true,
       'expires_at': now + accessSeconds,
       'session_expires_at': now + 43200,
     }
@@ -56,7 +58,7 @@ void main() {
   test('persists only the refresh token and restores it for the same API',
       () async {
     final signedIn = client((uri, method, bearer, body) async {
-      expect(uri.path, '/pilot/v2/auth/session');
+      expect(uri.path, '/pilot/v2/auth/ad/session');
       expect(method, 'POST');
       expect(bearer, isNull);
       expect(body,
@@ -109,7 +111,7 @@ void main() {
     var renewals = 0;
     final signedIn = client((uri, _, bearer, __) async {
       switch (uri.path) {
-        case '/pilot/v2/auth/session':
+        case '/pilot/v2/auth/ad/session':
           return {
             ...session('old-access', accessSeconds: 30),
             'refresh_token': 'refresh',
@@ -147,8 +149,7 @@ void main() {
       (result['profile'] as Map)['ad_mfa'] = true;
       return result;
     });
-    await domain.signIn('operator', 'domain password', '123456',
-        activeDirectory: true);
+    await domain.signIn('operator', 'domain password', '123456');
     expect(domain.hasAdMfa, isTrue);
 
     final older = client((uri, _, __, ___) async {
@@ -156,8 +157,7 @@ void main() {
       throw const CorporateApiError(404);
     });
     await expectLater(
-      older.signIn('operator', 'domain password', '123456',
-          activeDirectory: true),
+      older.signIn('operator', 'domain password', '123456'),
       throwsA(isA<CorporateApiError>()),
     );
   });
@@ -181,38 +181,27 @@ void main() {
       });
       return session('access')..['refresh_token'] = 'refresh';
     });
-    final setup = await domain.signIn('fixture@mcm.ru', 'secret', '',
-        activeDirectory: true);
+    final setup = await domain.signIn('fixture@mcm.ru', 'secret', '');
     expect(setup?.secret, 'BASE32');
     expect(domain.profile, isNull);
     expect(vault.entries, isEmpty);
     await domain.signIn('fixture@mcm.ru', 'secret', '123456',
-        activeDirectory: true, totpSetup: setup!.challenge);
+        totpSetup: setup!.challenge);
     expect(domain.profile, isNotNull);
     expect(vault.entries.values, ['refresh']);
   });
 
-  test('older API falls back to memory-only login', () async {
-    final signedIn = client((uri, _, bearer, __) async {
-      switch (uri.path) {
-        case '/pilot/v2/auth/session':
-          throw const CorporateApiError(404);
-        case '/pilot/v2/auth/login':
-          final result = session('legacy');
-          (result['profile'] as Map).remove('session_expires_at');
-          return result;
-        case '/pilot/v2/auth/logout':
-          expect(bearer, 'legacy');
-          return {'status': 'ok'};
-        default:
-          fail('Unexpected request');
-      }
+  test('a previously saved local session is discarded', () async {
+    vault.write('Session $management', 'refresh');
+    final restored = client((uri, _, __, ___) async {
+      expect(uri.path, '/pilot/v2/auth/refresh');
+      final result = session('legacy');
+      (result['profile'] as Map).remove('managed_ad');
+      return result;
     });
 
-    await signedIn.signIn('operator', 'secret', '123456');
-    expect(signedIn.isAdmin, isTrue);
+    await restored.restore();
+    expect(restored.profile, isNull);
     expect(vault.entries, isEmpty);
-    await signedIn.signOut();
-    expect(signedIn.profile, isNull);
   });
 }

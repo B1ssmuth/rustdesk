@@ -68,7 +68,7 @@
 		<Upgrade Id="D3DC41E3-3C37-5D52-BB47-F6673705C01B">
 			<UpgradeVersion Minimum="0.0.0" IncludeMinimum="yes" OnlyDetect="yes" Property="YESDESK_LEGACY_FAMILY" />
 		</Upgrade>
-		<Launch Condition='Installed OR (NOT YESDESK_LEGACY_NATIVE_X86 AND NOT YESDESK_LEGACY_NATIVE AND (YESDESK_INSTALLED_EXE ~= "YES_Desk.exe" OR NOT YESDESK_EXISTING_SERVICE) AND NOT YESDESK_LEGACY_MSI_NAME ~&gt;&lt; "YES Desk" AND NOT YESDESK_LEGACY_MSI_PUBLISHER ~= "YES Apart" AND (NOT YESDESK_LEGACY_FAMILY OR YESDESK_LEGACY_MSI_NAME ~= "RustDesk"))'
+		<Launch Condition='Installed OR (NOT YESDESK_LEGACY_NATIVE_X86 AND NOT YESDESK_LEGACY_NATIVE AND (YESDESK_INSTALLED_EXE ~= "YES_Desk.exe" OR NOT YESDESK_EXISTING_SERVICE) AND NOT YESDESK_LEGACY_MSI_NAME ~&gt;&lt; "YES Desk" AND NOT YESDESK_LEGACY_MSI_PUBLISHER ~= "YES Apart" AND NOT YESDESK_LEGACY_MSI_PUBLISHER ~= "YES iTech" AND (NOT YESDESK_LEGACY_FAMILY OR YESDESK_LEGACY_MSI_NAME ~= "RustDesk"))'
 			Message="An earlier or unidentified remote-support installation was found. Back up its settings and verify which product it belongs to before migrating to YES Desk. See YESDESK-WINDOWS-INSTALLATION.md." />
 		<SetDirectory Id="INSTALLFOLDER_INNER" Action="SetYesDeskInstallDirectory" Value="[ProgramFiles64Folder]YES Desk\" />
 		<SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER_INNER]" After="SetYesDeskInstallDirectory" Sequence="execute" />

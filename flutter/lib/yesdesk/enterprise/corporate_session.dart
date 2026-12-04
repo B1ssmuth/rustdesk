@@ -125,7 +125,7 @@ class CorporateSession extends ChangeNotifier {
 
   Future<({String challenge, String secret})?> signIn(
       String username, String password, String code,
-      {bool activeDirectory = false, String? totpSetup}) async {
+      {String? totpSetup}) async {
     if (!configured || signingIn || _validAccess != null) return null;
     signingIn = true;
     notifyListeners();
@@ -135,23 +135,11 @@ class CorporateSession extends ChangeNotifier {
         'username': username.trim().toLowerCase(),
         'password': password,
         if (code.isNotEmpty) 'code': code.trim(),
-        if (activeDirectory && totpSetup != null) 'setup': totpSetup,
+        if (totpSetup != null) 'setup': totpSetup,
       };
-      Map<String, dynamic> result;
-      try {
-        result = await _request(
-            activeDirectory ? '/v2/auth/ad/session' : '/v2/auth/session',
-            method: 'POST',
-            body: credentials) as Map<String, dynamic>;
-      } on CorporateApiError catch (error) {
-        if (activeDirectory || error.statusCode != 404) rethrow;
-        result =
-            await _request('/v2/auth/login', method: 'POST', body: credentials)
-                as Map<String, dynamic>;
-      }
-      if (activeDirectory &&
-          result['totp_setup'] is String &&
-          result['totp_secret'] is String) {
+      final result = await _request('/v2/auth/ad/session',
+          method: 'POST', body: credentials) as Map<String, dynamic>;
+      if (result['totp_setup'] is String && result['totp_secret'] is String) {
         return (
           challenge: result['totp_setup'] as String,
           secret: result['totp_secret'] as String,
@@ -179,11 +167,18 @@ class CorporateSession extends ChangeNotifier {
 
   void _applySession(Map<String, dynamic> result) {
     final profile = result['profile'] as Map<String, dynamic>;
+    if (!_isCorporateAdmin(profile)) throw const CorporateApiError(401);
     _token = result['token'] as String;
     _setProfile(profile);
   }
 
+  bool _isCorporateAdmin(Map<String, dynamic> profile) =>
+      profile['role'] == 'admin' &&
+      profile['ad_mfa'] == true &&
+      profile['managed_ad'] == true;
+
   void _setProfile(Map<String, dynamic> profile) {
+    if (!_isCorporateAdmin(profile)) throw const CorporateApiError(401);
     final accessExpiry = _deadline(profile['expires_at'] as int);
     final sessionExpiry = _deadline(
         (profile['session_expires_at'] ?? profile['expires_at']) as int);
@@ -370,7 +365,9 @@ class CorporateSession extends ChangeNotifier {
         }
         result.add(chunk);
       }
-      return result.isEmpty ? null : jsonDecode(utf8.decode(result.takeBytes()));
+      return result.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(result.takeBytes()));
     } finally {
       client.close(force: true);
     }

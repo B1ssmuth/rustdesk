@@ -51,7 +51,14 @@ class WindowsSession(Payload):
     username: str = Field(min_length=1, max_length=256)
     logon_at: AwareDatetime
     transport: Literal["console", "rdp", "unknown"]
-    state: Literal["active", "connected", "disconnected", "other"]
+    state: Literal["active", "locked", "connected", "disconnected", "other"]
+
+
+class WindowsLogoff(Payload):
+    session_id: int = Field(ge=1, le=2**31-1)
+    sid: str = Field(pattern=r"^S-1-[0-9]+(-[0-9]+){1,15}$", max_length=184)
+    logon_at: AwareDatetime
+    ended_at: AwareDatetime
 
 
 class WindowsInventory(Hardware):
@@ -59,6 +66,7 @@ class WindowsInventory(Hardware):
     hostname: str = Field(min_length=1, max_length=255)
     domain: str = Field(max_length=255)
     sessions: list[WindowsSession] | None = Field(max_length=128)
+    logoffs: list[WindowsLogoff] = Field(default_factory=list, max_length=128)
     agent_version: str | None = Field(default=None, max_length=40)
     addresses: list[IPvAnyAddress] = Field(default_factory=list, max_length=64)
 
@@ -161,7 +169,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
         raise ValueError("Configure three distinct AD group DNs")
     if not 60 <= directory_max_age <= 3600:
         raise ValueError("Directory snapshot lifetime must be between 60 and 3600 seconds")
-    app = FastAPI(title="YES Desk Management", version="3.0.0")
+    app = FastAPI(title="YES Desk Management", version="4.4.1")
     jwks = jwt.PyJWKClient(jwks_url, timeout=5, lifespan=120) if issuer else None
     bearer = HTTPBearer()
     Db = Annotated[psycopg.Connection, Depends(get_db)]
@@ -428,26 +436,43 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
         ).fetchone()
         if not device or device["id"] != payload.machine_guid:
             raise HTTPException(403, "Device identity mismatch")
-        data = payload.model_dump(mode="json", exclude={"machine_guid", "sessions"})
-        db.execute(
-            "UPDATE devices SET last_heartbeat=clock_timestamp(),metadata=%s WHERE id=%s",
-            (Jsonb(data), device["id"]),
-        )
+        data = payload.model_dump(mode="json", exclude={"machine_guid", "sessions", "logoffs"})
+        received = db.execute(
+            """UPDATE devices SET last_heartbeat=clock_timestamp(),metadata=%s,windows_inventory_known=%s
+               WHERE id=%s RETURNING last_heartbeat""",
+            (Jsonb(data), payload.sessions is not None, device["id"]),
+        ).fetchone()["last_heartbeat"]
         if payload.sessions is not None:
-            db.execute("UPDATE windows_sessions SET current=false WHERE device_id=%s AND current", (device["id"],))
+            reported = {(session.session_id, session.sid, session.logon_at) for session in payload.sessions}
             for session in payload.sessions:
                 db.execute(
                     """INSERT INTO windows_sessions
-                       (device_id,session_id,user_sid,username,logon_at,transport,state,current)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,true)
+                       (device_id,session_id,user_sid,username,logon_at,transport,state,current,last_seen,last_active_at)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,true,%s,%s)
                        ON CONFLICT (device_id,session_id,user_sid,logon_at) DO UPDATE SET
-                           username=excluded.username, state=excluded.state,
-                           transport=excluded.transport,current=true,last_seen=clock_timestamp()""",
+                           username=excluded.username,state=excluded.state,transport=excluded.transport,
+                           current=true,last_seen=excluded.last_seen,absent_at=NULL,
+                           last_active_at=COALESCE(excluded.last_active_at,windows_sessions.last_active_at)
+                       WHERE windows_sessions.ended_at IS NULL""",
                     (device["id"], session.session_id, session.sid, session.username,
-                     session.logon_at, session.transport, session.state),
+                     session.logon_at, session.transport, session.state, received,
+                     received if session.state in ("active", "locked") else None),
                 )
-        else:
-            db.execute("UPDATE windows_sessions SET current=false WHERE device_id=%s AND current", (device["id"],))
+            current = db.execute(
+                "SELECT session_id,user_sid,logon_at FROM windows_sessions WHERE device_id=%s AND current",
+                (device["id"],),
+            ).fetchall()
+            logoffs = {(event.session_id, event.sid, event.logon_at): event.ended_at
+                       for event in payload.logoffs
+                       if event.logon_at <= event.ended_at <= received + timedelta(minutes=2)}
+            missing = {(row["session_id"], row["user_sid"], row["logon_at"]) for row in current} - reported
+            for key in missing | (logoffs.keys() - reported):
+                db.execute(
+                    """UPDATE windows_sessions SET current=false,absent_at=COALESCE(absent_at,%s),
+                           ended_at=COALESCE(ended_at,%s)
+                       WHERE device_id=%s AND session_id=%s AND user_sid=%s AND logon_at=%s""",
+                    (received, logoffs.get(key), device["id"], *key),
+                )
         return {"status": "ok"}
 
     @app.post("/v1/agents/heartbeat")
@@ -582,11 +607,14 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
 
 
 def production_app():
-    legacy = os.environ.get("YESDESK_LEGACY_OIDC") == "1"
+    ad_only = managed_ad.ad_only()
+    legacy = not ad_only and os.environ.get("YESDESK_LEGACY_OIDC") == "1"
     groups = {role: os.environ[f"YESDESK_{role.upper()}_DN"]
               for role in ("admin", "support", "user")} if legacy else {}
     key()
     managed = managed_ad.rollout() != "off"
+    if ad_only and not managed:
+        raise ValueError("YESDESK_AD_ONLY requires YESDESK_MANAGED_ACCESS=domain")
     pilot = os.environ.get("YESDESK_CORPORATE_PILOT_DEVICE")
     return create_app(https_url("YESDESK_ISSUER") if legacy else None, os.environ.get("YESDESK_AUDIENCE"),
                       https_url("YESDESK_JWKS_URL") if legacy else None, groups,

@@ -19,6 +19,7 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/plugin/manager.dart';
 import 'package:flutter_hbb/plugin/widgets/desktop_settings.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
+import 'package:flutter_hbb/yesdesk/date_time.dart';
 import 'package:flutter_hbb/yesdesk/identity.dart';
 import 'package:flutter_hbb/yesdesk/theme.dart';
 import 'package:flutter_hbb/yesdesk/widgets.dart';
@@ -2042,8 +2043,11 @@ class _AboutState extends State<_About> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 SelectionArea(child: Text('${translate('Version')} $version')),
+                Text('${translate('Developer')}: ${YesDeskIdentity.developer}'),
+                Text('${translate('Company')}: ${YesDeskIdentity.company}'),
+                const Text(YesDeskIdentity.copyright),
                 SelectionArea(
-                    child: Text('${translate('Build Date')} $buildDate')),
+                    child: Text('${translate('Build Date')} ${formatYesDeskTime(buildDate)}')),
                 if (!isWeb)
                   SelectionArea(
                       child: Text('${translate('Fingerprint')} $fingerprint')),

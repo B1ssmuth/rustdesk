@@ -1,27 +1,73 @@
-name: Full Flutter CI
+name: YES Desk Windows x64 and Management
 
 on:
   workflow_dispatch:
   pull_request:
-    paths-ignore:
-    - "docs/**"
-    - "README.md"
+    branches: [main, feature/yesdesk-v440-lite]
+    paths-ignore: ['docs/**', 'README.md']
   push:
-    branches:
-      - master
-    paths-ignore:
-      - ".github/**"
-      - "docs/**"
-      - "README.md"
-      - "res/**"
-      - "appimage/**"
-      - "flatpak/**"
+    branches: [main]
+    paths-ignore: ['docs/**', 'README.md']
 
 permissions:
   contents: read
 
+concurrency:
+  group: yesdesk-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  run-ci:
+  windows:
     uses: ./.github/workflows/flutter-build.yml
     with:
       upload-artifact: false
+      windows-x64-only: true
+
+  management:
+    name: Management API and Docker image
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17.9
+        env:
+          POSTGRES_DB: yesdesk_enterprise_test
+          POSTGRES_USER: yesdesk_test
+          POSTGRES_PASSWORD: local-fixture
+        ports: [5432:5432]
+        options: >-
+          --health-cmd "pg_isready -U yesdesk_test -d yesdesk_enterprise_test"
+          --health-interval 5s --health-timeout 3s --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Management test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libkrb5-dev
+          python -m pip install -r enterprise/management/requirements.txt httpx==0.28.1
+      - name: Run PostgreSQL and MSI authoring checks
+        env:
+          YESDESK_INTEGRATION: '1'
+          YESDESK_DATABASE_URL_FILE: ${{ runner.temp }}/yesdesk-test-dsn
+        run: |
+          printf '%s\n' 'postgresql://yesdesk_test:local-fixture@localhost/yesdesk_enterprise_test' > "$YESDESK_DATABASE_URL_FILE"
+          python -m unittest discover -s enterprise/management -v
+          python -m unittest discover -s res/msi -v
+      - name: Package the Management image
+        run: |
+          mkdir -p artifacts
+          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t yesdesk-management:4.4.1 enterprise/management
+          docker run --rm --entrypoint python yesdesk-management:4.4.1 -c \
+            'import app; assert app.create_app(None, None, None, {}).version == "4.4.1"'
+          docker save yesdesk-management:4.4.1 | gzip -n > artifacts/yesdesk-management-4.4.1-linux-amd64.tar.gz
+          (cd artifacts && sha256sum yesdesk-management-4.4.1-linux-amd64.tar.gz > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YESDesk-Management-linux-amd64
+          path: artifacts/*
+          if-no-files-found: error

@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../date_time.dart';
 import '../theme.dart';
 
-import 'admin_users.dart';
 import 'corporate_session.dart';
 
 class CorporateAccount extends StatefulWidget {
@@ -20,61 +20,9 @@ class _CorporateAccountState extends State<CorporateAccount> {
 
   String? _loginError;
   bool _logoutFailed = false;
-  bool _activeDirectory = false;
   final _username = TextEditingController();
   final _password = TextEditingController();
   final _code = TextEditingController();
-
-  Future<void> _changePassword(bool ru) async {
-    String t(String en, String russian) => ru ? russian : en;
-    var previous = '';
-    var replacement = '';
-    final submitted = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(t('Change password', 'Сменить пароль')),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          TextField(
-              obscureText: true,
-              enableSuggestions: false,
-              autocorrect: false,
-              onChanged: (value) => previous = value,
-              decoration: InputDecoration(
-                  labelText: t('Current password', 'Текущий пароль'))),
-          TextField(
-              obscureText: true,
-              enableSuggestions: false,
-              autocorrect: false,
-              onChanged: (value) => replacement = value,
-              decoration: InputDecoration(
-                  labelText: t('New password (10+ characters)',
-                      'Новый пароль (от 10 символов)'))),
-        ]),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: Text(t('Cancel', 'Отмена'))),
-          TextButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: Text(t('Save', 'Сохранить'))),
-        ],
-      ),
-    );
-    if (submitted != true || !mounted) return;
-    try {
-      await session.api('/v2/auth/password',
-          method: 'PUT',
-          body: {'current': previous, 'replacement': replacement});
-      await session.signOut();
-    } catch (_) {
-      if (mounted)
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              content: Text(t(
-                  'Could not change password.', 'Не удалось сменить пароль.'))),
-        );
-    }
-  }
 
   Future<void> _signIn(bool ru) async {
     if (!session.configured || session.signingIn) return;
@@ -93,13 +41,12 @@ class _CorporateAccountState extends State<CorporateAccount> {
     try {
       final username = _username.text;
       final password = _password.text;
-      final setup = await session.signIn(username, password, _code.text,
-          activeDirectory: _activeDirectory);
+      final setup = await session.signIn(username, password, _code.text);
       if (setup != null && mounted) {
         final code = await _confirmTotpSetup(ru, setup.secret);
         if (code != null && mounted) {
           await session.signIn(username, password, code,
-              activeDirectory: true, totpSetup: setup.challenge);
+              totpSetup: setup.challenge);
         }
       }
     } catch (error) {
@@ -239,24 +186,9 @@ class _CorporateAccountState extends State<CorporateAccount> {
                         onSubmitted: (_) => _signIn(ru),
                         decoration: InputDecoration(
                             labelText: t('TOTP code', 'Код TOTP'),
-                            helperText: _activeDirectory
-                                ? t('Leave blank to set up a new authenticator.',
-                                    'Для первой настройки оставьте поле пустым.')
-                                : null),
-                      ),
-                      CheckboxListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(t('Sign in with Active Directory',
-                            'Вход через Active Directory')),
-                        value: _activeDirectory,
-                        onChanged: session.signingIn
-                            ? null
-                            : (value) => setState(() {
-                                  _activeDirectory = value == true;
-                                  _loginError = null;
-                                  _password.clear();
-                                  _code.clear();
-                                }),
+                            helperText: t(
+                                'Leave blank to set up a new authenticator.',
+                                'Для первой настройки оставьте поле пустым.')),
                       ),
                       if (_loginError != null)
                         Padding(
@@ -281,15 +213,12 @@ class _CorporateAccountState extends State<CorporateAccount> {
                 ),
               ],
             ] else ...[
-              Text('${profile['display_name']} • ${profile['username']}'),
-              Text('${profile['organization']}'),
-              Text(switch (profile['role']) {
-                'admin' => t('Administrator', 'Администратор'),
-                'support' => t('Support', 'Специалист поддержки'),
-                _ => t('Employee', 'Сотрудник'),
-              }),
-              Text(t('Session expires', 'Сеанс действителен до') +
-                  ' ${DateTime.fromMillisecondsSinceEpoch(((profile['session_expires_at'] ?? profile['expires_at']) as int) * 1000)}'),
+              Text('${profile['display_name']}',
+                  style: Theme.of(context).textTheme.titleMedium),
+              Text('${profile['login'] ?? profile['username']}'),
+              Text(t('Administrator', 'Администратор')),
+              Text('${t('Session expires', 'Сеанс действителен до')} '
+                  '${formatYesDeskTime(profile['session_expires_at'] ?? profile['expires_at'], seconds: true)}'),
               if (session.persistenceFailed)
                 Text(t(
                     'Windows could not save this session. Sign in again after restarting.',
@@ -297,17 +226,6 @@ class _CorporateAccountState extends State<CorporateAccount> {
               Wrap(
                 spacing: 8,
                 children: [
-                  if (session.isAdmin)
-                    OutlinedButton(
-                      onPressed: () => showDialog<void>(
-                          context: context, builder: (_) => AdminUsers(ru: ru)),
-                      child: Text(t('Administration → Users',
-                          'Администрирование → Пользователи')),
-                    ),
-                  if (profile['managed_ad'] != true)
-                    OutlinedButton(
-                        onPressed: () => _changePassword(ru),
-                        child: Text(t('Change password', 'Сменить пароль'))),
                   OutlinedButton(
                     onPressed: () async {
                       setState(() => _logoutFailed = false);
@@ -360,17 +278,13 @@ class WorkspaceAccount extends StatelessWidget {
                 icon: const Icon(Icons.login),
                 label: Text(t('Sign in to IT', 'Войти в IT')));
           }
-          final role = switch (profile['role']) {
-            'admin' => t('Administrator', 'Администратор'),
-            'support' => t('Support', 'Поддержка'),
-            _ => t('Employee', 'Сотрудник'),
-          };
+          final role = t('Administrator', 'Администратор');
           return PopupMenuButton<String>(
             tooltip: t('Account menu', 'Меню аккаунта'),
             onSelected: (action) async {
-              if (action == 'users') {
+              if (action == 'audit') {
                 showDialog<void>(
-                    context: context, builder: (_) => AdminUsers(ru: ru));
+                    context: context, builder: (_) => _CorporateAudit(ru: ru));
               } else if (action == 'signout') {
                 try {
                   await corporateSession.signOut();
@@ -392,11 +306,8 @@ class WorkspaceAccount extends StatelessWidget {
                   child: Text(t('Account settings', 'Настройки аккаунта'))),
               PopupMenuItem(
                   value: 'signout', child: Text(t('Sign out', 'Выйти'))),
-              if (corporateSession.isAdmin)
-                PopupMenuItem(
-                    value: 'users',
-                    child: Text(t('Administration → Users',
-                        'Администрирование → Пользователи'))),
+              PopupMenuItem(
+                  value: 'audit', child: Text(t('Audit log', 'Журнал аудита'))),
             ],
             child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 210),
@@ -407,4 +318,91 @@ class WorkspaceAccount extends StatelessWidget {
           );
         });
   }
+}
+
+class _CorporateAudit extends StatefulWidget {
+  const _CorporateAudit({required this.ru});
+  final bool ru;
+
+  @override
+  State<_CorporateAudit> createState() => _CorporateAuditState();
+}
+
+class _CorporateAuditState extends State<_CorporateAudit> {
+  int _offset = 0;
+  late Future<dynamic> _events = _load();
+
+  String t(String en, String ru) => widget.ru ? ru : en;
+
+  Future<dynamic> _load() =>
+      corporateSession.api('/v2/audit', query: {'offset': '$_offset'});
+
+  void _page(int delta) => setState(() {
+        _offset += delta;
+        _events = _load();
+      });
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        title: Text(t('Audit log', 'Журнал аудита')),
+        content: SizedBox(
+          width: 520,
+          height: 360,
+          child: FutureBuilder<dynamic>(
+            future: _events,
+            builder: (_, snapshot) {
+              if (snapshot.hasError) {
+                return Center(
+                    child: Text(t('Audit log unavailable.',
+                        'Журнал аудита недоступен.')));
+              }
+              if (snapshot.connectionState != ConnectionState.done) {
+                return const Center(child: CircularProgressIndicator());
+              }
+              final events = snapshot.data as List;
+              return Column(children: [
+                Expanded(
+                  child: events.isEmpty
+                      ? Center(child: Text(t('No entries.', 'Записей нет.')))
+                      : ListView(
+                          children: [
+                            for (final event in events)
+                              ListTile(
+                                title: Text([
+                                  if (event['actor_display_name'] != null)
+                                    event['actor_display_name'],
+                                  (event['actor'] as String)
+                                      .replaceFirst(RegExp(r'^ad:'), ''),
+                                ].join(' · ')),
+                                subtitle: Text(
+                                  '${formatYesDeskTime(event['recorded_at'], seconds: true)}\n'
+                                  '${event['action']} · ${event['outcome']}\n${event['target']}',
+                                ),
+                              ),
+                          ],
+                        ),
+                ),
+                Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                  IconButton(
+                    tooltip: t('Newer entries', 'Более новые записи'),
+                    onPressed: _offset == 0 ? null : () => _page(-100),
+                    icon: const Icon(Icons.chevron_left),
+                  ),
+                  IconButton(
+                    tooltip: t('Older entries', 'Более старые записи'),
+                    onPressed: events.length < 100 ? null : () => _page(100),
+                    icon: const Icon(Icons.chevron_right),
+                  ),
+                ]),
+              ]);
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(t('Close', 'Закрыть')),
+          ),
+        ],
+      );
 }

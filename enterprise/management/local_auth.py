@@ -22,6 +22,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 import psycopg
+from psycopg.rows import dict_row
 
 from ad_login import verify_ad
 import managed_ad
@@ -143,8 +144,16 @@ def consume_totp(db, user, code):
 
 
 def write_audit(db, username, action, target, outcome):
-    db.execute("INSERT INTO audit(actor,action,target,outcome) VALUES (%s,%s,%s,%s)",
-               (f"local:{username}", action, str(target), outcome))
+    db.execute(
+        """INSERT INTO audit(actor,action,target,outcome,actor_display_name,actor_sid)
+           SELECT CASE WHEN i.login IS NULL THEN 'local:' || input.username ELSE 'ad:' || i.login END,
+                  %s,%s,%s,CASE WHEN i.login IS NOT NULL THEN a.display_name END,
+                  CASE WHEN i.login IS NOT NULL THEN i.sid END
+           FROM (VALUES (%s::text)) input(username)
+           LEFT JOIN local_accounts a USING(username)
+           LEFT JOIN local_ad_identities i USING(username)""",
+        (action, str(target), outcome, username),
+    )
 
 
 def current_local(db, token, *, check_ad=True):
@@ -155,28 +164,31 @@ def current_local(db, token, *, check_ad=True):
     digest = token_hash(token)
     user = db.execute(
         """SELECT a.username,a.display_name,a.role,
-                  (SELECT m.sid FROM managed_ad_accounts ma
-                   JOIN local_ad_identities m USING(username)
-                   WHERE ma.username=a.username) AS managed_sid,
+                  i.sid AS directory_sid,i.login,
+                  EXISTS(SELECT 1 FROM managed_ad_accounts ma WHERE ma.username=a.username) AS managed,
                   floor(extract(epoch FROM t.expires_at))::bigint AS expires_at,
                   floor(extract(epoch FROM s.expires_at))::bigint AS session_expires_at,
                   EXISTS(SELECT 1 FROM local_ad_mfa_sessions m JOIN local_ad_identities i ON i.sid=m.sid
                          WHERE m.token_hash=s.token_hash AND i.username=a.username) AS ad_mfa
            FROM local_accounts a JOIN local_sessions s USING(username)
            JOIN local_sessions t USING(username)
+           LEFT JOIN local_ad_identities i USING(username)
            WHERE s.token_hash=%s AND t.token_hash=%s AND a.enabled
              AND LEAST(s.expires_at,t.expires_at) > clock_timestamp()""",
         (access[1] if access else digest, digest),
     ).fetchone()
     if user is None:
         raise HTTPException(401, "Invalid session")
-    managed_sid = user.pop("managed_sid")
-    if managed_sid:
+    directory_sid = user.pop("directory_sid")
+    managed = user.pop("managed")
+    if managed_ad.ad_only() and not (managed and directory_sid and user["login"] and user["role"] == "admin"):
+        raise HTTPException(401, "Active Directory sign-in required")
+    if managed:
         if not user["ad_mfa"]:
             raise HTTPException(401, "Invalid session")
         if check_ad:
             try:
-                allowed = managed_ad.operator_allowed(managed_sid)
+                allowed = managed_ad.operator_allowed(directory_sid)
             except managed_ad.DirectoryUnavailable as error:
                 raise HTTPException(503, "Directory authorization unavailable") from error
             if not allowed:
@@ -187,6 +199,7 @@ def current_local(db, token, *, check_ad=True):
         del user["session_expires_at"]
     if not user["ad_mfa"]:
         del user["ad_mfa"]
+    user["login"] = user["login"] or user["username"]
     return {**user, "organization": "YES Desk"}
 
 
@@ -285,6 +298,10 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
         return admin(current_local(db, cred.credentials))
 
+    def legacy_auth():
+        if managed_ad.ad_only():
+            raise HTTPException(410, "Active Directory sign-in required")
+
     def target_account(db, username):
         row = db.execute(
             "SELECT * FROM local_accounts WHERE username=%s FOR UPDATE", (username,),
@@ -321,7 +338,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         raise HTTPException(401, "Invalid credentials")
 
     def managed_ad_session(payload, identity, db):
-        sid, display_name = identity
+        sid, display_name, login = identity
         db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
         user = db.execute(
             """SELECT a.* FROM local_accounts a JOIN local_ad_identities i USING(username)
@@ -367,14 +384,19 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                 ).fetchone()
                 if not row:
                     return None
-                db.execute("INSERT INTO local_ad_identities VALUES (%s,%s)", (username, sid))
-            write_audit(db, username, "ad_totp_setup", sid, "confirmed")
+                db.execute("INSERT INTO local_ad_identities (username,sid) VALUES (%s,%s)", (username, sid))
+            confirmed = True
         else:
             if payload.setup or not consume_totp(
                 db, user, payload.code.get_secret_value() if payload.code else None,
             ):
                 return None
             username = user["username"]
+            confirmed = False
+        db.execute("UPDATE local_ad_identities SET login=%s WHERE username=%s", (login, username))
+        db.execute("UPDATE local_accounts SET display_name=%s WHERE username=%s", (display_name, username))
+        if confirmed:
+            write_audit(db, username, "ad_totp_setup", sid, "confirmed")
         managed = db.execute(
             """INSERT INTO managed_ad_accounts VALUES (%s) ON CONFLICT DO NOTHING RETURNING username""",
             (username,),
@@ -392,7 +414,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
             result = managed_ad_session(payload, identity, db) if identity else None
             if result:
                 return result
-        elif not payload.setup:
+        elif not managed_ad.ad_only() and not payload.setup:
             user = db.execute(
                 """SELECT a.*,m.sid FROM local_accounts a JOIN local_ad_identities m USING(username)
                    WHERE a.username=%s AND a.enabled AND a.role='admin'
@@ -407,11 +429,11 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         db.commit()
         raise HTTPException(401, "Invalid credentials")
 
-    @app.post("/v2/auth/login")
+    @app.post("/v2/auth/login", dependencies=[Depends(legacy_auth)])
     def login(payload: Login, db: Db):
         return password_login(payload, db, renewable=False)
 
-    @app.post("/v2/auth/session")
+    @app.post("/v2/auth/session", dependencies=[Depends(legacy_auth)])
     def login_session(payload: Login, db: Db):
         return password_login(payload, db, renewable=True)
 
@@ -458,7 +480,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
             write_audit(db, row["username"], "logout", row["username"], "allowed")
         return {"status": "ok"}
 
-    @app.put("/v2/auth/password")
+    @app.put("/v2/auth/password", dependencies=[Depends(legacy_auth)])
     def change_password(payload: PasswordChange, db: Db, cred: Cred,
                         user: Annotated[dict, Depends(account)]):
         if user.get("managed_ad"):
@@ -475,7 +497,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         write_audit(db, user["username"], "change_password", user["username"], "allowed")
         return {"status": "ok"}
 
-    @app.post("/v2/accounts", status_code=201)
+    @app.post("/v2/accounts", status_code=201, dependencies=[Depends(legacy_auth)])
     def create(payload: Account, db: Db, user: Annotated[dict, Depends(mutation_admin)]):
         try:
             encoded = hash_password(payload.password.get_secret_value())
@@ -491,7 +513,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         write_audit(db, user["username"], "create_account", payload.username, "allowed")
         return row
 
-    @app.put("/v2/accounts/{username}")
+    @app.put("/v2/accounts/{username}", dependencies=[Depends(legacy_auth)])
     def set_enabled(username: str, payload: AccountState, db: Db,
                     user: Annotated[dict, Depends(mutation_admin)]):
         target = target_account(db, username)
@@ -502,7 +524,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         write_audit(db, user["username"], "set_account_enabled", username, str(payload.enabled))
         return {"username": username}
 
-    @app.get("/v2/accounts")
+    @app.get("/v2/accounts", dependencies=[Depends(legacy_auth)])
     def accounts(db: Db, user: Annotated[dict, Depends(admin)],
                  q: Annotated[str, Query(max_length=100)] = "",
                  offset: Annotated[int, Query(ge=0)] = 0):
@@ -517,7 +539,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                ORDER BY username LIMIT 100 OFFSET %s""", (q, q, q, offset),
         ).fetchall()
 
-    @app.patch("/v2/accounts/{username}")
+    @app.patch("/v2/accounts/{username}", dependencies=[Depends(legacy_auth)])
     def edit(username: str, payload: AccountEdit, db: Db,
              user: Annotated[dict, Depends(mutation_admin)]):
         row = target_account(db, username)
@@ -529,14 +551,14 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         write_audit(db, user["username"], "edit_account", username, f"role:{payload.role}")
         return {"username": username}
 
-    @app.post("/v2/accounts/{username}/revoke-sessions")
+    @app.post("/v2/accounts/{username}/revoke-sessions", dependencies=[Depends(legacy_auth)])
     def revoke_sessions(username: str, db: Db, user: Annotated[dict, Depends(mutation_admin)]):
         target_account(db, username)
         db.execute("DELETE FROM local_sessions WHERE username=%s", (username,))
         write_audit(db, user["username"], "revoke_sessions", username, "allowed")
         return {"username": username}
 
-    @app.post("/v2/accounts/{username}/request-mfa-reset")
+    @app.post("/v2/accounts/{username}/request-mfa-reset", dependencies=[Depends(legacy_auth)])
     def request_mfa_reset(username: str, payload: AdminProof, db: Db, cred: Cred,
                           user: Annotated[dict, Depends(admin)]):
         limit_attempt(db, user["username"])
@@ -568,9 +590,16 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         if not row:
             raise HTTPException(404, "Device unavailable")
         db.execute("DELETE FROM corporate_access_policy WHERE device_id=%s", (device_id,))
-        db.execute("UPDATE windows_sessions SET current=false WHERE device_id=%s AND current", (device_id,))
         write_audit(db, user["username"], "revoke_agent", device_id, "allowed")
         return {"id": device_id}
+
+    @app.get("/v2/audit")
+    def audit_history(db: Db, user: Annotated[dict, Depends(admin)],
+                      offset: Annotated[int, Query(ge=0)] = 0):
+        return db.execute(
+            """SELECT actor,actor_display_name,action,target,outcome,recorded_at
+               FROM audit ORDER BY recorded_at DESC,id DESC LIMIT 100 OFFSET %s""", (offset,),
+        ).fetchall()
 
     @app.get("/v2/devices")
     def devices(db: Db, user: Annotated[dict, Depends(admin)], q: str = "",
@@ -581,7 +610,8 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
             """SELECT d.id,d.hostname,d.dns_name,d.yesdesk_id,d.metadata,d.last_heartbeat,
                       d.agent_hash IS NOT NULL AS agent_registered,
                       (SELECT w.username FROM windows_sessions w WHERE w.device_id=d.id
-                         AND w.current AND w.state='active' AND d.agent_hash IS NOT NULL
+                         AND w.current AND w.state='active' AND d.windows_inventory_known IS DISTINCT FROM false
+                         AND d.agent_hash IS NOT NULL
                          AND d.last_heartbeat > now()-interval '2 minutes'
                        ORDER BY w.logon_at DESC,w.session_id LIMIT 1) AS windows_user,
                       d.agent_hash IS NOT NULL AND
@@ -634,28 +664,53 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                      d.agent_hash IS NOT NULL AND
                          COALESCE(d.last_heartbeat > now()-interval '2 minutes', false) AS online,
                      COALESCE(p.favorite,false) AS favorite, COALESCE(p.group_name,'') AS group_name,
-                     person.names[1] AS windows_user, COALESCE(person.names,'{}') AS windows_users,
-                     COALESCE(person.matches,false) AS active_user_match
+                     COALESCE(person.names[1],last_person.name) AS windows_user,
+                     COALESCE(person.names,'{}') AS windows_users,
+                     COALESCE(person.matches,false) AS active_user_match,
+                     CASE
+                       WHEN d.agent_hash IS NOT NULL AND COALESCE(d.last_heartbeat > now()-interval '2 minutes',false)
+                         THEN CASE WHEN d.windows_inventory_known IS DISTINCT FROM true THEN 'unknown'
+                                   WHEN person.states[1] IS NOT NULL THEN person.states[1]
+                                   WHEN last_person.name IS NOT NULL THEN 'last' ELSE 'unknown' END
+                       WHEN d.agent_hash IS NOT NULL THEN 'offline'
+                       ELSE 'unknown'
+                     END AS windows_user_state,
+                     COALESCE(person.active_rdp,false) AS active_rdp
                   FROM a FULL OUTER JOIN d
                     ON (CASE WHEN a.candidates=1 THEN lower(NULLIF(rtrim(a.dns_name,'.'),'')) END)
                        = (CASE WHEN d.candidates=1 THEN lower(NULLIF(rtrim(d.dns_name,'.'),'')) END)
                   CROSS JOIN search
                   LEFT JOIN local_device_preferences p ON p.device_id=d.id AND p.username=%(username)s
                   LEFT JOIN LATERAL (
-                     SELECT array_agg(name ORDER BY matches DESC,console DESC,logon_at DESC,session_id,user_sid) AS names,
-                            bool_or(matches) AS matches
+                     SELECT array_agg(name ORDER BY priority,logon_at DESC,session_id,user_sid) AS names,
+                            array_agg(label ORDER BY priority,logon_at DESC,session_id,user_sid) AS states,
+                            bool_or(matches) AS matches,bool_or(label='rdp') AS active_rdp
                      FROM (
                        SELECT COALESCE(u.display_name,w.username) AS name,
-                              w.transport='console' AS console,w.logon_at,w.session_id,w.user_sid,
+                              w.logon_at,w.session_id,w.user_sid,
+                              CASE WHEN w.state='locked' THEN 'locked'
+                                   WHEN w.transport='rdp' THEN 'rdp'
+                                   WHEN w.transport='console' THEN 'active' ELSE 'unknown' END AS label,
+                              CASE WHEN w.state='active' AND w.transport='rdp' THEN 0
+                                   WHEN w.state='active' THEN 1 ELSE 2 END AS priority,
                               %(q)s<>'' AND NOT EXISTS (
                                 SELECT 1 FROM unnest(search.terms) AS term
-                                WHERE strpos(lower(COALESCE(u.display_name,w.username)),term)=0
+                                WHERE strpos(lower(concat_ws(' ',u.display_name,w.username)),term)=0
                               ) AS matches
                        FROM windows_sessions w LEFT JOIN ad_catalog_users u ON u.sid=w.user_sid
-                       WHERE w.device_id=d.id AND w.current AND w.state='active'
+                       WHERE w.device_id=d.id AND w.current AND w.state IN ('active','locked')
+                         AND d.windows_inventory_known IS DISTINCT FROM false
                          AND d.agent_hash IS NOT NULL AND d.last_heartbeat > now()-interval '2 minutes'
                      ) active
                   ) person ON true
+                  LEFT JOIN LATERAL (
+                     SELECT COALESCE(u.display_name,w.username) AS name
+                     FROM windows_sessions w LEFT JOIN ad_catalog_users u ON u.sid=w.user_sid
+                     WHERE w.device_id=d.id
+                     ORDER BY w.last_active_at DESC NULLS LAST,w.last_seen DESC,
+                              w.logon_at DESC,w.session_id,w.user_sid
+                     LIMIT 1
+                  ) last_person ON true
                )
                SELECT * FROM projected
                WHERE (NOT %(favorites)s OR favorite)
@@ -665,7 +720,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                        WHEN 'offline' THEN agent_registered AND NOT online
                        WHEN 'no_agent' THEN NOT agent_registered ELSE true END
                  AND (%(q)s='' OR active_user_match OR strpos(lower(concat_ws(' ',hostname,dns_name,hotel,
-                      array_to_string(windows_users,' '),yesdesk_id,metadata->'addresses',
+                      windows_user,array_to_string(windows_users,' '),yesdesk_id,metadata->'addresses',
                       array_to_string(ou_path,' '))),lower(%(q)s))>0)
                ORDER BY active_user_match DESC, CASE WHEN %(sort)s='heartbeat' THEN last_heartbeat END DESC NULLS LAST,
                         lower(hostname),device_id,ad_id LIMIT 101 OFFSET %(offset)s""",
@@ -713,24 +768,31 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
     @app.get("/v2/devices/{device_id}/history")
     def history(device_id: UUID, db: Db, user: Annotated[dict, Depends(admin)]):
         write_audit(db, user["username"], "read_device_history", device_id, "allowed")
-        native = db.execute(
-            """SELECT w.user_sid AS employee_sid,COALESCE(u.display_name,w.username) AS username,
-                      w.state AS kind,w.transport,
-                      w.logon_at AS observed_at,w.last_seen AS received_at,
-                      w.current AND d.last_heartbeat > now()-interval '2 minutes' AS current
-               FROM windows_sessions w JOIN devices d ON d.id=w.device_id
-               LEFT JOIN ad_catalog_users u ON u.sid=w.user_sid
-               WHERE d.id=%s AND d.enabled AND d.agent_hash IS NOT NULL
-               ORDER BY w.logon_at DESC,w.session_id LIMIT 100""", (device_id,),
-        ).fetchall()
-        if native:
-            return native
         return db.execute(
-            """SELECT s.employee_sid,e.username,s.kind,s.transport,s.observed_at,s.received_at
-               FROM session_events s JOIN employees e ON e.sid=s.employee_sid
+            """SELECT * FROM (
+                 SELECT w.user_sid AS employee_sid,w.username,COALESCE(u.display_name,w.username) AS display_name,
+                        CASE WHEN w.ended_at IS NOT NULL OR w.absent_at IS NOT NULL THEN 'ended'
+                             WHEN NOT w.current OR NOT COALESCE(d.windows_inventory_known,false)
+                                  OR d.agent_hash IS NULL OR d.last_heartbeat IS NULL
+                                  OR d.last_heartbeat <= now()-interval '2 minutes' THEN 'unknown'
+                             ELSE w.state END AS kind,
+                        w.transport,w.logon_at AS observed_at,w.last_seen AS received_at,
+                        w.logon_at AS started_at,w.ended_at,
+                        w.current AND COALESCE(d.windows_inventory_known,false)
+                          AND d.agent_hash IS NOT NULL
+                          AND COALESCE(d.last_heartbeat > now()-interval '2 minutes',false) AS current
+                 FROM windows_sessions w JOIN devices d ON d.id=w.device_id
+                 LEFT JOIN ad_catalog_users u ON u.sid=w.user_sid
+                 WHERE d.id=%(device)s AND d.enabled
+                 UNION ALL
+                 SELECT s.employee_sid,e.username,e.display_name,s.kind,s.transport,s.observed_at,s.received_at,
+                        NULL,NULL,false
+                 FROM session_events s JOIN employees e ON e.sid=s.employee_sid
                  JOIN devices d ON d.id=s.device_id
-               WHERE d.id=%s AND d.enabled AND d.agent_hash IS NOT NULL
-               ORDER BY s.observed_at DESC,s.event_id LIMIT 100""", (device_id,),
+                 WHERE d.id=%(device)s AND d.enabled
+               ) history
+               ORDER BY observed_at DESC,received_at DESC,employee_sid LIMIT 100""",
+            {"device": device_id},
         ).fetchall()
 
     @app.put("/v2/devices/{device_id}/preferences")
@@ -846,7 +908,7 @@ def cli():
     import re
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=["bootstrap", "reset-mfa", "grant-device", "revoke-device"])
+    parser.add_argument("operation", choices=["bootstrap", "reset-mfa", "reset-ad-mfa", "grant-device", "revoke-device"])
     parser.add_argument("username")
     parser.add_argument("--device-id", type=UUID)
     args = parser.parse_args()
@@ -854,6 +916,24 @@ def cli():
         parser.error("An interactive private terminal is required")
     if not re.fullmatch(USERNAME, args.username):
         parser.error("Invalid username")
+    if managed_ad.ad_only() and args.operation in ("bootstrap", "reset-mfa"):
+        parser.error("Local password authentication is disabled")
+    if args.operation == "reset-ad-mfa":
+        with psycopg.connect(database_url(), row_factory=dict_row) as db:
+            db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
+            matches = db.execute(
+                """SELECT i.username,i.sid FROM local_ad_identities i
+                   JOIN managed_ad_accounts m USING(username) JOIN local_accounts a USING(username)
+                   WHERE i.login=%s AND a.enabled AND a.role='admin'""", (args.username,),
+            ).fetchall()
+            if len(matches) != 1 or not managed_ad.operator_allowed(matches[0]["sid"]):
+                parser.error("An unambiguous enabled administrator in Active Directory is required")
+            username = matches[0]["username"]
+            db.execute("UPDATE local_accounts SET totp_secret=NULL,totp_step=-1,"
+                       "mfa_reset_requested_at=clock_timestamp() WHERE username=%s", (username,))
+            db.execute("DELETE FROM local_sessions WHERE username=%s", (username,))
+            write_audit(db, "server-cli", args.operation, args.username, "allowed")
+        return
     if args.operation in ("grant-device", "revoke-device"):
         if not args.device_id:
             parser.error("--device-id is required")

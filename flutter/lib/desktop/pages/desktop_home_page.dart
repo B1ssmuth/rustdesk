@@ -15,6 +15,7 @@ import 'package:flutter_hbb/plugin/ui_manager.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/corporate_account.dart';
+import 'package:flutter_hbb/yesdesk/identity.dart';
 import 'package:flutter_hbb/yesdesk/theme.dart';
 import 'package:flutter_hbb/yesdesk/widgets.dart';
 import 'package:get/get.dart';
@@ -79,6 +80,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                           child: OnlineStatusWidget(),
                         ),
                       ],
+                      _attribution(context),
                     ],
                   ),
           ),
@@ -86,6 +88,14 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       }),
     );
   }
+
+  Widget _attribution(BuildContext context) => Padding(
+        padding: const EdgeInsets.symmetric(
+            horizontal: YesDeskSpace.sm, vertical: YesDeskSpace.xs),
+        child: Text(YesDeskIdentity.footer,
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.labelSmall),
+      );
 
   Widget _buildSupport(bool incomingOnly, bool outgoingOnly) {
     final content = Builder(builder: (context) {
@@ -120,6 +130,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           if (incomingOnly) ...[
             const Divider(height: 1),
             const OnlineStatusWidget(),
+            _attribution(context),
           ],
         ],
       );

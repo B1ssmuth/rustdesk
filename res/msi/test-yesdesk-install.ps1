@@ -47,7 +47,7 @@ Assert-YesDeskMsi $msiFile $version
 Assert-YesDesk (Test-Path -LiteralPath $msiFile) 'MSI artifact is missing.'
 Assert-YesDesk ($portable.ProductName -eq 'YES Desk') 'Portable EXE product name is incorrect.'
 Assert-YesDesk ((Get-YesDeskMsiProperty 'ProductName') -eq 'YES Desk') 'MSI product name is incorrect.'
-Assert-YesDesk ((Get-YesDeskMsiProperty 'Manufacturer') -eq 'YES Apart') 'MSI manufacturer is incorrect.'
+Assert-YesDesk ((Get-YesDeskMsiProperty 'Manufacturer') -eq 'YES iTech') 'MSI manufacturer is incorrect.'
 Assert-YesDesk ((Get-YesDeskMsiProperty 'UpgradeCode') -eq '{1A8AC87B-B936-5AA9-AE11-219B6D3A8B59}') 'MSI UpgradeCode is incorrect.'
 $previousCode = $null
 if ($PreviousMsi) {

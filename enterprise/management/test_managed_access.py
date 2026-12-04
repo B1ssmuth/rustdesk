@@ -272,12 +272,16 @@ class ManagedAccessTests(unittest.TestCase):
 
         with patch.dict(os.environ, AD_SETTINGS), patch.object(
             managed_ad, "authenticate_operator",
-            side_effect=lambda name, pw: (OPERATOR_SID, "Domain fixture") if name == "fixture" and pw == "pw" else None,
+            side_effect=lambda name, pw: (OPERATOR_SID, "Domain fixture", "fixture") if name == "fixture" and pw == "pw" else None,
         ), patch.object(managed_ad, "operator_allowed", return_value=True) as member, patch.object(
             managed_ad, "computer_scope", return_value=(ad_id, True),
         ) as computer, patch("managed_enrollment.authenticate") as kerberos:
             cli = TestClient(create_app(None, None, None, {}, enrolled_agents=True,
                                         corporate_signer=signer, unattended=True, machine_acceptor=Mock()))
+            with patch.dict(os.environ, {"YESDESK_AD_ONLY": "1"}):
+                for route in ("/v2/auth/login", "/v2/auth/session", "/v2/accounts"):
+                    denied = cli.post(route, json={"username": "fixture", "password": "pw"})
+                    self.assertEqual(denied.status_code, 410, denied.text)
             envelope = dict(ticket="dGlja2V0", sealed="c2VhbGVk")
             # Bare directory attributes and transport keys never create a verified lease.
             self.assertEqual(cli.post("/v2/agents/auto-enroll", json=payload.model_dump(mode="json")).status_code, 403)
@@ -329,6 +333,8 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertEqual(cli.post(path + "/connection?mode=unattended", headers=auth).status_code, 200)
 
             def proof(purpose, nonce, grant=None, *, timestamp=None, signing_key=endpoint):
+                self.assertEqual(operator["profile"]["login"], "fixture")
+                self.assertEqual(operator["profile"]["display_name"], "Domain fixture")
                 body = dict(operator=operator["profile"]["username"], mode="unattended",
                             connection_id=nonce, handshake=nonce.hex + uuid4().hex,
                             timestamp=int(time.time()) if timestamp is None else timestamp, signature="0" * 128)

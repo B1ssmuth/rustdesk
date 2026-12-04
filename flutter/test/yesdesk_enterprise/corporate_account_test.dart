@@ -22,17 +22,19 @@ void main() {
     final session = CorporateSession(
       managementUrl: 'https://management.example.test',
       request: (uri, method, bearer, body) async {
-        expect(uri.path, '/v2/auth/session');
+        expect(uri.path, '/v2/auth/ad/session');
         expect(method, 'POST');
         expect(bearer, isNull);
         sentCredentials = body;
         return {
           'token': 'access-token',
           'profile': {
-            'username': 'support',
-            'display_name': 'Support Operator',
+            'username': 'i.bogdanov',
+            'display_name': 'Илья Богданов',
             'organization': 'YES Desk',
-            'role': 'support',
+            'role': 'admin',
+            'managed_ad': true,
+            'ad_mfa': true,
             'expires_at': DateTime.now()
                     .add(const Duration(minutes: 15))
                     .millisecondsSinceEpoch ~/
@@ -63,7 +65,8 @@ void main() {
     expect(find.text('483920'), findsNothing);
     final adminPassword = find.widgetWithText(TextField, 'Password');
     expect(tester.widget<TextField>(adminPassword).obscureText, isTrue);
-    await tester.enterText(find.widgetWithText(TextField, 'Login'), 'support');
+    await tester.enterText(
+        find.widgetWithText(TextField, 'Login'), 'i.bogdanov');
     await tester.enterText(adminPassword, 'test-password');
     await tester.enterText(
         find.widgetWithText(TextField, 'TOTP code'), '123456');
@@ -71,11 +74,12 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(sentCredentials, {
-      'username': 'support',
+      'username': 'i.bogdanov',
       'password': 'test-password',
       'code': '123456',
     });
-    expect(find.text('Support Operator • support'), findsOneWidget);
+    expect(find.text('Илья Богданов'), findsOneWidget);
+    expect(find.text('i.bogdanov'), findsOneWidget);
     expect(find.text('483920'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
     session.dispose();

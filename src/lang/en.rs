@@ -9,6 +9,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Source code", "Source code"),
         ("Open Source Licenses", "Open source licenses"),
         ("Activation details", "Activation details"),
+        ("Company", "Company"),
+        ("Developer", "Developer"),
         ("yesdesk_upstream_notice", "YES Desk is based on RustDesk, copyright © Purslane Ltd. and contributors. The software is provided under the AGPL-3.0 license."),
         ("yesdesk_install_license_tip", "Review the license and upstream notices before installing."),
         ("Device table", "Device table"),

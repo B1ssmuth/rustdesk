@@ -1,6 +1,6 @@
 [package]
 name = "rustdesk-portable-packer"
-version = "1.4.7"
+version = "4.4.1"
 edition = "2021"
 description = "YES Desk portable launcher"
 
@@ -26,8 +26,8 @@ windows = { version = "0.61", features = [
 native-windows-gui = {version = "1.0", default-features = false, features = ["animation-timer", "image-decoder"]}
 
 [package.metadata.winres]
-LegalCopyright = "Copyright © 2025 Purslane Ltd. All rights reserved."
-CompanyName = "YES Apart"
+LegalCopyright = "© 2026 YES iTech. RustDesk © Purslane Ltd. and contributors (AGPL-3.0)."
+CompanyName = "YES iTech"
 ProductName = "YES Desk"
 OriginalFilename = "YES_Desk.exe"
 FileDescription = "YES Desk IT Workspace (Portable)"

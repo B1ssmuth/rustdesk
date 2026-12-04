@@ -89,11 +89,11 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "YES Apart" "\0"
+            VALUE "CompanyName", "YES iTech" "\0"
             VALUE "FileDescription", "YES Desk IT Workspace" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "rustdesk" "\0"
-            VALUE "LegalCopyright", "Copyright (c) YES Apart, Purslane Ltd. and contributors. AGPL-3.0." "\0"
+            VALUE "LegalCopyright", "Copyright (c) 2026 YES iTech. RustDesk (c) Purslane Ltd. and contributors. AGPL-3.0." "\0"
             VALUE "OriginalFilename", "YES_Desk.exe" "\0"
             VALUE "ProductName", "YES Desk" "\0"
             VALUE "Comments", "YES Desk IT Workspace" "\0"

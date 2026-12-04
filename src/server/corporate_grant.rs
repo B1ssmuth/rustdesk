@@ -318,6 +318,7 @@ fn redemption_client() -> reqwest::ClientBuilder {
         .timeout(Duration::from_secs(5))
 }
 
+#[cfg(test)]
 async fn redeem_json(
     client: &reqwest::Client,
     url: reqwest::Url,
@@ -329,7 +330,11 @@ async fn redeem_json(
         .send()
         .await
         .map_err(|_| CorporateDenial::EndpointRedemptionUnavailable)?;
-    match response.status().as_u16() {
+    redemption_status(response.status())
+}
+
+fn redemption_status(status: reqwest::StatusCode) -> Result<(), CorporateDenial> {
+    match status.as_u16() {
         204 => Ok(()),
         403 | 409 => Err(CorporateDenial::EndpointRedemptionDenied),
         _ => Err(CorporateDenial::EndpointRedemptionUnavailable),
@@ -350,6 +355,19 @@ pub(super) async fn redeem(
     {
         return Err(GrantContextMismatch);
     }
+    let active = ActiveGrant {
+        device: trust.device,
+        yesdesk_id: trust.yesdesk_id,
+        operator: claims.sub.clone(),
+        mode: claims.mode,
+        grant: grant.to_owned(),
+        management_key: trust.management_key,
+        api,
+        client: redemption_client()
+            .build()
+            .map_err(|_| EndpointRedemptionUnavailable)?,
+    };
+    let operator_name = active.operator_name(transport).await?;
     #[cfg(windows)]
     let console = if claims.mode == Mode::Consent {
         let remaining = claims
@@ -360,7 +378,7 @@ pub(super) async fn redeem(
         if remaining == 0 {
             return Err(LocalConsentUnavailable);
         }
-        let operator = claims.sub.clone();
+        let operator = operator_name.clone();
         let answer = hbb_common::tokio::task::spawn_blocking(move || {
             crate::platform::request_corporate_console_consent(&operator, remaining as u32)
         })
@@ -385,18 +403,6 @@ pub(super) async fn redeem(
     {
         return Err(LocalConsentUnavailable);
     }
-    let active = ActiveGrant {
-        device: trust.device,
-        yesdesk_id: trust.yesdesk_id,
-        operator: claims.sub.clone(),
-        mode: claims.mode,
-        grant: grant.to_owned(),
-        management_key: trust.management_key,
-        api,
-        client: redemption_client()
-            .build()
-            .map_err(|_| EndpointRedemptionUnavailable)?,
-    };
     active.check(transport, "redeem").await?;
     let (trust, _) = load_endpoint()?;
     check_grant(grant, transport, &trust, epoch()?)?;
@@ -411,7 +417,7 @@ pub(super) async fn redeem(
         return Err(InvalidGrant);
     }
     Ok(Admission {
-        operator: claims.sub,
+        operator: operator_name,
         grant_id: claims.jti,
         managed: claims.managed == Some(true),
         #[cfg(windows)]
@@ -437,6 +443,58 @@ impl ActiveGrant {
         transport: &Transport,
         purpose: &str,
     ) -> Result<(), CorporateDenial> {
+        use CorporateDenial::*;
+        let request = self.request(transport, purpose)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|_| EndpointRedemptionUnavailable)?;
+        redemption_status(response.status())
+    }
+
+    async fn operator_name(&self, transport: &Transport) -> Result<String, CorporateDenial> {
+        use CorporateDenial::*;
+        #[derive(Deserialize)]
+        struct Identity {
+            login: String,
+            display_name: String,
+        }
+
+        let response = self
+            .request(transport, "identity")?
+            .send()
+            .await
+            .map_err(|_| EndpointRedemptionUnavailable)?;
+        match response.status().as_u16() {
+            200 => {
+                let identity: Identity = response
+                    .json()
+                    .await
+                    .map_err(|_| EndpointRedemptionUnavailable)?;
+                let valid = valid_operator(&identity.login)
+                    && (1..=128).contains(&identity.display_name.chars().count())
+                    && !identity.display_name.chars().any(char::is_control);
+                if !valid {
+                    return Err(EndpointRedemptionUnavailable);
+                }
+                Ok(if identity.login == identity.display_name {
+                    identity.login
+                } else {
+                    format!("{} · {}", identity.display_name, identity.login)
+                })
+            }
+            // The previous Management API has no identity lookup.
+            404 | 405 => Ok(self.operator.clone()),
+            403 | 409 => Err(EndpointRedemptionDenied),
+            _ => Err(EndpointRedemptionUnavailable),
+        }
+    }
+
+    fn request(
+        &self,
+        transport: &Transport,
+        purpose: &str,
+    ) -> Result<reqwest::RequestBuilder, CorporateDenial> {
         use CorporateDenial::*;
         let (trust, mut api) = load_endpoint()?;
         if trust.device != self.device
@@ -471,15 +529,10 @@ impl ActiveGrant {
             purpose,
             Some(&self.grant),
         )?;
-        redeem_json(
-            &self.client,
-            api,
-            &Redemption {
-                proof,
-                grant: &self.grant,
-            },
-        )
-        .await
+        Ok(self.client.post(api).json(&Redemption {
+            proof,
+            grant: &self.grant,
+        }))
     }
 }
 

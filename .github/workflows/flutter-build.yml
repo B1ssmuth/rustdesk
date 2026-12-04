@@ -7,12 +7,20 @@ on:
         description: Publish a release from master or a matching tag
         type: boolean
         default: false
+      windows-x64-only:
+        description: Build only the YES Desk Windows x64 packages
+        type: boolean
+        default: true
       upload-tag:
         type: string
         default: "nightly"
   workflow_call:
     inputs:
       upload-artifact:
+        type: boolean
+        default: true
+      windows-x64-only:
+        description: Build only the YES Desk Windows x64 packages
         type: boolean
         default: true
       upload-tag:
@@ -34,27 +42,51 @@ env:
   VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
   VCPKG_COMMIT_ID: "120deac3062162151622ca4860575a33844ba10b"
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836"
-  VERSION: "1.4.7"
+  VERSION: "4.4.1"
   NDK_VERSION: "r28c"
 
 jobs:
   generate-bridge:
     uses: ./.github/workflows/bridge.yml
 
-  build-RustDeskTempTopMostWindow:
-    uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
-    with:
-      upload-artifact: ${{ inputs.upload-artifact }}
-      target: windows-2022
-      configuration: Release
-      platform: x64
-      target_version: Windows10
-    strategy:
-      fail-fast: false
+  windows-agent:
+    name: YES Desk Agent MSI x64
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build and verify the standalone YES Desk Agent MSI
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $agent = Join-Path $env:RUNNER_TEMP 'yesdesk-agent-publish'
+          $packages = Join-Path $env:RUNNER_TEMP 'yesdesk-agent-msi'
+          dotnet publish ./enterprise/agent/WindowsAgent/WindowsAgent.csproj -c Release -o $agent
+          dotnet build ./enterprise/agent/msi/Agent.wixproj -c Release -o $packages "-p:AgentOutput=$agent"
+          . ./scripts/windows-build-verify.ps1
+          $msi = Join-Path $packages 'YESDesk-Agent-x64.msi'
+          Assert-YesDeskAgentMsi $msi '${{ env.VERSION }}'
+          "{0}  {1}" -f (Get-FileHash $msi).Hash.ToLowerInvariant(), (Split-Path $msi -Leaf) |
+            Set-Content -Encoding ascii (Join-Path $packages 'SHA256SUMS.txt')
+
+      - name: Upload YES Desk Agent MSI
+        uses: actions/upload-artifact@v4
+        with:
+          name: YESDesk-Agent-x64
+          path: |
+            ${{ runner.temp }}/yesdesk-agent-msi/YESDesk-Agent-x64.msi
+            ${{ runner.temp }}/yesdesk-agent-msi/SHA256SUMS.txt
+          if-no-files-found: error
 
   build-for-windows-flutter:
     name: ${{ matrix.job.target }}
-    needs: [build-RustDeskTempTopMostWindow, generate-bridge]
+    needs: generate-bridge
     runs-on: ${{ matrix.job.os }}
     strategy:
       fail-fast: false
@@ -78,31 +110,10 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
-
-      - name: Build and verify the standalone YES Desk Agent MSI
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $agent = Join-Path $env:RUNNER_TEMP 'yesdesk-agent-publish'
-          $packages = Join-Path $env:RUNNER_TEMP 'yesdesk-agent-msi'
-          dotnet publish ./enterprise/agent/WindowsAgent/WindowsAgent.csproj -c Release -o $agent
-          dotnet build ./enterprise/agent/msi/Agent.wixproj -c Release -o $packages "-p:AgentOutput=$agent"
-          . ./scripts/windows-build-verify.ps1
-          Assert-YesDeskAgentMsi (Join-Path $packages 'YESDesk-Agent-x64.msi')
-
-      - name: Upload YES Desk Agent MSI
-        uses: actions/upload-artifact@v4
-        with:
-          name: YESDesk-Agent-x64
-          path: ${{ runner.temp }}/yesdesk-agent-msi/YESDesk-Agent-x64.msi
-          if-no-files-found: error
+          persist-credentials: false
 
       - name: Restore bridge files
-        uses: actions/download-artifact@master
+        uses: actions/download-artifact@v4
         with:
           name: bridge-artifact
           path: ./
@@ -168,12 +179,20 @@ jobs:
           Expand-Archive usbmmidd_v2.zip -DestinationPath .
           mv -Force .\usbmmidd_v2 ./rustdesk
 
-      - name: Test YES Desk directory and incoming confirmation layout
+      - name: Test Rust corporate grant handling
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.job.vcpkg-triplet }}
+        run: cargo test --locked --release --lib --features flutter,hwcodec,vram server::corporate_grant::tests
+
+      - name: Test YES Desk corporate workspace and connection layout
         working-directory: flutter
         run: >-
           flutter test --no-pub
-          test/yesdesk_enterprise/managed_workspace_tree_test.dart
-          test/yesdesk_enterprise/incoming_connection_layout_test.dart
+          test/yesdesk_enterprise
+          test/yesdesk_connections
+          test/yesdesk_rdp
+          test/yesdesk_ssh
+          test/yesdesk_sftp
 
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@v2
@@ -181,6 +200,7 @@ jobs:
       - name: Build msi
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           pushd ./res/msi
           python preprocess.py --yesdesk -d ../../rustdesk --product-url 'https://github.com/B1ssmuth/rustdesk' --support-url 'https://github.com/B1ssmuth/rustdesk/issues'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -219,11 +239,22 @@ jobs:
             -Msi "./SignOutput/YES_Desk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi" `
             -PortableExe "./SignOutput/YES_Desk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe"
 
+      - name: Check client MSI metadata and write checksums
+        shell: pwsh
+        run: |
+          . ./scripts/windows-build-verify.ps1
+          Assert-YesDeskMsi "./SignOutput/YES_Desk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi" '${{ env.VERSION }}'
+          Get-ChildItem ./SignOutput/YES_Desk-* -File | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName).Hash.ToLowerInvariant(), $_.Name
+          } | Set-Content -Encoding ascii ./SignOutput/SHA256SUMS.txt
+
       - name: Upload final binaries
         uses: actions/upload-artifact@v4
         with:
           name: YES_Desk-Flutter-x64
-          path: SignOutput/YES_Desk-*
+          path: |
+            SignOutput/YES_Desk-*
+            SignOutput/SHA256SUMS.txt
           if-no-files-found: error
 
       - name: Publish Release
@@ -240,6 +271,7 @@ jobs:
             ./SignOutput/YES_Desk-*.exe
 
   build-for-windows-sciter:
+    if: ${{ !inputs.windows-x64-only }}
     name: ${{ matrix.job.target }} (${{ matrix.job.os }})
     runs-on: ${{ matrix.job.os }}
     strategy:
@@ -257,6 +289,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Install LLVM and Clang
         uses: rustdesk-org/install-llvm-action-32bit@master

@@ -135,13 +135,19 @@ def session_entitlement(db, username, device_id, session_hash, agent_hash, mode,
              AND a.enabled AND s.expires_at>clock_timestamp()
              AND d.enabled AND d.windows_enrollment AND d.agent_hash=%(agent)s
              AND d.last_heartbeat>clock_timestamp()-interval '2 minutes'
-             AND CASE WHEN %(mode)s='consent' THEN a.role IN ('admin','support') AND COALESCE(p.attended,true)
+             AND CASE WHEN %(mode)s='consent' THEN COALESCE(p.attended,true) AND
+                     CASE WHEN %(ad_only)s THEN a.role='admin' AND %(verified_ad)s AND EXISTS (
+                       SELECT 1 FROM managed_ad_accounts ma JOIN local_ad_identities i USING(username)
+                       JOIN local_ad_mfa_sessions m ON m.sid=i.sid
+                       WHERE i.username=a.username AND m.token_hash=s.token_hash AND i.login IS NOT NULL
+                     ) ELSE a.role IN ('admin','support') END
                  ELSE a.role='admin' AND p.unattended_until>clock_timestamp() AND EXISTS (
                    SELECT 1 FROM local_ad_mfa_sessions m JOIN local_ad_identities i ON i.sid=m.sid
                    WHERE m.token_hash=s.token_hash AND i.username=a.username
                  ) END
            FOR SHARE OF a,s,g,d""",
-        dict(username=username, device=device_id, session=session_hash, agent=agent_hash, mode=mode),
+        dict(username=username, device=device_id, session=session_hash, agent=agent_hash, mode=mode,
+             ad_only=managed_ad.ad_only(), verified_ad=verified_ad),
     ).fetchone()
 
 
@@ -248,8 +254,9 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         # Verify the bound endpoint before triggering a directory lookup.
         digest = token_hash(proof.grant)
         verified_ad = False
-        if proof.mode == "unattended" and managed_ad.rollout() != "off":
-            if claims.get("managed") is not True:
+        managed_unattended = proof.mode == "unattended" and managed_ad.rollout() != "off"
+        if managed_ad.ad_only() or managed_unattended:
+            if managed_unattended and claims.get("managed") is not True:
                 deny(db, claims["sub"], action, grant_id, "managed_grant_required")
             enrolled = endpoint_key(db, device_id, lock=False)
             error = endpoint_proof_error(enrolled, purpose, device_id, proof, digest, claims)
@@ -259,7 +266,8 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
                 """SELECT i.sid FROM corporate_session_grants g
                    JOIN managed_ad_accounts a USING(username) JOIN local_ad_identities i USING(username)
                    JOIN local_ad_mfa_sessions m ON m.token_hash=g.session_hash AND m.sid=i.sid
-                   WHERE g.id=%s AND g.token_hash=%s AND g.revoked_at IS NULL""", (grant_id, digest),
+                   WHERE g.id=%s AND g.token_hash=%s AND g.revoked_at IS NULL
+                     AND (NOT %s OR i.login IS NOT NULL)""", (grant_id, digest, managed_ad.ad_only()),
             ).fetchone()
             if not anchor:
                 deny(db, claims["sub"], action, grant_id, "entitlement_revoked")
@@ -288,6 +296,15 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         if not rights or (proof.mode == "unattended" and claims.get("yesdesk_id") != rights["yesdesk_id"]):
             deny(db, claims["sub"], action, grant_id, "entitlement_revoked")
         return claims, grant_id
+
+    @app.post("/v2/devices/{device_id}/session-grants/identity")
+    def identity(device_id: UUID, proof: Redemption, db: Db):
+        claims, _ = validate(device_id, proof, db, "identity")
+        return db.execute(
+            """SELECT COALESCE(i.login,a.username) AS login,a.display_name
+               FROM local_accounts a LEFT JOIN local_ad_identities i USING(username)
+               WHERE a.username=%s""", (claims["sub"],),
+        ).fetchone()
 
     @app.post("/v2/devices/{device_id}/session-grants/redeem", status_code=204, response_class=Response)
     def redeem(device_id: UUID, proof: Redemption, db: Db):

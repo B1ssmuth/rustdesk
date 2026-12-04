@@ -45,6 +45,13 @@ def rollout():
     return value
 
 
+def ad_only():
+    value = os.getenv("YESDESK_AD_ONLY", "0")
+    if value not in ("0", "1"):
+        raise ValueError("YESDESK_AD_ONLY must be 0 or 1")
+    return value == "1"
+
+
 def unique(client, base, query, attributes):
     client.search(base, query, attributes=attributes, size_limit=2, time_limit=3)
     entries = [item for item in client.response if item["type"] == "searchResEntry"]
@@ -93,8 +100,9 @@ def operator_lookup(identity_filter, password=None):
                 elif account.socket is not None:
                     account.socket.close()
         attributes = entry["attributes"]
+        login = str(attributes["sAMAccountName"]).lower()
         return (sid_string(entry["raw_attributes"]["objectSid"][0]),
-                str(attributes["displayName"] or attributes["sAMAccountName"])[:128])
+                str(attributes["displayName"] or login)[:128], login)
 
     try:
         return read_directory(lookup, timeout=1)

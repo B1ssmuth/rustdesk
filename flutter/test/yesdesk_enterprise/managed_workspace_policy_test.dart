@@ -25,12 +25,12 @@ void main() {
           'username': 'operator',
           'role': 'admin',
           'ad_mfa': true,
+          'managed_ad': true,
           'expires_at': DateTime.now().millisecondsSinceEpoch ~/ 1000 + 300,
         },
       },
     );
-    await session.signIn('operator', 'domain password', '123456',
-        activeDirectory: true);
+    await session.signIn('operator', 'domain password', '123456');
     await tester.pumpWidget(MaterialApp(
       theme: ThemeData(extensions: [YesDeskColors.light]),
       home: Scaffold(
@@ -41,7 +41,8 @@ void main() {
           favorites: false,
           session: session,
           onConnect: (id) async => ordinary.add(id),
-          onUnattended: (id, device, key) async => launched.add((id, device, key)),
+          onUnattended: (id, device, key) async =>
+              launched.add((id, device, key)),
           api: (path, {query, method = 'GET', body}) async {
             switch (path) {
               case '/v2/workspace/ad-tree':
@@ -64,7 +65,11 @@ void main() {
                 expect(method, 'POST');
                 expect(query, {'mode': 'unattended'});
                 if (!allow) throw const CorporateApiError(403);
-                return {'device_id': device, 'yesdesk_id': id, 'endpoint_key': endpoint};
+                return {
+                  'device_id': device,
+                  'yesdesk_id': id,
+                  'endpoint_key': endpoint
+                };
               default:
                 throw StateError('Unexpected request');
             }
@@ -79,7 +84,8 @@ void main() {
     await tester.ensureVisible(connect);
     await tester.tap(connect);
     await tester.pumpAndSettle();
-    expect(find.text('Unattended access to this computer was denied.'), findsOneWidget);
+    expect(find.text('Unattended access to this computer was denied.'),
+        findsOneWidget);
     expect(launched, isEmpty);
     expect(ordinary, isEmpty);
 

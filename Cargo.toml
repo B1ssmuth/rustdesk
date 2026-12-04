@@ -1,6 +1,6 @@
 [package]
 name = "rustdesk"
-version = "1.4.7"
+version = "4.4.1"
 authors = ["yesdesk <i.bogdanov@yesapart.com>"]
 edition = "2021"
 build= "build.rs"
@@ -213,7 +213,8 @@ exclude = ["vdi/host", "examples/custom_plugin"]
 libxdo-sys = { path = "libs/libxdo-sys-stub" }
 
 [package.metadata.winres]
-LegalCopyright = "Copyright © 2026 YES Apart. All rights reserved."
+LegalCopyright = "© 2026 YES iTech. RustDesk © Purslane Ltd. and contributors (AGPL-3.0)."
+CompanyName = "YES iTech"
 ProductName = "YES Desk"
 FileDescription = "YES Desk Remote Desktop"
 OriginalFilename = "yesdesk.exe"

@@ -3,6 +3,7 @@ name: YES Desk SSH and SFTP
 on:
   workflow_dispatch:
   pull_request:
+    branches: [master]
     paths:
       - '.github/workflows/yesdesk-ssh.yml'
       - 'flutter/lib/yesdesk/**'

@@ -536,7 +536,7 @@ if __name__ == "__main__":
 
     if args.yesdesk:
         args.app_name = "YES Desk"
-        args.manufacturer = "YES Apart"
+        args.manufacturer = "YES iTech"
         args.arp = False
     app_name = args.app_name
     executable = "YES_Desk.exe" if args.yesdesk else f"{app_name}.exe"

@@ -553,9 +553,36 @@ class PostgresTests(unittest.TestCase):
         self.assertEqual(client.post(path + "/connection?mode=unattended", headers=authorization).status_code, 403)
         self.assertEqual(client.post("/v2/agents/inventory", headers=headers,
                                      json={**data, "sessions": None}).status_code, 200)
-        with psycopg.connect(database_url()) as db:
-            self.assertEqual(db.execute("SELECT current FROM windows_sessions WHERE device_id=%s",
-                                        (machine,)).fetchone(), (False,))
+        unknown = client.get(path + "/history", headers=authorization).json()[0]
+        self.assertEqual(unknown["kind"], "unknown")
+        self.assertFalse(unknown["current"])
+        self.assertIsNone(unknown["ended_at"])
+
+        session = data["sessions"][0]
+        locked = {**data, "sessions": [{**session, "state": "locked"}]}
+        for _ in range(2):
+            self.assertEqual(client.post("/v2/agents/inventory", headers=headers, json=locked).status_code, 200)
+        history = client.get(path + "/history", headers=authorization).json()
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["kind"], "locked")
+        rows = client.get("/v2/workspace", headers=authorization).json()["rows"]
+        row = next(row for row in rows if row["device_id"] == str(machine))
+        self.assertEqual(row["windows_user_state"], "locked")
+
+        end = datetime.now(timezone.utc).isoformat()
+        logoff = {k: session[k] for k in ("session_id", "sid", "logon_at")}
+        closed = {**data, "sessions": [], "logoffs": [{**logoff, "ended_at": end}]}
+        for _ in range(2):
+            self.assertEqual(client.post("/v2/agents/inventory", headers=headers, json=closed).status_code, 200)
+        history = client.get(path + "/history", headers=authorization).json()
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["kind"], "ended")
+        self.assertEqual(datetime.fromisoformat(history[0]["ended_at"]), datetime.fromisoformat(end))
+        rows = client.get("/v2/workspace", headers=authorization).json()["rows"]
+        row = next(row for row in rows if row["device_id"] == str(machine))
+        self.assertEqual(row["windows_user_state"], "last")
+        self.assertIsNotNone(row["windows_user"])
+
         self.assertEqual(client.post(path + "/revoke-agent", headers=authorization).status_code, 200)
         self.assertEqual(client.post(path + "/connection", headers=authorization).status_code, 403)
         self.assertEqual(client.put(path + "/corporate-policy", headers=authorization,

@@ -28,7 +28,7 @@ pwsh -NoProfile -File .\scripts\setup-windows-flutter.ps1 -Configure
 Нативный сценарий использует Flutter 3.24.5, LLVM 15.0.6, cargo-expand 1.0.95 и flutter_rust_bridge_codegen 1.80.1 с feature uuid. Версия codegen реализует вызовы через PowerShell и поддерживает явный путь к LLVM. Фактический запуск на целевом Windows toolchain следует проверить после установки. Команда ниже останавливается после проверки шести файлов bridge, до сборки vcpkg, Rust-приложения, Windows runner и MSI.
 
 ~~~powershell
-pwsh -NoProfile -File .\scripts\build-windows-local.ps1 -BridgeOnly -BridgeMode Native -Ref 3f49a70b8
+pwsh -NoProfile -File .\scripts\build-windows-local.ps1 -BridgeOnly -BridgeMode Native -Ref HEAD
 ~~~
 
 Если нативный codegen не пройдёт, доступен маршрут через WSL2, повторяющий Ubuntu 22.04 из bridge.yml. Он использует отдельный Flutter 3.22.3 и заменяет extended_text на 13.0.0 только в Linux-снимке. WSL2 не нужен для компиляции Windows-приложения. Скрипт сборки не включает WSL и не выполняет команды с sudo.
@@ -50,14 +50,14 @@ sudo apt-get install -y ca-certificates clang cmake curl gcc git g++ libclang-de
 Затем из Windows PowerShell запустите сценарий через WSL. Он перепроверяет архивы внутри WSL, генерирует файлы на файловой системе Linux и переносит результат в снимок сборки Windows.
 
 ~~~powershell
-pwsh -NoProfile -File .\scripts\build-windows-local.ps1 -BridgeOnly -BridgeMode Wsl -WslDistribution Ubuntu-22.04 -Ref 3f49a70b8
+pwsh -NoProfile -File .\scripts\build-windows-local.ps1 -BridgeOnly -BridgeMode Wsl -WslDistribution Ubuntu-22.04 -Ref HEAD
 ~~~
 
 ## Сборка
 
 ~~~powershell
 pwsh -NoProfile -File .\scripts\build-windows-local.ps1 -Diagnostic
-pwsh -NoProfile -File .\scripts\build-windows-local.ps1 -Build -BridgeMode Native -Ref 3f49a70b8
+pwsh -NoProfile -File .\scripts\build-windows-local.ps1 -Build -BridgeMode Native -Ref HEAD
 ~~~
 
 Для Linux-генерации bridge замените -BridgeMode Native на -BridgeMode Wsl -WslDistribution Ubuntu-22.04. Полный проход требует по умолчанию 45 ГиБ свободного места после настройки инструментов. Можно задать -MinFreeGiB для ожидаемых размеров кешей. -Ref принимает коммит или ветку, по умолчанию HEAD. Сборка использует только отслеживаемые файлы выбранного коммита. Снимок, сгенерированный bridge и изменения для WiX и portable остаются под каталогом runs.
@@ -67,10 +67,10 @@ pwsh -NoProfile -File .\scripts\build-windows-local.ps1 -Build -BridgeMode Nativ
 Если запуск прервался после сборки Rust DLL, укажите его каталог через -ResumeRun и тот же -Ref. Сценарий сверит коммит и lock-файлы с source.tar, проверит сгенерированный bridge и продолжит с Flutter Release. Каждая попытка упаковки получает свой каталог с логом MSBuild. Старые логи, кеши и готовые артефакты сохраняются.
 
 ~~~powershell
-pwsh -NoProfile -File .\scripts\build-windows-local.ps1 -Build -Ref 3f49a70b8 -ResumeRun 'C:\Projects\YESDesk-local\runs\20261123-171747-958-3f49a70b8-2588'
+pwsh -NoProfile -File .\scripts\build-windows-local.ps1 -Build -Ref HEAD -ResumeRun 'C:\Projects\YESDesk-local\runs\20261123-171747-958-3f49a70b8-2588'
 ~~~
 
-Готовые файлы находятся в C:\Projects\YESDesk-local\runs\<запуск>\SignOutput. Для версии 1.4.6 это YES_Desk-1.4.6-x86_64.exe, YES_Desk-1.4.6-x86_64.msi и SHA256SUMS.txt. Сборка создаёт локальные неподписанные артефакты. Расшифровка команд и вывод инструментов записываются в logs. Ошибки Visual Studio Installer можно дополнительно искать в dd_*.log в TEMP учётной записи установщика.
+Готовые файлы находятся в C:\Projects\YESDesk-local\runs\<запуск>\SignOutput. Для версии 4.4.1 это YES_Desk-4.4.1-x86_64.exe, YES_Desk-4.4.1-x86_64.msi и SHA256SUMS.txt. Сборка создаёт локальные неподписанные артефакты. Расшифровка команд и вывод инструментов записываются в logs. Ошибки Visual Studio Installer можно дополнительно искать в dd_*.log в TEMP учётной записи установщика.
 
 Одинаковые входы позволяют повторить процесс сборки. Хеши файлов разных запусков могут различаться из-за даты сборки Rust, метки времени portable и идентификаторов MSI.
 
@@ -82,7 +82,7 @@ pwsh -NoProfile -File .\scripts\build-windows-local.ps1 -Build -Ref 3f49a70b8 -R
 $env:GITHUB_ACTIONS = 'true'
 $env:RUNNER_TEMP = Join-Path $env:TEMP 'yesdesk-local-smoke'
 New-Item -ItemType Directory -Path $env:RUNNER_TEMP -Force | Out-Null
-.\test-yesdesk-install.ps1 -Msi .\YES_Desk-1.4.6-x86_64.msi -PortableExe .\YES_Desk-1.4.6-x86_64.exe
+.\test-yesdesk-install.ps1 -Msi .\YES_Desk-4.4.1-x86_64.msi -PortableExe .\YES_Desk-4.4.1-x86_64.exe
 ~~~
 
 [Windows CI](../.github/workflows/flutter-build.yml) · [Bridge CI](../.github/workflows/bridge.yml) · [История VS Build Tools](https://learn.microsoft.com/en-us/visualstudio/releases/2022/release-history) · [CPython для CI](https://docs.python.org/3.12/using/windows.html#the-nuget-org-packages)

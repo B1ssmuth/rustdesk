@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import '../theme.dart';
 import '../widgets.dart';
 import '../ssh/widgets/ssh_strings.dart';
+import '../date_time.dart';
+
 import 'corporate_session.dart';
 
 typedef WorkspaceApi = Future<dynamic> Function(String path,
@@ -51,6 +53,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
 
   Timer? _search;
   late final Timer _refresh;
+  late final Timer _durationTick;
   int _offset = 0;
   String? _hotel;
   String _statusFilter = 'all';
@@ -71,8 +74,15 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   void initState() {
     super.initState();
     _load();
-    _refresh =
-        Timer.periodic(const Duration(seconds: 30), (_) => setState(_load));
+    _refresh = Timer.periodic(
+        const Duration(seconds: 30),
+        (_) => setState(() {
+              _load();
+              _loadHistory();
+            }));
+    _durationTick = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_selected != null) setState(() {});
+    });
   }
 
   @override
@@ -94,6 +104,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   void dispose() {
     _search?.cancel();
     _refresh.cancel();
+    _durationTick.cancel();
     super.dispose();
   }
 
@@ -131,16 +142,36 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     }
     return _agentFresh(row)
         ? t('Agent reporting', 'Агент на связи')
-        : t('Agent status stale', 'Статус агента устарел');
+        : t('Offline', 'Не в сети');
   }
 
-  String _activeEmployee(Map<String, dynamic> row) =>
-      _value(_agentFresh(row) ? row['windows_user'] : null);
+  String _activeEmployee(Map<String, dynamic> row) {
+    final name = row['windows_user'] as String?;
+    final last = name == null
+        ? null
+        : '${t('Last user', 'Последний пользователь')}: $name';
+    final unknown = t('Status unknown', 'Состояние неизвестно');
+    return switch (row['windows_user_state']) {
+      'active' when name != null => '$name — ${t('Active', 'Активен')}',
+      'locked' when name != null => '$name — ${t('Locked', 'Заблокирован')}',
+      'rdp' when name != null => '$name — RDP',
+      'last' => last ?? unknown,
+      'offline' when last != null => '${t('Offline', 'Не в сети')}. $last',
+      'offline' => '${t('Offline', 'Не в сети')}. $unknown',
+      null when _agentFresh(row) && name != null => name,
+      _ when last != null => '$unknown. $last',
+      _ => unknown,
+    };
+  }
+
+  void _loadHistory() {
+    final id = _selected?['device_id'];
+    _history = id == null ? null : request('/v2/devices/$id/history');
+  }
 
   void _select(Map<String, dynamic> row) => setState(() {
         _selected = row;
-        final id = row['device_id'];
-        _history = id == null ? null : request('/v2/devices/$id/history');
+        _loadHistory();
         _notice = null;
       });
 
@@ -198,15 +229,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
 
   Widget _details(Map<String, dynamic> row) {
     final hardware = row['metadata'] as Map<String, dynamic>? ?? {};
-    final material = MaterialLocalizations.of(context);
-    final rawHeartbeat = row['last_heartbeat'];
-    final heartbeat = rawHeartbeat is String
-        ? DateTime.tryParse(rawHeartbeat)?.toLocal()
-        : null;
-    final lastSeen = heartbeat == null
-        ? '—'
-        : '${material.formatShortDate(heartbeat)} '
-            '${material.formatTimeOfDay(TimeOfDay.fromDateTime(heartbeat))}';
+    final lastSeen = formatYesDeskTime(row['last_heartbeat'], seconds: true);
     final id = row['yesdesk_id'] as String?;
     return DefaultTabController(
         length: 2,
@@ -230,7 +253,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               ListView(padding: const EdgeInsets.all(12), children: [
                 _detail(t('Hotel', 'Отель'),
                     _hotelName(row['hotel'] as String? ?? '')),
-                _detail(t('Active employee', 'Активный сотрудник'),
+                _detail(t('Windows user', 'Пользователь Windows'),
                     _activeEmployee(row)),
                 YesDeskCredential(
                   label: 'YES Desk ID',
@@ -284,16 +307,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                               'История сеансов пуста.')));
                     return ListView(children: [
                       for (final entry in snapshot.data as List)
-                        ListTile(
-                          title: Text(_value(entry['username'])),
-                          subtitle: Text([
-                            _value(entry['transport']),
-                            entry['kind'] == 'active'
-                                ? t('Active when observed', 'Был активен')
-                                : _value(entry['kind']),
-                            _value(entry['observed_at']),
-                          ].join(' · ')),
-                        ),
+                        _sessionEntry(entry as Map<String, dynamic>),
                     ]);
                   }),
             ])),
@@ -303,6 +317,47 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
             ),
           ],
         ));
+  }
+
+  Widget _sessionEntry(Map<String, dynamic> entry) {
+    final start = yesDeskLocalTime(entry['started_at']);
+    final end = yesDeskLocalTime(entry['ended_at']);
+    final measuredUntil =
+        end ?? (entry['current'] == true ? DateTime.now() : null);
+    final duration = start == null || measuredUntil == null
+        ? '—'
+        : formatYesDeskDuration(measuredUntil.difference(start),
+            russian: widget.language.toLowerCase().startsWith('ru'));
+    final login = _value(entry['username']);
+    final name = entry['display_name'] as String? ?? login;
+    final transport = switch (entry['transport']) {
+      'console' => t('Local session', 'Локальный сеанс'),
+      'rdp' => 'RDP',
+      _ => t('Unknown session type', 'Тип сеанса неизвестен'),
+    };
+    final status = switch (entry['kind']) {
+      'active' => t('Active', 'Активен'),
+      'locked' => t('Locked', 'Заблокирован'),
+      'connected' => t('Connected', 'Подключён'),
+      'disconnected' => t('Disconnected', 'Отключён'),
+      'ended' || 'logoff' => t('Ended', 'Завершён'),
+      'logon' => t('Signed in', 'Вход в систему'),
+      _ => t('Status unknown', 'Состояние неизвестно'),
+    };
+    return ListTile(
+      title: Text(name),
+      subtitle: Text([
+        if (login != name) login,
+        '$transport · $status',
+        if (start != null)
+          '${t('Start', 'Начало')}: ${formatYesDeskTime(start)}',
+        if (start != null)
+          '${t('End', 'Завершение')}: ${formatYesDeskTime(end)}',
+        if (start != null) '${t('Duration', 'Длительность')}: $duration',
+        if (start == null)
+          '${t('Recorded', 'Событие')}: ${formatYesDeskTime(entry['observed_at'])}',
+      ].join('\n')),
+    );
   }
 
   Widget _detail(String label, String value) => Padding(
@@ -342,11 +397,12 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
       final result = await request('/v2/devices/$device/connection',
           method: 'POST', query: {'mode': 'unattended'});
       if (!mounted) return;
-      if (result case {
-        'device_id': final String target,
-        'yesdesk_id': final String deskId,
-        'endpoint_key': final String key,
-      } when target == device && deskId == id) {
+      if (result
+          case {
+            'device_id': final String target,
+            'yesdesk_id': final String deskId,
+            'endpoint_key': final String key,
+          } when target == device && deskId == id) {
         await widget.onUnattended!(id, device, key);
       } else {
         throw StateError('Corporate device identity changed');
@@ -394,6 +450,11 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
         if (!validId)
           Text(t('A valid YES Desk ID is required.',
               'Требуется корректный YES Desk ID.')),
+        if (row['active_rdp'] == true)
+          Text(
+              t('An RDP session is active. Signing in to the local console may interrupt it.',
+                  'Активен RDP-сеанс. Вход в локальную консоль может прервать его.'),
+              style: TextStyle(color: YesDeskColors.of(context).warning)),
         if (warning != null)
           Text(warning,
               style: TextStyle(color: YesDeskColors.of(context).warning)),
@@ -563,7 +624,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                       ]),
               if (sync != null)
                 Text(
-                    'AD · ${sync['result'] == 'ok' ? t('Synced', 'Синхронизировано') : t('Sync failed', 'Ошибка синхронизации')} · ${_value(sync['successful_at'])}'),
+                    'AD · ${sync['result'] == 'ok' ? t('Synced', 'Синхронизировано') : t('Sync failed', 'Ошибка синхронизации')} · ${formatYesDeskTime(sync['successful_at'] ?? sync['attempted_at'], seconds: true)}'),
             ]),
             if (_notice != null) Text(_notice!),
             Expanded(child: LayoutBuilder(builder: (context, bounds) {
