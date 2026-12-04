@@ -134,6 +134,31 @@ class ManagedKerberosTests(unittest.TestCase):
 
 
 class ManagedDirectoryTests(unittest.TestCase):
+    def test_operator_identity_normalizes_single_valued_ldap_attributes(self):
+        raw = {
+            "objectSid": [bytes.fromhex(managed_ad.sid_filter(OPERATOR_SID).replace("\\", ""))],
+            "sAMAccountName": [b"Fixture.User"],
+            "displayName": ["Иван Иванов".encode("utf-8")],
+        }
+        directory = Mock()
+        directory.response = []
+        entry = {"raw_attributes": raw, "attributes": {
+            "sAMAccountName": ["Fixture.User"], "displayName": ["Иван Иванов"],
+        }}
+        with patch.dict(os.environ, AD_SETTINGS), patch.object(
+            managed_ad, "read_directory", side_effect=lambda read, **_: read(directory, managed_ad.DOMAIN_DN, []),
+        ), patch.object(managed_ad, "group_dn", return_value="CN=Admins,DC=mcm,DC=ru"), patch.object(
+            managed_ad, "unique", return_value=entry,
+        ):
+            self.assertEqual(managed_ad.operator_lookup("(sAMAccountName=fixture.user)"),
+                             (OPERATOR_SID, "Иван Иванов", "fixture.user"))
+            raw["displayName"] = []
+            self.assertEqual(managed_ad.operator_lookup("(sAMAccountName=fixture.user)"),
+                             (OPERATOR_SID, "fixture.user", "fixture.user"))
+            raw["sAMAccountName"] = [b"fixture.user", b"other"]
+            with self.assertRaises(managed_ad.DirectoryUnavailable):
+                managed_ad.operator_lookup("(sAMAccountName=fixture.user)")
+
     def test_operator_lookup_retries_after_directory_outage(self):
         managed_ad.cached_operator_allowed.cache_clear()
         self.addCleanup(managed_ad.cached_operator_allowed.cache_clear)

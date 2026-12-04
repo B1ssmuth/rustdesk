@@ -99,10 +99,18 @@ def operator_lookup(identity_filter, password=None):
                     account.unbind()
                 elif account.socket is not None:
                     account.socket.close()
-        attributes = entry["attributes"]
-        login = str(attributes["sAMAccountName"]).lower()
-        return (sid_string(entry["raw_attributes"]["objectSid"][0]),
-                str(attributes["displayName"] or login)[:128], login)
+        # LDAP without schema metadata may expose even single-valued attributes
+        # as lists. Read the raw values, not their Python list representation.
+        raw = entry["raw_attributes"]
+        logins = raw.get("sAMAccountName", [])
+        names = raw.get("displayName", [])
+        if len(logins) != 1 or len(names) > 1:
+            raise ValueError("Invalid operator identity attributes")
+        login = logins[0].decode("utf-8").strip().lower()
+        if not login:
+            raise ValueError("Empty operator login")
+        display_name = names[0].decode("utf-8").strip() if names else ""
+        return (sid_string(raw["objectSid"][0]), (display_name or login)[:128], login)
 
     try:
         return read_directory(lookup, timeout=1)
