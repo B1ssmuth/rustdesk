@@ -232,13 +232,6 @@ jobs:
           mkdir -p ./SignOutput
           mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/YES_Desk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
 
-      - name: Verify YES Desk Windows installation
-        shell: pwsh
-        run: |
-          ./res/msi/test-yesdesk-install.ps1 `
-            -Msi "./SignOutput/YES_Desk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi" `
-            -PortableExe "./SignOutput/YES_Desk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe"
-
       - name: Check client MSI metadata and write checksums
         shell: pwsh
         run: |
@@ -256,6 +249,13 @@ jobs:
             SignOutput/YES_Desk-*
             SignOutput/SHA256SUMS.txt
           if-no-files-found: error
+
+      - name: Verify YES Desk Windows installation
+        shell: pwsh
+        run: |
+          ./res/msi/test-yesdesk-install.ps1 `
+            -Msi "./SignOutput/YES_Desk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi" `
+            -PortableExe "./SignOutput/YES_Desk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe"
 
       - name: Publish Release
         uses: softprops/action-gh-release@v2

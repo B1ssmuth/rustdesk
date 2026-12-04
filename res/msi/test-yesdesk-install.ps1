@@ -143,14 +143,14 @@ try {
         $registration.ProductCode -eq $productCode -and
         $registration.InstallLocation.TrimEnd('\') -eq $installDirectory) 'The native installation marker is incorrect.'
     $arp = Get-ItemProperty $arpKey
-    Assert-YesDesk ($arp.DisplayName -eq 'YES Desk' -and $arp.Publisher -eq 'YES Apart') 'The Installed apps entry is incorrect.'
+    Assert-YesDesk ($arp.DisplayName -eq 'YES Desk' -and $arp.Publisher -eq 'YES iTech') "Installed apps entry has name '$($arp.DisplayName)' and publisher '$($arp.Publisher)'."
     Assert-YesDesk ($arp.SystemComponent -ne 1 -and !(Test-Path $legacyKey)) 'The MSI should publish only the standard ARP entry.'
 
     Assert-InstallState $runner 'installed=true current_exe_installed=true'
     Assert-InstallState $portableRunner 'installed=true current_exe_installed=false'
     $exe = (Get-Item -LiteralPath $runner).VersionInfo
     Assert-YesDesk ($exe.OriginalFilename -eq 'YES_Desk.exe' -and
-        $exe.ProductName -eq 'YES Desk' -and $exe.CompanyName -eq 'YES Apart') 'The installed EXE metadata is incorrect.'
+        $exe.ProductName -eq 'YES Desk' -and $exe.CompanyName -eq 'YES iTech') "Installed EXE metadata has filename '$($exe.OriginalFilename)', product '$($exe.ProductName)' and company '$($exe.CompanyName)'."
 
     $service = Get-CimInstance Win32_Service -Filter "Name = 'YES Desk'"
     Assert-YesDesk ($service.DisplayName -eq 'YES Desk Service' -and
