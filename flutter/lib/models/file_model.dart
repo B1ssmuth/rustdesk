@@ -60,6 +60,7 @@ class FileModel {
   late final GetDialogManager getDialogManager;
   SessionID get sessionId => getSessionID();
   late final FileDialogEventLoop evtLoop;
+  Future<void>? _sessionFilesReady;
 
   FileModel(this.parent) {
     getSessionID = () => parent.target!.sessionId;
@@ -87,6 +88,21 @@ class FileModel {
     await evtLoop.onReady();
     if (!isWeb) await localController.onReady();
     await remoteController.onReady();
+  }
+
+  Future<void> prepareSessionFiles() {
+    final ready = _sessionFilesReady;
+    if (ready != null) {
+      return ready.then((_) => refreshAll());
+    }
+    return _sessionFilesReady = onReady();
+  }
+
+  Future<void> closeSessionFiles() async {
+    if (_sessionFilesReady != null) {
+      await close();
+      _sessionFilesReady = null;
+    }
   }
 
   Future<void> close() async {

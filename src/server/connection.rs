@@ -230,6 +230,9 @@ pub struct Connection {
     corporate_attempt: Option<super::corporate_grant::Attempt>,
     corporate_grant_id: Option<String>,
     corporate_active: Option<Arc<corporate_grant::ActiveGrant>>,
+    corporate_tools: bool,
+    #[cfg(windows)]
+    corporate_desktop_switch: Option<Instant>,
     #[cfg(windows)]
     corporate_input: Arc<std::sync::atomic::AtomicU8>,
     ordinary_login_seen: bool,
@@ -239,6 +242,7 @@ pub struct Connection {
     timer: crate::RustDeskInterval,
     file_timer: crate::RustDeskInterval,
     file_transfer: Option<(String, bool)>,
+    session_file_used: bool,
     view_camera: bool,
     terminal: bool,
     port_forward_socket: Option<Framed<TcpStream, BytesCodec>>,
@@ -424,6 +428,9 @@ impl Connection {
             corporate_attempt: None,
             corporate_grant_id: None,
             corporate_active: None,
+            corporate_tools: false,
+            #[cfg(windows)]
+            corporate_desktop_switch: None,
             #[cfg(windows)]
             corporate_input: Arc::default(),
             ordinary_login_seen: false,
@@ -433,6 +440,7 @@ impl Connection {
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             file_timer: crate::rustdesk_interval(time::interval(SEC30)),
             file_transfer: None,
+            session_file_used: false,
             view_camera: false,
             terminal: false,
             port_forward_socket: None,
@@ -593,10 +601,7 @@ impl Connection {
                     if conn.corporate_active.is_some() && matches!(&data, ipc::Data::CmErr(_)) {
                         continue;
                     }
-                    if conn.corporate_grant_id.is_some()
-                        && !matches!(&data, ipc::Data::Close | ipc::Data::CmErr(_))
-                        && !matches!(&data, ipc::Data::SwitchPermission { name, enabled: false } if name == "keyboard")
-                    {
+                    if conn.corporate_grant_id.is_some() && !conn.corporate_cm_message(&data) {
                         continue;
                     }
                     match data {
@@ -683,7 +688,14 @@ impl Connection {
                                     }
                                 }
                             } else if &name == "file" {
+                                let enabled = enabled && (!conn.supports_session_file_manager()
+                                    || conn.host_allows(keys::OPTION_ENABLE_FILE_TRANSFER));
                                 conn.file = enabled;
+                                if !enabled && (conn.session_file_used || conn.file_transfer.is_some()) {
+                                    conn.send_close_reason_no_retry("No permission of file transfer").await;
+                                    conn.on_close("file permission revoked", false).await;
+                                    break;
+                                }
                                 conn.send_permission(Permission::File, enabled).await;
                                 #[cfg(feature = "unix-file-copy-paste")]
                                 if !enabled {
@@ -867,9 +879,13 @@ impl Connection {
                     }
                 }
                 Some((instant, value)) = rx_video.recv() => {
-                    if !conn.corporate_desktop_available() {
-                        conn.close_corporate_desktop().await;
-                        break;
+                    match conn.corporate_desktop_ready() {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(()) => {
+                            conn.close_corporate_desktop().await;
+                            break;
+                        }
                     }
                     if !conn.video_ack_required {
                         if let Some(message::Union::VideoFrame(vf)) = &value.union {
@@ -950,8 +966,15 @@ impl Connection {
                 } => {
                     corporate_status = None;
                     if !matches!(status, Ok(Ok(()))) {
-                        conn.on_close("corporate authorization revoked or unavailable", false).await;
-                        conn.send_close_reason_no_retry("Corporate authorization revoked or unavailable").await;
+                        let reason = match status {
+                            Err(_) | Ok(Err(CorporateDenial::EndpointRedemptionUnavailable)) =>
+                                "yesdesk_corporate_management_unavailable",
+                            _ => "yesdesk_corporate_authorization_revoked",
+                        };
+                        log::warn!("Corporate grant {} status failed: {status:?}",
+                            conn.corporate_grant_id.as_deref().unwrap_or_default());
+                        conn.on_close(reason, false).await;
+                        conn.send_close_reason_no_retry(reason).await;
                         break;
                     }
                 },
@@ -968,7 +991,9 @@ impl Connection {
                         }
                     }
                     #[cfg(windows)]
-                    if conn.corporate_active.is_some() && crate::platform::corporate_rdp_in_use() {
+                    if conn.corporate_active.is_some()
+                        && (crate::platform::corporate_rdp_in_use() || conn.corporate_desktop_ready().is_err())
+                    {
                         conn.close_corporate_desktop().await;
                         break;
                     }
@@ -1710,6 +1735,7 @@ impl Connection {
             privacy_mode: self.corporate_grant_id.is_none() && privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal: self.corporate_grant_id.is_none() && terminal,
+            session_file_manager: self.supports_session_file_manager(),
             ..Default::default()
         })
         .into();
@@ -1809,6 +1835,9 @@ impl Connection {
             }
             self.on_remote_authorized();
         }
+        if self.supports_session_file_manager() {
+            self.send_permission(Permission::File, self.session_file_allowed()).await;
+        }
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
         self.send(msg_out).await;
@@ -1859,6 +1888,18 @@ impl Connection {
             && self.port_forward_socket.is_none()
             && !self.view_camera
             && !self.terminal
+    }
+
+    fn supports_session_file_manager(&self) -> bool {
+        cfg!(any(target_os = "windows", target_os = "linux", target_os = "macos"))
+            && self.is_remote()
+            && self.stream.is_secured()
+            && (self.corporate_grant_id.is_none() || self.corporate_tools)
+    }
+
+    fn session_file_allowed(&self) -> bool {
+        self.supports_session_file_manager() && self.file
+            && self.host_allows(keys::OPTION_ENABLE_FILE_TRANSFER)
     }
 
     fn try_sub_monitor_services(&mut self) {
@@ -2233,6 +2274,12 @@ impl Connection {
         Self::is_permission_enabled_locally(enable_prefix_option)
     }
 
+    fn host_allows(&self, option: &str) -> bool {
+        Config::get_option(option) != "N"
+            && Self::is_permission_enabled_locally(option)
+            && Self::permission(option, &self.control_permissions)
+    }
+
     fn update_codec_on_login(&self) {
         use scrap::codec::{Encoder, EncodingUpdate::*};
         if let Some(o) = self.lr.clone().option.as_ref() {
@@ -2312,12 +2359,25 @@ impl Connection {
 
     async fn on_message(&mut self, msg: Message) -> bool {
         if self.corporate_grant_id.is_some() {
-            if !self.corporate_desktop_available() {
-                self.close_corporate_desktop().await;
-                return false;
+            match self.corporate_desktop_ready() {
+                Ok(true) => {}
+                Ok(false) if !msg.has_test_delay()
+                    && !matches!(&msg.union, Some(message::Union::Misc(misc)) if misc.has_close_reason()) => {
+                    return true;
+                }
+                Ok(false) => {}
+                Err(()) => {
+                    self.close_corporate_desktop().await;
+                    return false;
+                }
             }
-            if !corporate_desktop_message(&msg) {
-                return false;
+            if !corporate_desktop_message(&msg, self.corporate_tools) {
+                // Never route a late login or grant into the ordinary login path.
+                return !matches!(&msg.union, Some(message::Union::LoginRequest(_)
+                    | message::Union::Auth2fa(_)
+                    | message::Union::CorporateAccessRequest(_)
+                    | message::Union::CorporateChallengeRequest(_)
+                    | message::Union::CorporateChallenge(_)));
             }
         }
         #[cfg(windows)]
@@ -2859,6 +2919,12 @@ impl Connection {
                 }
                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                 Some(message::Union::Cliprdr(clip)) => {
+                    if self.corporate_tools
+                        && (!self.clipboard_enabled() || !self.file_transfer_enabled()
+                            || crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) == "Y")
+                    {
+                        return true;
+                    }
                     if let Some(cliprdr::Union::Files(files)) = &clip.union {
                         self.post_file_audit(
                             FileAuditType::RemoteReceive,
@@ -2932,7 +2998,9 @@ impl Connection {
                     }
                 }
                 Some(message::Union::FileAction(fa)) => {
-                    if self.file_transfer.is_some() {
+                    let in_session = self.session_file_allowed();
+                    if in_session || (self.file_transfer.is_some() && self.file) {
+                        self.session_file_used |= in_session;
                         if self.delayed_read_dir.is_some() {
                             if let Some(file_action::Union::ReadDir(rd)) = fa.union {
                                 self.delayed_read_dir = Some((rd.path, rd.include_hidden));
@@ -3159,7 +3227,9 @@ impl Connection {
                         }
                     }
                 }
-                Some(message::Union::FileResponse(fr)) => match fr.union {
+                Some(message::Union::FileResponse(fr))
+                    if self.session_file_used && self.session_file_allowed()
+                        || self.file_transfer.is_some() && self.file => match fr.union {
                     Some(file_response::Union::Block(block)) => {
                         self.send_fs(ipc::FS::WriteBlock {
                             id: block.id,
@@ -3209,6 +3279,9 @@ impl Connection {
                         self.toggle_privacy_mode(t).await;
                     }
                     Some(misc::Union::ChatMessage(c)) => {
+                        if self.corporate_tools && !self.host_allows(keys::OPTION_ENABLE_CHAT) {
+                            return true;
+                        }
                         self.send_to_cm(ipc::Data::ChatMessage { text: c.text });
                         self.chat_unanswered = true;
                         self.update_auto_disconnect_timer();
@@ -3291,10 +3364,8 @@ impl Connection {
                         .lock()
                         .unwrap()
                         .user_auto_adjust_fps(self.inner.id(), fps),
-                    Some(misc::Union::ClientRecordStatus(status)) => video_service::VIDEO_QOS
-                        .lock()
-                        .unwrap()
-                        .user_record(self.inner.id(), status),
+                    Some(misc::Union::ClientRecordStatus(status)) if self.recording || !status =>
+                        video_service::VIDEO_QOS.lock().unwrap().user_record(self.inner.id(), status),
                     #[cfg(windows)]
                     Some(misc::Union::SelectedSid(sid)) => {
                         if let Some(current_process_sid) =
@@ -3429,7 +3500,7 @@ impl Connection {
                 };
                 match decision {
                     Ok(admission) => {
-                        if self.admit_corporate(admission).await {
+                        if self.admit_corporate(admission, request).await {
                             None
                         } else {
                             Some(EndpointAdmissionUnavailable)
@@ -3456,6 +3527,24 @@ impl Connection {
         true
     }
 
+    fn corporate_desktop_ready(&mut self) -> Result<bool, ()> {
+        #[cfg(windows)]
+        if self.corporate_active.is_some() {
+            return match crate::platform::corporate_service_desktop_state() {
+                Some(true) => {
+                    if self.corporate_desktop_switch.take().is_some() {
+                        self.refresh_video_display(None);
+                    }
+                    Ok(true)
+                }
+                None if self.corporate_desktop_switch.get_or_insert_with(Instant::now)
+                    .elapsed() < std::time::Duration::from_secs(2) => Ok(false),
+                _ => Err(()),
+            };
+        }
+        self.corporate_desktop_available().then_some(true).ok_or(())
+    }
+
     async fn close_corporate_desktop(&mut self) {
         #[cfg(windows)]
         if crate::platform::corporate_rdp_in_use() {
@@ -3467,7 +3556,11 @@ impl Connection {
         self.on_close("corporate desktop unavailable", false).await;
     }
 
-    async fn admit_corporate(&mut self, admission: corporate_grant::Admission) -> bool {
+    async fn admit_corporate(
+        &mut self,
+        admission: corporate_grant::Admission,
+        request: &CorporateAccessRequest,
+    ) -> bool {
         #[cfg(windows)]
         if admission.console.as_ref().is_some_and(|session| !session.still_current()) {
             return false;
@@ -3482,20 +3575,36 @@ impl Connection {
             return false;
         }
         self.lr.my_name = admission.operator;
-        self.clipboard = false;
-        self.audio = false;
-        self.file = false;
-        self.restart = false;
-        self.recording = false;
+        self.keyboard = self.host_allows(keys::OPTION_ENABLE_KEYBOARD);
+        self.corporate_tools = self.corporate_active.is_some() && admission.managed
+            && request.desktop_options.is_some() && valid_desktop_client_version(&request.client_version);
+        if self.corporate_tools {
+            self.lr.version = request.client_version.clone();
+            self.lr.option = request.desktop_options.clone();
+            self.options_in_login = request.desktop_options.as_ref().cloned();
+        }
+        self.clipboard = self.corporate_tools && self.host_allows(keys::OPTION_ENABLE_CLIPBOARD);
+        self.audio = self.corporate_tools && self.host_allows(keys::OPTION_ENABLE_AUDIO);
+        self.file = self.corporate_tools && self.host_allows(keys::OPTION_ENABLE_FILE_TRANSFER);
+        self.restart = self.corporate_tools && self.host_allows(keys::OPTION_ENABLE_REMOTE_RESTART);
+        self.recording = self.corporate_tools && self.host_allows(keys::OPTION_ENABLE_RECORD_SESSION);
         self.block_input = false;
         #[cfg(windows)]
         self.corporate_input.store(
             if self.corporate_active.is_some() { CORPORATE_INPUT_UNATTENDED } else { CORPORATE_INPUT_ACTIVE },
             Ordering::Release,
         );
-        for permission in [Permission::Clipboard, Permission::Audio, Permission::File,
-            Permission::Restart, Permission::Recording, Permission::BlockInput] {
-            self.send_permission(permission, false).await;
+        for (permission, enabled) in [
+            (Permission::Keyboard, self.keyboard),
+            (Permission::Clipboard, self.clipboard),
+            (Permission::Audio, self.audio),
+            (Permission::File, self.file),
+            (Permission::Restart, self.restart),
+            (Permission::Recording, self.recording),
+            (Permission::BlockInput, false),
+            (Permission::Chat, self.corporate_tools && self.host_allows(keys::OPTION_ENABLE_CHAT)),
+        ] {
+            self.send_permission(permission, enabled).await;
         }
         if !self.send_logon_response_and_keep_alive().await || !self.services_subed {
             return false;
@@ -3507,6 +3616,26 @@ impl Connection {
             self.inner.id(), self.corporate_grant_id.as_deref().unwrap_or_default());
         self.post_conn_audit(json!({"action": "corporate_admit", "grant_id": self.corporate_grant_id}));
         true
+    }
+
+    fn corporate_cm_message(&self, data: &ipc::Data) -> bool {
+        match data {
+            ipc::Data::Close | ipc::Data::CmErr(_) => true,
+            ipc::Data::SwitchPermission { name, enabled: false } =>
+                name == "keyboard" || self.corporate_tools,
+            ipc::Data::ChatMessage { .. } =>
+                self.corporate_tools && self.host_allows(keys::OPTION_ENABLE_CHAT),
+            #[cfg(windows)]
+            ipc::Data::ClipboardFile(_) =>
+                self.corporate_tools && self.clipboard_enabled() && self.file_transfer_enabled()
+                    && crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) != "Y",
+            ipc::Data::RawMessage(_) | ipc::Data::ReadJobInitResult { .. }
+            | ipc::Data::FileBlockFromCM { .. } | ipc::Data::FileReadDone { .. }
+            | ipc::Data::FileReadError { .. } | ipc::Data::FileDigestFromCM { .. }
+            | ipc::Data::AllFilesResult { .. } =>
+                self.session_file_used && self.session_file_allowed(),
+            _ => false,
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -5031,14 +5160,29 @@ fn verify_corporate_channel<'a>(
     Ok(transport)
 }
 
-pub(crate) fn corporate_desktop_message(msg: &Message) -> bool {
+fn valid_desktop_client_version(version: &str) -> bool {
+    let segments = version.split(['.', '-']);
+    segments.clone().count() <= 4
+        && segments.into_iter().all(|part| {
+            !part.is_empty() && part.len() <= 3 && part.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+pub(crate) fn corporate_desktop_message(msg: &Message, tools: bool) -> bool {
     match &msg.union {
         Some(message::Union::MouseEvent(_) | message::Union::KeyEvent(_)
             | message::Union::PointerDeviceEvent(_) | message::Union::TestDelay(_)) => true,
         Some(message::Union::Misc(misc)) => matches!(&misc.union,
             Some(misc::Union::CloseReason(_) | misc::Union::SwitchDisplay(_)
                 | misc::Union::RefreshVideo(_) | misc::Union::RefreshVideoDisplay(_)
-                | misc::Union::VideoReceived(_))),
+                | misc::Union::VideoReceived(_)))
+            || tools && matches!(&misc.union, Some(misc::Union::CaptureDisplays(_)
+                | misc::Union::ChatMessage(_) | misc::Union::Option(_)
+                | misc::Union::RestartRemoteDevice(_) | misc::Union::MessageQuery(_)
+                | misc::Union::ClientRecordStatus(_))),
+        Some(message::Union::Clipboard(_) | message::Union::MultiClipboards(_)
+            | message::Union::Cliprdr(_) | message::Union::FileAction(_)
+            | message::Union::FileResponse(_)) => tools,
         _ => false,
     }
 }
@@ -5060,14 +5204,41 @@ mod switch_sides_tests {
     #[test]
     fn corporate_desktop_does_not_accept_a_second_login_or_grant() {
         let mut msg = Message::new();
-        msg.set_login_request(LoginRequest::new());
-        assert!(!corporate_desktop_message(&msg));
-        msg.set_corporate_access_request(CorporateAccessRequest::new());
-        assert!(!corporate_desktop_message(&msg));
-        msg.set_auth_2fa(Auth2FA::new());
-        assert!(!corporate_desktop_message(&msg));
-        msg.set_key_event(KeyEvent::new());
-        assert!(corporate_desktop_message(&msg));
+        for tools in [false, true] {
+            msg.set_login_request(LoginRequest::new());
+            assert!(!corporate_desktop_message(&msg, tools));
+            msg.set_corporate_access_request(CorporateAccessRequest::new());
+            assert!(!corporate_desktop_message(&msg, tools));
+            msg.set_auth_2fa(Auth2FA::new());
+            assert!(!corporate_desktop_message(&msg, tools));
+            msg.set_key_event(KeyEvent::new());
+            assert!(corporate_desktop_message(&msg, tools));
+        }
+    }
+
+    #[test]
+    fn managed_desktop_tools_keep_other_connection_modes_separate() {
+        let mut msg = Message::new();
+        msg.set_file_action(FileAction::new());
+        assert!(corporate_desktop_message(&msg, true));
+        assert!(!corporate_desktop_message(&msg, false));
+        let mut misc = Misc::new();
+        misc.set_option(OptionMessage::new());
+        msg.set_misc(misc.clone());
+        assert!(corporate_desktop_message(&msg, true));
+        assert!(!corporate_desktop_message(&msg, false));
+        misc.set_elevation_request(ElevationRequest::new());
+        msg.set_misc(misc);
+        assert!(!corporate_desktop_message(&msg, true));
+    }
+
+    #[test]
+    fn desktop_options_require_a_bounded_client_version() {
+        assert!(valid_desktop_client_version("1.4.7"));
+        assert!(valid_desktop_client_version("1.4.7-1"));
+        assert!(!valid_desktop_client_version("1.4.7.5.6"));
+        assert!(!valid_desktop_client_version("1.4.999999999999999999"));
+        assert!(!valid_desktop_client_version(""));
     }
 
     #[test]

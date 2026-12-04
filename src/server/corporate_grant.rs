@@ -256,6 +256,7 @@ pub(super) struct Attempt {
 }
 
 pub(super) struct Admission {
+    pub(super) managed: bool,
     pub(super) operator: String,
     pub(super) grant_id: String,
     #[cfg(windows)]
@@ -412,6 +413,7 @@ pub(super) async fn redeem(
     Ok(Admission {
         operator: claims.sub,
         grant_id: claims.jti,
+        managed: claims.managed == Some(true),
         #[cfg(windows)]
         console,
         unattended: (claims.mode == Mode::Unattended).then_some(active),

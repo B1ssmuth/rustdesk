@@ -23,6 +23,7 @@ import '../../common.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../../common/shared_state.dart';
+import '../pages/file_manager_page.dart';
 import './popup_menu.dart';
 import './kb_layout_type_chooser.dart';
 import 'package:flutter_hbb/utils/scale.dart';
@@ -619,12 +620,16 @@ class _YesDeskRemoteToolbarState extends State<YesDeskRemoteToolbar> {
       ),
       if (allowed.canSendKeys) _KeyboardMenu(id: id, ffi: ffi, yesDesk: true),
       if (allowed.canUseClipboard) _clipboardMenu(),
-      if (allowed.canTransferFiles)
+      if (allowed.canTransferFiles &&
+          (!model.corporateConnection || peer.features.sessionFileManager))
         SessionBarAction(
           label: translate('Transfer file'),
           icon: Icons.folder_outlined,
           onPressed: () {
-            if (permissions.canTransferFiles) {
+            if (!permissions.canTransferFiles) return;
+            if (peer.features.sessionFileManager) {
+              _showSessionFileManager();
+            } else if (!model.corporateConnection) {
               connectWithSessionToken(context, id, ffi, isFileTransfer: true);
             }
           },
@@ -642,10 +647,48 @@ class _YesDeskRemoteToolbarState extends State<YesDeskRemoteToolbar> {
         _ControlMenu(id: id, ffi: ffi, state: toolbar, yesDesk: true),
         if (allowed.canSendKeys) _MobileActionMenu(ffi: ffi),
       ],
-      _ChatMenu(id: id, ffi: ffi),
-      _VoiceCallMenu(id: id, ffi: ffi),
+      if (!model.corporateConnection || model.permissions['chat'] == true)
+        _ChatMenu(id: id, ffi: ffi),
+      if (!model.corporateConnection) _VoiceCallMenu(id: id, ffi: ffi),
       _RecordMenu(),
     ];
+  }
+
+  void _showSessionFileManager() {
+    ffi.dialogManager.show<void>((_, close, context) {
+      final size = MediaQuery.sizeOf(context);
+      return CustomAlertDialog(
+        title: Text(translate('Transfer file')),
+        contentBoxConstraints: BoxConstraints(maxWidth: size.width),
+        onCancel: () => close(),
+        actions: [
+          TextButton(
+            onPressed: () => close(),
+            child: Text(translate('Close')),
+          ),
+        ],
+        content: SizedBox(
+          width: size.width * 0.9,
+          height: size.height * 0.7,
+          child: ListenableBuilder(
+            listenable: model,
+            builder: (context, _) => Obx(() {
+              if (!permissions.canTransferFiles) {
+                return Center(
+                  child: Text(translate('No permission of file transfer')),
+                );
+              }
+              return FileManagerPage(
+                id: ffi.id,
+                password: null,
+                isSharedPassword: null,
+                remoteSession: ffi,
+              );
+            }),
+          ),
+        ),
+      );
+    }, backDismiss: true);
   }
 
   Widget _clipboardMenu() {
@@ -2392,7 +2435,7 @@ class _ChatMenuState extends State<_ChatMenu> {
 
   @override
   Widget build(BuildContext context) {
-    if (isWeb) {
+    if (isWeb || widget.ffi.ffiModel.corporateConnection) {
       return buildTextChatButton();
     } else {
       return _IconSubmenuButton(

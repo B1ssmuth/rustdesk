@@ -59,7 +59,8 @@ class FileManagerPage extends StatefulWidget {
       required this.isSharedPassword,
       this.tabController,
       this.connToken,
-      this.forceRelay})
+      this.forceRelay,
+      this.remoteSession})
       : super(key: key);
   final String id;
   final String? password;
@@ -67,6 +68,7 @@ class FileManagerPage extends StatefulWidget {
   final bool? forceRelay;
   final String? connToken;
   final DesktopTabController? tabController;
+  final FFI? remoteSession;
   final SimpleWrapper<State<FileManagerPage>?> _lastState = SimpleWrapper(null);
 
   FFI get ffi => (_lastState.value! as _FileManagerPageState)._ffi;
@@ -95,6 +97,12 @@ class _FileManagerPageState extends State<FileManagerPage>
   @override
   void initState() {
     super.initState();
+    final remoteSession = widget.remoteSession;
+    if (remoteSession != null) {
+      _ffi = remoteSession;
+      unawaited(model.prepareSessionFiles());
+      return;
+    }
     _ffi = FFI(null);
     _ffi.start(widget.id,
         isFileTransfer: true,
@@ -122,6 +130,10 @@ class _FileManagerPageState extends State<FileManagerPage>
 
   @override
   void dispose() {
+    if (widget.remoteSession != null) {
+      super.dispose();
+      return;
+    }
     model.close().whenComplete(() {
       _ffi.close();
       _ffi.dialogManager.dismissAll();
@@ -160,27 +172,34 @@ class _FileManagerPageState extends State<FileManagerPage>
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    if (widget.remoteSession != null) {
+      return managerBody(context);
+    }
     return Overlay(key: _overlayKeyState.key, initialEntries: [
       OverlayEntry(builder: (_) {
-        return willPopScope(Scaffold(
-          backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-          body: Row(
-            children: [
-              if (!isWeb)
-                Flexible(
-                    flex: 3,
-                    child: dropArea(FileManagerView(
-                        model.localController, _ffi, _mouseFocusScope))),
-              Flexible(
-                  flex: 3,
-                  child: dropArea(FileManagerView(
-                      model.remoteController, _ffi, _mouseFocusScope))),
-              Flexible(flex: 2, child: statusList())
-            ],
-          ),
-        ));
+        return willPopScope(managerBody(context));
       })
     ]);
+  }
+
+  Widget managerBody(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+      body: Row(
+        children: [
+          if (!isWeb)
+            Flexible(
+                flex: 3,
+                child: dropArea(FileManagerView(
+                    model.localController, _ffi, _mouseFocusScope))),
+          Flexible(
+              flex: 3,
+              child: dropArea(FileManagerView(
+                  model.remoteController, _ffi, _mouseFocusScope))),
+          Flexible(flex: 2, child: statusList())
+        ],
+      ),
+    );
   }
 
   Widget dropArea(FileManagerView fileView) {
@@ -1352,7 +1371,7 @@ class _FileManagerViewState extends State<FileManagerView> {
   }
 
   bool _checkDoubleClick(Entry entry) {
-    final current = DateTime.now().millisecondsSinceEpoch;
+    final current = DateTime.now().millisecondsSinceEpoch.toDouble();
     final elapsed = current - _lastClickTime;
     _lastClickTime = current;
     if (_lastClickEntry == entry) {

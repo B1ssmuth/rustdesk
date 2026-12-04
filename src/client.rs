@@ -578,9 +578,10 @@ impl Client {
                         let mut conn = conn?;
                         feedback = rr.feedback;
                         log::info!("{:?} used to establish {typ} connection", start.elapsed());
-                        let corporate = interface.get_lch().read().unwrap().corporate.clone();
+                        let (corporate, desktop_options) = interface
+                            .get_lch().write().unwrap().corporate_handshake(typ == "IPv6");
                         let pk = Self::secure_connection(
-                            &peer, signed_id_pk, &key, &mut conn, corporate.as_ref(),
+                            &peer, signed_id_pk, &key, &mut conn, corporate.as_ref(), desktop_options,
                         ).await?;
                         return Ok((
                             (conn, typ == "IPv6", pk, kcp, typ),
@@ -748,8 +749,11 @@ impl Client {
             start.elapsed(),
             punch_type
         );
-        let corporate = interface.get_lch().read().unwrap().corporate.clone();
-        let res = Self::secure_connection(peer_id, signed_id_pk, key, &mut conn, corporate.as_ref()).await;
+        let (corporate, desktop_options) = interface
+            .get_lch().write().unwrap().corporate_handshake(direct);
+        let res = Self::secure_connection(
+            peer_id, signed_id_pk, key, &mut conn, corporate.as_ref(), desktop_options,
+        ).await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
             Err(e) => {
@@ -769,6 +773,7 @@ impl Client {
         key: &str,
         conn: &mut Stream,
         corporate: Option<&CorporateConnection>,
+        desktop_options: Option<OptionMessage>,
     ) -> ResultType<Option<Vec<u8>>> {
         #[cfg(target_os = "ios")]
         if corporate.is_some() {
@@ -830,7 +835,7 @@ impl Client {
                                         &key, &hbb_common::sodiumoxide::crypto::box_::PublicKey(their_pk_b),
                                     );
                                     conn.set_key(key);
-                                    attempt.exchange(conn, binding.as_ref()).await?;
+                                    attempt.exchange(conn, binding.as_ref(), desktop_options).await?;
                                     return Ok(option_pk);
                                 }
                                 conn.set_key(key);
@@ -1767,7 +1772,9 @@ pub(crate) struct CorporateConnection {
 }
 
 impl CorporateConnection {
-    async fn exchange(&self, conn: &mut Stream, binding: &[u8]) -> ResultType<()> {
+    async fn exchange(
+        &self, conn: &mut Stream, binding: &[u8], desktop_options: Option<OptionMessage>,
+    ) -> ResultType<()> {
         #[derive(Deserialize)]
         struct Proof {
             operator: String,
@@ -1833,11 +1840,12 @@ impl CorporateConnection {
             .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build()?;
         let response = client.post(url).bearer_auth(&self.operator_access)
             .header(reqwest::header::CONTENT_TYPE, "application/json").body(challenge.issue_proof).send().await
-            .map_err(|_| hbb_common::anyhow::anyhow!("Management grant request failed"))?;
+            .map_err(|_| hbb_common::anyhow::anyhow!("yesdesk_corporate_management_unavailable"))?;
         match response.status().as_u16() {
             201 => {}
             401 => bail!("yesdesk_corporate_reopen"),
-            _ => bail!("Management denied the corporate grant"),
+            403 | 409 => bail!("Management denied the corporate grant"),
+            _ => bail!("yesdesk_corporate_management_unavailable"),
         }
         let mut response = response;
         let mut body = Vec::new();
@@ -1855,6 +1863,8 @@ impl CorporateConnection {
             protocol_version: 1,
             channel_binding: binding.to_vec().into(),
             grant: grant.grant,
+            desktop_options: desktop_options.into(),
+            client_version: crate::VERSION.to_owned(),
             ..Default::default()
         });
         timeout(CONNECT_TIMEOUT, conn.send(&message)).await??;
@@ -2332,6 +2342,15 @@ impl LoginConfigHandler {
     /// # Arguments
     pub fn get_config(&mut self) -> &mut PeerConfig {
         &mut self.config
+    }
+
+    fn corporate_handshake(&mut self, direct: bool) -> (Option<CorporateConnection>, Option<OptionMessage>) {
+        let corporate = self.corporate.clone();
+        let options = corporate.as_ref().and_then(|_| {
+            self.direct = Some(direct);
+            self.get_option_message(false)
+        });
+        (corporate, options)
     }
 
     /// Get [`OptionMessage`] of the current [`LoginConfigHandler`].

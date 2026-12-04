@@ -104,6 +104,7 @@ message ChatMessage { string text = 1; }
 message Features {
   bool privacy_mode = 1;
   bool terminal = 2;
+  bool session_file_manager = 3;
 }
 
 message CodecAbility {
@@ -635,6 +636,7 @@ message PermissionInfo {
     Restart = 5;
     Recording = 6;
     BlockInput = 7;
+    Chat = 8;
   }
 
   Permission permission = 1;
@@ -954,6 +956,8 @@ message CorporateAccessRequest {
   // binding, never an operator credential or a grant.
   bytes channel_binding = 2;
   string grant = 3;
+  OptionMessage desktop_options = 4;
+  string client_version = 5;
 }
 
 message CorporateChallengeRequest {

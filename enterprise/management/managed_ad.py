@@ -30,6 +30,10 @@ WINDOWS_CLIENT_OS = re.compile(rb"windows (?:10|11)(?: .+)?")
 LOOKUP_ERRORS = (LDAPException, OSError, ValueError, KeyError, IndexError, TypeError, OverflowError)
 
 
+class DirectoryUnavailable(Exception):
+    """AD could not determine the operator's entitlement."""
+
+
 def rollout():
     value = os.getenv("YESDESK_MANAGED_ACCESS", "off")
     if value not in ("off", "domain"):
@@ -94,8 +98,8 @@ def operator_lookup(identity_filter, password=None):
 
     try:
         return read_directory(lookup, timeout=1)
-    except LOOKUP_ERRORS:
-        return None
+    except LOOKUP_ERRORS as error:
+        raise DirectoryUnavailable(type(error).__name__) from error
 
 
 def authenticate_operator(login, password):
@@ -103,7 +107,10 @@ def authenticate_operator(login, password):
         login = login.removesuffix("@mcm.ru")
     if not login or "@" in login or "\\" in login:
         return None
-    return operator_lookup(f"(sAMAccountName={escape_filter_chars(login)})", password)
+    try:
+        return operator_lookup(f"(sAMAccountName={escape_filter_chars(login)})", password)
+    except DirectoryUnavailable:
+        return None
 
 
 @lru_cache(maxsize=2048)

@@ -580,16 +580,32 @@ extern "C"
         return rdp_or_console;
     }
 
-    BOOL has_active_rdp_session()
+    BOOL rdp_owns_console()
     {
         PWTS_SESSION_INFOW sessions;
         DWORD count;
         if (!WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &sessions, &count))
             return FALSE;
+        const auto console = WTSGetActiveConsoleSessionId();
+        DWORD process_session = 0xFFFFFFFF;
+        ProcessIdToSessionId(GetCurrentProcessId(), &process_session);
+        bool console_attached = false;
+        for (DWORD i = 0; i < count; ++i)
+        {
+            if (sessions[i].SessionId == console &&
+                (sessions[i].State == WTSActive || sessions[i].State == WTSConnected))
+            {
+                console_attached = true;
+                break;
+            }
+        }
         BOOL active = FALSE;
         for (DWORD i = 0; i < count && !active; ++i)
         {
             if (sessions[i].State != WTSActive)
+                continue;
+            if (console_attached && sessions[i].SessionId != console &&
+                sessions[i].SessionId != process_session)
                 continue;
             LPWSTR data;
             DWORD size;

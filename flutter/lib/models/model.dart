@@ -1241,6 +1241,7 @@ class FfiModel with ChangeNotifier {
       }
       Map<String, dynamic> features = json.decode(evt['features']);
       _pi.features.privacyMode = features['privacy_mode'] == true;
+      _pi.features.sessionFileManager = features['session_file_manager'] == true;
       if (!isCache) {
         handleResolutions(peerId, evt["resolutions"]);
       }
@@ -3754,6 +3755,7 @@ class FFI {
   Future<void> close({bool closeSession = true}) async {
     closed = true;
     chatModel.close();
+    await fileModel.closeSessionFiles();
     // Close all terminal models
     for (final model in _terminalModels.values) {
       model.dispose();
@@ -3874,6 +3876,7 @@ class Resolution {
 
 class Features {
   bool privacyMode = false;
+  bool sessionFileManager = false;
 }
 
 const kInvalidDisplayIndex = -1;

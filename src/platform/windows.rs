@@ -522,7 +522,7 @@ const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 
 extern "C" {
     fn get_current_session(rdp: BOOL) -> DWORD;
-    fn has_active_rdp_session() -> BOOL;
+    fn rdp_owns_console() -> BOOL;
     fn is_session_locked(session_id: DWORD) -> BOOL;
     fn LaunchProcessWin(
         cmd: *const u16,
@@ -617,7 +617,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
             .collect();
         if !sids.contains(&session_id) || !is_share_rdp() {
             let current_active_session = unsafe { get_current_session(share_rdp()) };
-            if session_id != current_active_session {
+            if current_active_session != u32::MAX && session_id != current_active_session {
                 session_id = current_active_session;
                 // https://github.com/rustdesk/rustdesk/discussions/10039
                 let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
@@ -1231,17 +1231,26 @@ pub(crate) fn corporate_user_desktop() -> bool {
     if is_physical_console_session() != Some(true) || is_locked() {
         return false;
     }
-    corporate_input_desktop(false)
+    corporate_input_desktop(false) == Some(true)
 }
 
 pub(crate) fn corporate_rdp_in_use() -> bool {
-    (is_physical_console_session() != Some(true) || is_locked() || is_prelogin())
-        && unsafe { has_active_rdp_session() == TRUE }
+    unsafe { rdp_owns_console() == TRUE }
 }
 
 pub(crate) fn corporate_service_desktop() -> bool {
-    crate::is_server() && is_root() && is_physical_console_session() == Some(true)
-        && corporate_input_desktop(true)
+    corporate_service_desktop_state() == Some(true)
+}
+
+// None means Windows did not expose a desktop during a console transition.
+pub(crate) fn corporate_service_desktop_state() -> Option<bool> {
+    if !crate::is_server() || !is_root() {
+        return Some(false);
+    }
+    match is_physical_console_session()? {
+        true => corporate_input_desktop(true),
+        false => Some(false),
+    }
 }
 
 pub(crate) fn select_corporate_service_desktop() -> bool {
@@ -1252,10 +1261,10 @@ pub(crate) fn select_corporate_service_desktop() -> bool {
     unsafe { inputDesktopSelected() == TRUE }
 }
 
-fn corporate_input_desktop(allow_winlogon: bool) -> bool {
+fn corporate_input_desktop(allow_winlogon: bool) -> Option<bool> {
     let desktop = unsafe { OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS) };
     if desktop.is_null() {
-        return false;
+        return None;
     }
     let mut name = [0u16; 32];
     let mut size = 0;
@@ -1267,10 +1276,10 @@ fn corporate_input_desktop(allow_winlogon: bool) -> bool {
         CloseDesktop(desktop);
         result
     };
-    result != FALSE && (
+    (result != FALSE).then(|| {
         "Default".encode_utf16().chain(Some(0)).eq(name[..8].iter().copied()) ||
         allow_winlogon && "Winlogon".encode_utf16().chain(Some(0)).eq(name[..9].iter().copied())
-    )
+    })
 }
 
 pub(crate) fn request_corporate_console_consent(operator: &str, timeout: u32) -> Option<CorporateConsoleConsent> {

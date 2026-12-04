@@ -167,7 +167,8 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
                 raise HTTPException(401, "Invalid session")
             user = current_local(db, cred.credentials)
         except HTTPException as error:
-            deny(db, "unverified", action, device_id, "operator_session_denied", error.status_code)
+            reason = "directory_unavailable" if error.status_code == 503 else "operator_session_denied"
+            deny(db, "unverified", action, device_id, reason, error.status_code)
         db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
         operator = user["username"]
         if proof.mode == "unattended" and not unattended:
@@ -262,7 +263,12 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
             ).fetchone()
             if not anchor:
                 deny(db, claims["sub"], action, grant_id, "entitlement_revoked")
-            verified_ad = managed_ad.operator_allowed(anchor["sid"])
+            try:
+                verified_ad = managed_ad.operator_allowed(anchor["sid"])
+            except managed_ad.DirectoryUnavailable as error:
+                logger.warning("%s target=%s outcome=directory_unavailable reason=%s",
+                               action, grant_id, error)
+                deny(db, claims["sub"], action, grant_id, "directory_unavailable", 503)
             if not verified_ad:
                 revoke_managed_sessions(db, claims["sub"])
                 deny(db, claims["sub"], action, grant_id, "entitlement_revoked")

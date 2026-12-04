@@ -134,6 +134,18 @@ class ManagedKerberosTests(unittest.TestCase):
 
 
 class ManagedDirectoryTests(unittest.TestCase):
+    def test_operator_lookup_retries_after_directory_outage(self):
+        managed_ad.cached_operator_allowed.cache_clear()
+        self.addCleanup(managed_ad.cached_operator_allowed.cache_clear)
+        with patch.dict(os.environ, AD_SETTINGS), patch.object(
+            managed_ad, "read_directory", side_effect=[OSError("LDAPS offline"), None],
+        ) as directory, patch("managed_ad.time.monotonic", return_value=100):
+            with self.assertRaisesRegex(managed_ad.DirectoryUnavailable, "^OSError$"):
+                managed_ad.operator_allowed(OPERATOR_SID)
+            self.assertFalse(managed_ad.operator_allowed(OPERATOR_SID))
+            self.assertFalse(managed_ad.operator_allowed(OPERATOR_SID))
+            self.assertEqual(directory.call_count, 2)
+
     def test_operator_filter_requires_nested_security_group_and_enabled_user(self):
         class Directory:
             server = object()
@@ -397,6 +409,16 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertEqual(cli.post(grants + "/status", json=status).status_code, 204)
             forged = proof("status", nonce, token, signing_key=Ed25519PrivateKey.generate())
             self.assertEqual(cli.post(grants + "/status", json=forged).status_code, 403)
+
+            member.side_effect = managed_ad.DirectoryUnavailable("LDAPSocketReceiveError")
+            with self.assertLogs("uvicorn.error", "WARNING") as logs:
+                self.assertEqual(cli.post(grants + "/status", json=status).status_code, 503)
+            self.assertIn("outcome=directory_unavailable", logs.output[0])
+            self.assertEqual(cli.get("/v2/auth/me", headers=auth).status_code, 503)
+            self.assertEqual(cli.post(grants, headers=auth, json=proof("issue", uuid4())).status_code, 503)
+            member.side_effect = None
+            self.assertEqual(cli.get("/v2/auth/me", headers=auth).status_code, 200)
+            self.assertEqual(cli.post(grants + "/status", json=status).status_code, 204)
 
             session_hash = local_session_hash(operator["token"])
             with psycopg.connect(database_url()) as db:

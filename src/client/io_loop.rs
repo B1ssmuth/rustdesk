@@ -192,6 +192,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     return;
                 }
                 let mut corporate_pending = corporate;
+                let mut corporate_tools = false;
                 let admission_deadline = Instant::now() + Duration::from_secs(30);
                 self.handler
                     .connection_round_state
@@ -216,7 +217,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut rx_clip_client_holder = (Arc::new(TokioMutex::new(rx)), None);
                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                 {
-                    if self.handler.is_default() && !corporate {
+                    if self.handler.is_default() {
                         (self.client_conn_id, rx_clip_client_holder.0) =
                             clipboard::get_rx_cliprdr_client(&self.handler.get_id());
                         log::debug!("get cliprdr client for conn_id {}", self.client_conn_id);
@@ -257,7 +258,10 @@ impl<T: InvokeUiSession> Remote<T> {
                                             let Ok(message) = Message::parse_from_bytes(bytes) else { break; };
                                             match message.union {
                                                 Some(message::Union::LoginResponse(response)) if corporate_pending => match response.union {
-                                                    Some(login_response::Union::PeerInfo(_)) => corporate_pending = false,
+                                                    Some(login_response::Union::PeerInfo(info)) => {
+                                                        corporate_pending = false;
+                                                        corporate_tools = info.features.session_file_manager;
+                                                    }
                                                     Some(login_response::Union::Error(error)) => {
                                                         self.handler.msgbox("error", "Connection Error", &error, "");
                                                         break;
@@ -309,8 +313,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                     }
                                     continue;
                                 }
-                                if corporate && !matches!(&d, Data::Close)
-                                    && !matches!(&d, Data::Message(msg) if crate::server::corporate_desktop_message(msg))
+                                if corporate && !Self::corporate_ui_data(&d, corporate_tools)
                                 {
                                     continue;
                                 }
@@ -325,7 +328,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         _msg = rx_clip_client.recv() => {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
-                            self.handle_local_clipboard_msg(&mut peer, _msg).await;
+                            if !corporate || corporate_tools {
+                                self.handle_local_clipboard_msg(&mut peer, _msg).await;
+                            }
                         }
                         _ = self.timer.tick() => {
                             if last_recv_time.elapsed() >= SEC30 {
@@ -598,6 +603,19 @@ impl<T: InvokeUiSession> Remote<T> {
         msg.set_misc(misc);
         allow_err!(peer.send(&msg).await);
         self.sent_close_reason = true;
+    }
+
+    fn corporate_ui_data(data: &Data, tools: bool) -> bool {
+        match data {
+            Data::Close => true,
+            Data::Message(msg) => crate::server::corporate_desktop_message(msg, tools),
+            Data::SendFiles(_) | Data::RemoveDirAll(_) | Data::ConfirmDeleteFiles(_)
+            | Data::SetNoConfirm(_) | Data::RemoveDir(_) | Data::RemoveFile(_)
+            | Data::CreateDir(_) | Data::CancelJob(_) | Data::SetConfirmOverrideFile(_)
+            | Data::AddJob(_) | Data::ResumeJob(_) | Data::RenameFile(_)
+            | Data::RecordScreen(_) | Data::ResetDecoder(_) => tools,
+            _ => false,
+        }
     }
 
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
@@ -1419,10 +1437,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                 return false;
                             }
                         }
+                        let session_file_manager = pi.features.session_file_manager;
                         self.handler.handle_peer_info(pi);
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
                         self.check_clipboard_file_context();
-                        if self.handler.is_default() && self.handler.lc.read().unwrap().corporate.is_none() {
+                        if self.handler.is_default() && (session_file_manager
+                            || self.handler.lc.read().unwrap().corporate.is_none()) {
                             #[cfg(feature = "flutter")]
                             #[cfg(not(target_os = "ios"))]
                             let rx = Client::try_start_clipboard(None);
@@ -1822,6 +1842,9 @@ impl<T: InvokeUiSession> Remote<T> {
                             Ok(Permission::BlockInput) => {
                                 self.handler.set_permission("block_input", p.enabled);
                             }
+                            Ok(Permission::Chat) => {
+                                self.handler.set_permission("chat", p.enabled);
+                            }
                             _ => {}
                         }
                     }
@@ -1851,7 +1874,14 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(misc::Union::CloseReason(c)) => {
                         self.sent_close_reason = true; // The controlled end will close, no need to send close reason
-                        self.handler.msgbox("error", "Connection Error", &c, "");
+                        if c == "yesdesk_corporate_management_unavailable"
+                            && self.handler.lc.read().unwrap().corporate.is_some()
+                        {
+                            let retry = self.handler.reconnect_count.load(Ordering::SeqCst) == 0;
+                            self.handler.ui_handler.msgbox("error", "Connection Error", &c, "", retry);
+                        } else {
+                            self.handler.msgbox("error", "Connection Error", &c, "");
+                        }
                         return false;
                     }
                     Some(misc::Union::BackNotification(notification)) => {

@@ -172,10 +172,16 @@ def current_local(db, token, *, check_ad=True):
         raise HTTPException(401, "Invalid session")
     managed_sid = user.pop("managed_sid")
     if managed_sid:
-        if not user["ad_mfa"] or (check_ad and not managed_ad.operator_allowed(managed_sid)):
-            if check_ad and user["ad_mfa"]:
-                revoke_managed_sessions(db, user["username"])
+        if not user["ad_mfa"]:
             raise HTTPException(401, "Invalid session")
+        if check_ad:
+            try:
+                allowed = managed_ad.operator_allowed(managed_sid)
+            except managed_ad.DirectoryUnavailable as error:
+                raise HTTPException(503, "Directory authorization unavailable") from error
+            if not allowed:
+                revoke_managed_sessions(db, user["username"])
+                raise HTTPException(401, "Invalid session")
         user["managed_ad"] = True
     if legacy:
         del user["session_expires_at"]
