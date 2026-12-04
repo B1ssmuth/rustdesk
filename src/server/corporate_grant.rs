@@ -347,7 +347,7 @@ pub(super) async fn redeem(
     attempt: Attempt,
 ) -> Result<Admission, CorporateDenial> {
     use CorporateDenial::*;
-    let (trust, _) = load_endpoint()?;
+    let (trust, api) = load_endpoint()?;
     let claims = check_grant(grant, transport, &trust, epoch()?)?;
     if claims.sub != attempt.operator
         || claims.mode != attempt.mode
@@ -394,7 +394,7 @@ pub(super) async fn redeem(
         }
         None
     };
-    let (trust, api) = load_endpoint()?;
+    let (trust, _) = load_endpoint()?;
     check_grant(grant, transport, &trust, epoch()?)?;
     #[cfg(windows)]
     if console
