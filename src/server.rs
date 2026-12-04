@@ -81,6 +81,7 @@ pub mod display_service;
 #[cfg(windows)]
 pub mod portable_service;
 mod service;
+mod test_delay;
 mod video_qos;
 pub mod video_service;
 

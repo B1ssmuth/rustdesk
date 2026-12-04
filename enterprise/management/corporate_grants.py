@@ -1,5 +1,6 @@
 """Production grant issuer and redeemer for a pinned RustDesk endpoint identity."""
 import hmac
+import logging
 import os
 from pathlib import Path
 import time
@@ -25,9 +26,11 @@ from local_auth import (
 ISSUER = "yesdesk-management"
 AUDIENCE = "yesdesk-corporate-endpoint"
 TOKEN_TYPE = "yesdesk-session-grant+jwt"
-LIFETIME = 30
+GRANT_LIFETIME = 30
+PROOF_LIFETIME = 30
 HEX_32 = r"^[0-9a-f]{64}$"
 Mode = Literal["consent", "unattended"]
+logger = logging.getLogger("uvicorn.error")
 
 
 class EndpointProof(BaseModel):
@@ -78,18 +81,27 @@ def endpoint_key(db, device_id, *, lock=True):
     return db.execute(query + (" FOR SHARE" if lock else ""), (device_id,)).fetchone()
 
 
-def verify_proof(key, purpose, device_id, proof, grant_hash=""):
+def endpoint_proof_error(key, purpose, device_id, proof, grant_hash="", claims=None):
+    if not key:
+        return "endpoint_key_unavailable"
     now = int(time.time())
-    if (not key or not now - LIFETIME < proof.timestamp <= now or
-            proof.connection_id != UUID(hex=proof.handshake[:32])):
-        return False
+    if proof.timestamp > now:
+        return "proof_timestamp_in_future"
+    if proof.timestamp <= now - PROOF_LIFETIME:
+        return "proof_timestamp_expired"
+    if proof.connection_id != UUID(hex=proof.handshake[:32]):
+        return "proof_connection_mismatch"
+    public_key = bytes(key["public_key"])
+    if claims is not None and (not hmac.compare_digest(public_key.hex(), claims["endpoint_key"]) or
+                               claims["endpoint"] != token_hash(claims["endpoint_key"])):
+        return "grant_endpoint_mismatch"
     try:
-        Ed25519PublicKey.from_public_bytes(bytes(key["public_key"])).verify(
+        Ed25519PublicKey.from_public_bytes(public_key).verify(
             bytes.fromhex(proof.signature), proof_bytes(purpose, device_id, proof, grant_hash),
         )
     except InvalidSignature:
-        return False
-    return True
+        return "proof_signature_invalid"
+    return None
 
 
 def session_entitlement(db, username, device_id, session_hash, agent_hash, mode, *, verified_ad=False, public_key=None):
@@ -143,6 +155,10 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         db.commit()
         raise HTTPException(status, "Corporate session denied")
 
+    def deny_endpoint_proof(db, operator, action, target, detail):
+        logger.warning("%s target=%s outcome=endpoint_proof_denied reason=%s", action, target, detail)
+        deny(db, operator, action, target, "endpoint_proof_denied")
+
     @app.post("/v2/devices/{device_id}/session-grants", status_code=201)
     def issue(device_id: UUID, proof: EndpointProof, db: Db, cred: Cred):
         action = "session_grant_issue"
@@ -161,15 +177,17 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         if pilot_device is not None and device_id != pilot_device:
             deny(db, operator, action, device_id, "outside_pilot")
         enrolled = endpoint_key(db, device_id)
-        if not verify_proof(enrolled, "issue", device_id, proof):
-            deny(db, operator, action, device_id, "endpoint_proof_denied")
+        error = endpoint_proof_error(enrolled, "issue", device_id, proof)
+        if error:
+            deny_endpoint_proof(db, operator, action, device_id, error)
         session_hash = local_session_hash(cred.credentials)
         rights = session_entitlement(db, operator, device_id, session_hash, enrolled["agent_hash"], proof.mode,
                                      verified_ad=user.get("managed_ad", False), public_key=bytes(enrolled["public_key"]))
         if not rights:
             deny(db, operator, action, device_id, "entitlement_denied")
         now = int(time.time())
-        expiry = min(now + LIFETIME, proof.timestamp + LIFETIME, rights["session_end"], user["expires_at"])
+        expiry = min(now + GRANT_LIFETIME, proof.timestamp + PROOF_LIFETIME,
+                     rights["session_end"], user["expires_at"])
         if proof.mode == "unattended" and rights["policy_end"] is not None:
             expiry = min(expiry, rights["policy_end"])
         if expiry <= now:
@@ -202,7 +220,9 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
 
     def validate(device_id, proof, db, purpose):
         action = f"session_grant_{purpose}"
-        active = purpose != "redeem"
+        # JWT exp is the redemption deadline. Status requires a consumed grant,
+        # a fresh endpoint proof, and a still-authorized session below.
+        active = purpose == "status"
         if proof.mode == "unattended" and not unattended:
             deny(db, "unverified", action, device_id, "unattended_disabled")
         context = claims_context(device_id, proof)
@@ -231,8 +251,9 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
             if claims.get("managed") is not True:
                 deny(db, claims["sub"], action, grant_id, "managed_grant_required")
             enrolled = endpoint_key(db, device_id, lock=False)
-            if not verify_proof(enrolled, purpose, device_id, proof, digest):
-                deny(db, claims["sub"], action, grant_id, "endpoint_proof_denied")
+            error = endpoint_proof_error(enrolled, purpose, device_id, proof, digest, claims)
+            if error:
+                deny_endpoint_proof(db, claims["sub"], action, grant_id, error)
             anchor = db.execute(
                 """SELECT i.sid FROM corporate_session_grants g
                    JOIN managed_ad_accounts a USING(username) JOIN local_ad_identities i USING(username)
@@ -252,10 +273,9 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
                 not hmac.compare_digest(row["token_hash"], digest)):
             deny(db, claims["sub"], action, grant_id, "grant_unavailable")
         enrolled = endpoint_key(db, device_id)
-        if (not verify_proof(enrolled, purpose, device_id, proof, digest) or
-                not hmac.compare_digest(bytes(enrolled["public_key"]).hex(), claims["endpoint_key"]) or
-                claims["endpoint"] != token_hash(claims["endpoint_key"])):
-            deny(db, claims["sub"], action, grant_id, "endpoint_proof_denied")
+        error = endpoint_proof_error(enrolled, purpose, device_id, proof, digest, claims)
+        if error:
+            deny_endpoint_proof(db, claims["sub"], action, grant_id, error)
         rights = session_entitlement(db, row["username"], device_id, row["session_hash"],
                                      enrolled["agent_hash"], proof.mode, verified_ad=verified_ad,
                                      public_key=bytes(enrolled["public_key"]))

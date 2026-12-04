@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,11 +15,12 @@ from fastapi.testclient import TestClient
 import psycopg
 from psycopg.rows import dict_row
 import gssapi
+import jwt
 
 from app import create_app
 from corporate_grants import EndpointProof, proof_bytes
 from managed_enrollment import PATH, KerberosDenied, KerberosEnvelope, ManagedEnrollment, authenticate, install_route
-from local_auth import token_hash, totp_code
+from local_auth import local_session_hash, token_hash, totp_code
 import managed_ad
 from migrate import migrate
 from settings import database_url
@@ -314,15 +316,15 @@ class ManagedAccessTests(unittest.TestCase):
             path = f"/v2/devices/{device_id}"
             self.assertEqual(cli.post(path + "/connection?mode=unattended", headers=auth).status_code, 200)
 
-            def proof(purpose, nonce, grant=None):
+            def proof(purpose, nonce, grant=None, *, timestamp=None, signing_key=endpoint):
                 body = dict(operator=operator["profile"]["username"], mode="unattended",
                             connection_id=nonce, handshake=nonce.hex + uuid4().hex,
-                            timestamp=int(time.time()), signature="0" * 128)
+                            timestamp=int(time.time()) if timestamp is None else timestamp, signature="0" * 128)
                 if grant is not None:
                     body["handshake"] = grant[1]
                 parsed = EndpointProof(**body)
                 body["connection_id"] = str(nonce)
-                body["signature"] = endpoint.sign(proof_bytes(
+                body["signature"] = signing_key.sign(proof_bytes(
                     purpose, payload.machine_guid, parsed, token_hash(grant[0]) if grant else "",
                 )).hex()
                 if grant is not None:
@@ -330,17 +332,84 @@ class ManagedAccessTests(unittest.TestCase):
                 return body
 
             grants = path + "/session-grants"
-            for _ in range(2):
+
+            def issue_grant():
                 nonce = uuid4()
                 issue = proof("issue", nonce)
                 response = cli.post(grants, headers=auth, json=issue)
                 self.assertEqual(response.status_code, 201, response.text)
-                token = response.json()["grant"], issue["handshake"]
                 self.assertEqual(cli.post(grants, headers=auth, json=issue).status_code, 409)
-                redeem = proof("redeem", nonce, token)
-                self.assertEqual(cli.post(grants + "/redeem", json=redeem).status_code, 204)
-                self.assertEqual(cli.post(grants + "/redeem", json=redeem).status_code, 403)
+                token = response.json()["grant"], issue["handshake"]
+                claims = jwt.decode(token[0], signer.public_key(), algorithms=["EdDSA"],
+                                    audience="yesdesk-corporate-endpoint")
+                self.assertLessEqual(claims["exp"] - claims["iat"], 30)
+                return nonce, token, claims
+
+            nonce, token, claims = issue_grant()
+            self.assertEqual(cli.post(grants + "/status", json=proof("status", nonce, token)).status_code, 403)
+            now = int(time.time())
+            for reason, kwargs in (
+                ("proof_signature_invalid", {"signing_key": Ed25519PrivateKey.generate()}),
+                ("proof_timestamp_in_future", {"timestamp": now + 15}),
+                ("proof_timestamp_expired", {"timestamp": now - 30}),
+            ):
+                with self.subTest(reason=reason), self.assertLogs("uvicorn.error", "WARNING") as logs:
+                    denied = cli.post(grants + "/redeem", json=proof("redeem", nonce, token, **kwargs))
+                    self.assertEqual(denied.status_code, 403)
+                    self.assertEqual(logs.output, [
+                        f"WARNING:uvicorn.error:session_grant_redeem target={claims['jti']} "
+                        f"outcome=endpoint_proof_denied reason={reason}",
+                    ])
+            redeem = proof("redeem", nonce, token)
+            self.assertEqual(cli.post(grants + "/redeem", json=redeem).status_code, 204)
+            self.assertEqual(cli.post(grants + "/redeem", json=redeem).status_code, 403)
+
+            unused_nonce, unused_token, unused_claims = issue_grant()
+            with psycopg.connect(database_url()) as db:
+                db.execute("UPDATE corporate_session_grants SET expires_at=1 WHERE id IN (%s,%s)",
+                           (claims["jti"], unused_claims["jti"]))
+            # Advance the JWT and proof clocks while keeping the device lease and
+            # operator session valid. Both original redemption deadlines have passed.
+            later = max(claims["exp"], unused_claims["exp"]) + 60
+            with patch("jwt.api_jwt.datetime") as jwt_clock, patch("corporate_grants.time") as proof_clock:
+                for timestamp in (later, later + 1):
+                    jwt_clock.now.return_value = datetime.fromtimestamp(timestamp, timezone.utc)
+                    proof_clock.time.return_value = timestamp
+                    status = proof("status", nonce, token, timestamp=timestamp)
+                    self.assertEqual(cli.post(grants + "/status", json=status).status_code, 204)
+                self.assertEqual(cli.post(grants + "/status", json=proof(
+                    "status", nonce, token, timestamp=now,
+                )).status_code, 403)
+                self.assertEqual(cli.post(grants + "/redeem", json=proof(
+                    "redeem", unused_nonce, unused_token, timestamp=later + 1,
+                )).status_code, 403)
+            with psycopg.connect(database_url()) as db:
+                self.assertEqual(db.execute("""SELECT outcome FROM audit WHERE action='session_grant_redeem'
+                    ORDER BY id DESC LIMIT 1""").fetchone(), ("expired",))
+
+            new_nonce, new_token, _ = issue_grant()
+            for purpose in ("redeem", "status"):
+                wrong_channel = proof(purpose, new_nonce, (token[0], new_token[1]))
+                self.assertEqual(cli.post(grants + "/" + purpose, json=wrong_channel).status_code, 403)
+            self.assertEqual(cli.post(grants + "/redeem", json=proof("redeem", new_nonce, new_token)).status_code, 204)
+            nonce, token = new_nonce, new_token
             status = proof("status", nonce, token)
+            self.assertEqual(cli.post(grants + "/status", json=status).status_code, 204)
+            forged = proof("status", nonce, token, signing_key=Ed25519PrivateKey.generate())
+            self.assertEqual(cli.post(grants + "/status", json=forged).status_code, 403)
+
+            session_hash = local_session_hash(operator["token"])
+            with psycopg.connect(database_url()) as db:
+                session_expiry, = db.execute("SELECT expires_at FROM local_sessions WHERE token_hash=%s",
+                                             (session_hash,)).fetchone()
+                db.execute("UPDATE local_sessions SET expires_at=now() WHERE token_hash=%s", (session_hash,))
+            self.assertEqual(cli.post(grants + "/status", json=status).status_code, 403)
+            with psycopg.connect(database_url()) as db:
+                db.execute("UPDATE local_sessions SET expires_at=%s WHERE token_hash=%s", (session_expiry, session_hash))
+                db.execute("UPDATE devices SET enabled=false WHERE id=%s", (device_id,))
+            self.assertEqual(cli.post(grants + "/status", json=status).status_code, 403)
+            with psycopg.connect(database_url()) as db:
+                db.execute("UPDATE devices SET enabled=true WHERE id=%s", (device_id,))
             self.assertEqual(cli.post(grants + "/status", json=status).status_code, 204)
             with psycopg.connect(database_url()) as db:
                 db.execute("UPDATE managed_device_leases SET valid_until=now()")

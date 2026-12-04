@@ -254,7 +254,7 @@ pub struct Connection {
     recording: bool,
     block_input: bool,
     control_permissions: Option<ControlPermissions>,
-    last_test_delay: Option<Instant>,
+    last_test_delay: Option<test_delay::PendingProbe<Instant>>,
     network_delay: u32,
     lock_after_session_end: bool,
     show_remote_cursor: bool,
@@ -991,9 +991,12 @@ impl Connection {
                         conn.on_close("Timeout", true).await;
                         break;
                     }
-                    // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
-                    if conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
-                        conn.last_test_delay = Some(Instant::now());
+                    // A port-forward client may already be switching to the forwarded byte stream.
+                    if !(conn.port_forward_socket.is_some() && conn.authorized)
+                        && test_delay::PendingProbe::start(
+                            &mut conn.last_test_delay, Instant::now(), conn.corporate_grant_id.is_some(),
+                        )
+                    {
                         let mut msg_out = Message::new();
                         msg_out.set_test_delay(TestDelay{
                             last_delay: conn.network_delay,
@@ -1003,8 +1006,8 @@ impl Connection {
                         conn.send(msg_out.into()).await;
                     }
                     if conn.is_authed_remote_conn() || conn.view_camera {
-                        if let Some(last_test_delay) = conn.last_test_delay {
-                            video_service::VIDEO_QOS.lock().unwrap().user_delay_response_elapsed(id, last_test_delay.elapsed().as_millis());
+                        if let Some(probe) = &conn.last_test_delay {
+                            video_service::VIDEO_QOS.lock().unwrap().user_delay_response_elapsed(id, probe.sent_at.elapsed().as_millis());
                         }
                     }
                 }
@@ -2607,9 +2610,8 @@ impl Connection {
                 msg_out.set_test_delay(t);
                 self.inner.send(msg_out.into());
             } else {
-                if let Some(tm) = self.last_test_delay {
-                    self.last_test_delay = None;
-                    let new_delay = tm.elapsed().as_millis() as u32;
+                if let Some(probe) = self.last_test_delay.take() {
+                    let new_delay = probe.sent_at.elapsed().as_millis() as u32;
                     video_service::VIDEO_QOS
                         .lock()
                         .unwrap()
