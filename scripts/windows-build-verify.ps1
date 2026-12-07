@@ -83,7 +83,7 @@ function Assert-YesDeskMsi([string] $Path, [string] $Version) {
     }
 }
 
-function Assert-YesDeskAgentMsi([string] $Path, [string] $Version = "4.4.1") {
+function Assert-YesDeskAgentMsi([string] $Path, [string] $Version = "4.4.2") {
     $installer = New-Object -ComObject WindowsInstaller.Installer
     try {
         $database = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($Path, 0))

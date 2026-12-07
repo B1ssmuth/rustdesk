@@ -35,7 +35,7 @@ class SftpExplorer extends StatefulWidget {
 
 enum _Order { name, size, modified }
 
-enum _Action { download, edit, rename, delete, properties }
+enum _Action { download, upload, copy, paste, edit, rename, delete, properties }
 
 enum _JobState { waiting, running, done, cancelled, failed }
 
@@ -54,6 +54,13 @@ class _SftpExplorerState extends State<SftpExplorer> {
   final _search = TextEditingController();
   final _selected = <String>{};
   final _localSelected = <String>{};
+  final _remoteFocus = FocusNode();
+  final _localFocus = FocusNode();
+  final _remoteScroll = ScrollController();
+  final _localScroll = ScrollController();
+  String? _remoteAnchor;
+  String? _localAnchor;
+  ({SftpFiles channel, LocalFiles? local, List<String> paths})? _clipboard;
   final _jobs = <_Job>[];
   SftpFiles? _files;
   LocalFiles? _local;
@@ -102,6 +109,10 @@ class _SftpExplorerState extends State<SftpExplorer> {
     _closeChannel();
     _path.dispose();
     _search.dispose();
+    _remoteFocus.dispose();
+    _localFocus.dispose();
+    _remoteScroll.dispose();
+    _localScroll.dispose();
     super.dispose();
   }
 
@@ -149,6 +160,11 @@ class _SftpExplorerState extends State<SftpExplorer> {
   }
 
   void _setDirectory(String path, List<SftpName> entries) {
+    if (path != _loadedPath) {
+      _selected.clear();
+      _remoteAnchor = null;
+      if (_remoteScroll.hasClients) _remoteScroll.jumpTo(0);
+    }
     _loadedPath = path;
     _path.text = path;
     _entries = entries.where((entry) {
@@ -159,7 +175,7 @@ class _SftpExplorerState extends State<SftpExplorer> {
           !name.contains('/') &&
           !name.contains('\x00');
     }).toList();
-    _selected.clear();
+    _selected.retainAll(_entries.map((entry) => entry.filename).toSet());
   }
 
   Future<void> _navigate(String path) async {
@@ -263,10 +279,16 @@ class _SftpExplorerState extends State<SftpExplorer> {
     });
     if (!mounted) return;
     setState(() {
+      if (!identical(_local, local) || _directory != canonical) {
+        _localSelected.clear();
+        _localAnchor = null;
+        if (_localScroll.hasClients) _localScroll.jumpTo(0);
+      }
       _local = local;
       _directory = canonical;
       _localEntries = entries;
-      _localSelected.clear();
+      _localSelected
+          .retainAll(entries.whereType<File>().map((e) => e.path).toSet());
     });
   }
 
@@ -360,13 +382,16 @@ class _SftpExplorerState extends State<SftpExplorer> {
     }
   }
 
-  Future<void> _download(Iterable<SftpName> entries) async {
+  Future<void> _download(Iterable<SftpName> entries) => _downloadPaths(
+        entries
+            .where((entry) => entry.attr.isFile)
+            .map((entry) => remoteChild(_loadedPath, entry.filename)),
+      );
+
+  Future<void> _downloadPaths(Iterable<String> paths) async {
     final files = _files;
-    final sources = entries
-        .where((entry) => entry.attr.isFile)
-        .map((entry) =>
-            (remoteChild(_loadedPath, entry.filename), entry.filename))
-        .toList();
+    final sources =
+        paths.map((path) => (path, p.posix.basename(path))).toList();
     if (files == null || sources.isEmpty) return;
     try {
       final local = _local ?? (widget.twoPanes ? null : await _chooseLocal());
@@ -465,16 +490,150 @@ class _SftpExplorerState extends State<SftpExplorer> {
     if (mounted && _loadedPath == parent) await _navigate(parent);
   }
 
+  void _selectFile(Set<String> selected, List<String> visible, String value,
+      String? anchor) {
+    final keyboard = HardwareKeyboard.instance;
+    final from = visible.indexOf(anchor ?? '');
+    final to = visible.indexOf(value);
+    if (keyboard.isShiftPressed && from >= 0 && to >= 0) {
+      selected.addAll(from <= to
+          ? visible.getRange(from, to + 1)
+          : visible.getRange(to, from + 1));
+      return;
+    }
+    if (!keyboard.isControlPressed && !keyboard.isMetaPressed) {
+      selected.clear();
+      selected.add(value);
+    } else if (!selected.add(value)) {
+      selected.remove(value);
+    }
+  }
+
+  Future<void> _copyPaths(List<String> paths, {LocalFiles? local}) async {
+    final files = _files;
+    if (files == null || paths.isEmpty) return;
+    try {
+      await Clipboard.setData(ClipboardData(text: paths.join('\n')));
+      if (mounted && identical(files, _files)) {
+        setState(
+            () => _clipboard = (channel: files, local: local, paths: paths));
+      }
+    } on PlatformException {
+      _clipboardUnavailable();
+    }
+  }
+
+  void _clipboardUnavailable() {
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+      content:
+          Text(l.text('Clipboard is unavailable', 'Буфер обмена недоступен')),
+    ));
+  }
+
+  bool _canPaste({required bool toLocal}) {
+    final source = _clipboard;
+    return !_busy &&
+        !_localBusy &&
+        _local != null &&
+        source != null &&
+        identical(source.channel, _files) &&
+        (source.local == null) == toLocal;
+  }
+
+  Future<void> _pastePaths({required bool toLocal}) async {
+    if (!_canPaste(toLocal: toLocal)) return;
+    final source = _clipboard!;
+    final remote = _loadedPath;
+    final directory = _directory;
+    try {
+      final current = await Clipboard.getData(Clipboard.kTextPlain);
+      if (!mounted ||
+          !_canPaste(toLocal: toLocal) ||
+          !identical(source.paths, _clipboard?.paths) ||
+          current?.text != source.paths.join('\n') ||
+          remote != _loadedPath ||
+          directory != _directory) return;
+      if (toLocal) {
+        await _downloadPaths(source.paths);
+      } else {
+        _uploadPaths(source.paths, source.channel, remote, local: source.local);
+      }
+    } on PlatformException {
+      _clipboardUnavailable();
+    }
+  }
+
+  Widget _focusFileList({
+    required FocusNode focus,
+    required bool local,
+    required Widget child,
+  }) =>
+      Focus(
+        focusNode: focus,
+        child: Listener(
+          behavior: HitTestBehavior.translucent,
+          onPointerDown: (_) => focus.requestFocus(),
+          child: GestureDetector(
+            onSecondaryTapUp: (details) async {
+              focus.requestFocus();
+              if (!_canPaste(toLocal: local)) return;
+              final action = await showYesDeskContextMenu(
+                context,
+                details.globalPosition,
+                _menu({_Action.paste: true}),
+              );
+              if (mounted && action == _Action.paste) {
+                await _pastePaths(toLocal: local);
+              }
+            },
+            child: child,
+          ),
+        ),
+      );
+
+  Map<ShortcutActivator, VoidCallback> _listShortcuts({
+    required bool local,
+    required VoidCallback selectAll,
+    required VoidCallback copy,
+  }) =>
+      {
+        for (final (key, action) in [
+          (LogicalKeyboardKey.keyA, selectAll),
+          (LogicalKeyboardKey.keyC, copy),
+          (
+            LogicalKeyboardKey.keyV,
+            () => unawaited(_pastePaths(toLocal: local))
+          ),
+        ]) ...{
+          SingleActivator(key, control: true, includeRepeats: false): action,
+          SingleActivator(key, meta: true, includeRepeats: false): action,
+        },
+        const SingleActivator(LogicalKeyboardKey.insert,
+            shift: true,
+            includeRepeats: false): () => _pastePaths(toLocal: local),
+      };
+
   Future<void> _act(_Action action, SftpName entry) async {
     final files = _files;
-    if (files == null) return;
+    if (files == null || _busy) return;
     final parent = _loadedPath;
     final path = remoteChild(parent, entry.filename);
+    final targets = _selected.contains(entry.filename) ? _selection : [entry];
     switch (action) {
       case _Action.download:
-        await _download([entry]);
+        await _download(targets);
+      case _Action.upload:
+        break;
+      case _Action.copy:
+        await _copyPaths(targets
+            .where((item) => item.attr.isFile)
+            .map((item) => remoteChild(parent, item.filename))
+            .toList());
+      case _Action.paste:
+        await _pastePaths(toLocal: false);
       case _Action.delete:
-        await _delete([entry]);
+        await _delete(targets);
       case _Action.rename:
         final name = await sshTextDialog(
             context, l, l.text('Rename', 'Переименовать'),
@@ -540,21 +699,38 @@ class _SftpExplorerState extends State<SftpExplorer> {
 
   String _label(_Action action) => switch (action) {
         _Action.download => l.text('Download', 'Скачать'),
+        _Action.upload => l.text('Upload', 'Загрузить'),
+        _Action.copy => l.text('Copy file paths', 'Копировать пути файлов'),
+        _Action.paste => l.text('Paste files', 'Вставить файлы'),
         _Action.edit => l.text('Edit text', 'Редактировать текст'),
         _Action.rename => l.text('Rename', 'Переименовать'),
         _Action.delete => l.delete,
         _Action.properties => l.text('Properties', 'Свойства'),
       };
 
-  List<PopupMenuEntry<_Action>> _menu(SftpName entry) => [
-        for (final action in _Action.values)
-          if ((action != _Action.edit && action != _Action.download) ||
-              (entry.attr.isFile &&
-                  (action != _Action.download ||
-                      !widget.twoPanes ||
-                      _local != null)))
-            PopupMenuItem(value: action, child: Text(_label(action))),
+  List<PopupMenuEntry<_Action>> _menu(Map<_Action, bool> actions) => [
+        for (final action in actions.entries)
+          PopupMenuItem(
+            value: action.key,
+            enabled: action.value,
+            child: Text(_label(action.key)),
+          ),
       ];
+
+  List<PopupMenuEntry<_Action>> _remoteMenu(SftpName entry) {
+    final file = entry.attr.isFile;
+    final targets = _selected.contains(entry.filename) ? _selection : [entry];
+    final hasFiles = targets.any((item) => item.attr.isFile);
+    return _menu({
+      _Action.download: hasFiles && (!widget.twoPanes || _local != null),
+      _Action.copy: hasFiles,
+      if (widget.twoPanes) _Action.paste: _canPaste(toLocal: false),
+      _Action.edit: file,
+      _Action.rename: true,
+      _Action.delete: true,
+      _Action.properties: true,
+    });
+  }
 
   Widget _remotePane(SftpFiles files) {
     final visible = _visible;
@@ -610,7 +786,11 @@ class _SftpExplorerState extends State<SftpExplorer> {
                 Expanded(
                     child: TextField(
                   controller: _search,
-                  onChanged: (_) => setState(() {}),
+                  onChanged: (_) => setState(() {
+                    _selected.retainAll(
+                        _visible.map((entry) => entry.filename).toSet());
+                    _remoteAnchor = null;
+                  }),
                   decoration: InputDecoration(
                     labelText: l.text('Search files', 'Поиск файлов'),
                     prefixIcon: const Icon(Icons.search, size: 18),
@@ -676,116 +856,124 @@ class _SftpExplorerState extends State<SftpExplorer> {
                   bindings: _busy
                       ? const {}
                       : {
-                          const SingleActivator(LogicalKeyboardKey.f5): () =>
-                              _navigate(_loadedPath),
-                          const SingleActivator(LogicalKeyboardKey.delete):
-                              () => _delete(_selection),
-                          const SingleActivator(LogicalKeyboardKey.f2): () {
+                          const SingleActivator(LogicalKeyboardKey.f5,
+                                  includeRepeats: false):
+                              () => _navigate(_loadedPath),
+                          const SingleActivator(LogicalKeyboardKey.delete,
+                              includeRepeats: false): () => _delete(_selection),
+                          const SingleActivator(LogicalKeyboardKey.f2,
+                              includeRepeats: false): () {
                             if (_selection.length == 1) {
                               unawaited(_act(_Action.rename, _selection.first));
                             }
                           },
-                          const SingleActivator(LogicalKeyboardKey.keyA,
-                                  control: true):
-                              () => setState(() => _selected.addAll(
-                                  visible.map((entry) => entry.filename))),
+                          ..._listShortcuts(
+                            local: false,
+                            selectAll: () => setState(() => _selected.addAll(
+                                visible.map((entry) => entry.filename))),
+                            copy: () => _copyPaths(_selection
+                                .where((entry) => entry.attr.isFile)
+                                .map((entry) =>
+                                    remoteChild(_loadedPath, entry.filename))
+                                .toList()),
+                          ),
                         },
-                  child: Focus(
-                    child: Builder(
-                        builder: (context) => ListView.builder(
-                              itemCount: visible.length,
-                              itemBuilder: (_, i) {
-                                final entry = visible[i];
-                                final name = entry.filename;
-                                final tile = GestureDetector(
-                                  onDoubleTap: _busy
-                                      ? null
-                                      : () {
-                                          if (entry.attr.isDirectory) {
-                                            unawaited(_navigate(remoteChild(
-                                                _loadedPath, name)));
-                                          } else if (entry.attr.isFile) {
-                                            unawaited(
-                                                _act(_Action.edit, entry));
-                                          }
-                                        },
-                                  onSecondaryTapDown: _busy
-                                      ? null
-                                      : (event) async {
-                                          final overlay = Overlay.of(context)
-                                              .context
-                                              .findRenderObject()! as RenderBox;
-                                          final result =
-                                              await showMenu<_Action>(
-                                            context: context,
-                                            position: RelativeRect.fromSize(
-                                                overlay.globalToLocal(
-                                                        event.globalPosition) &
-                                                    Size.zero,
-                                                overlay.size),
-                                            items: _menu(entry),
-                                          );
-                                          if (mounted && result != null) {
-                                            await _act(result, entry);
-                                          }
-                                        },
-                                  child: ListTile(
-                                    dense: true,
-                                    leading: Checkbox(
-                                      value: _selected.contains(name),
-                                      onChanged: (value) {
-                                        Focus.of(context).requestFocus();
-                                        setState(() => value!
-                                            ? _selected.add(name)
-                                            : _selected.remove(name));
-                                      },
-                                    ),
-                                    title: Text(name,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis),
-                                    subtitle: Text([
-                                      if (entry.attr.isDirectory)
-                                        l.text('Directory', 'Каталог')
-                                      else if (entry.attr.isSymbolicLink)
-                                        l.text('Link', 'Ссылка')
-                                      else if (entry.attr.size != null)
-                                        '${entry.attr.size} ${l.text('B', 'Б')}',
-                                      formatYesDeskTime(entry.attr.modifyTime),
-                                    ].join('   ')),
-                                    onTap: () {
-                                      Focus.of(context).requestFocus();
-                                      setState(() => _selected.contains(name)
-                                          ? _selected.remove(name)
-                                          : _selected.add(name));
-                                    },
-                                    trailing: PopupMenuButton<_Action>(
-                                      enabled: !_busy,
-                                      tooltip: l.text(
-                                          'File actions', 'Действия с файлом'),
-                                      onSelected: (action) =>
-                                          _act(action, entry),
-                                      itemBuilder: (_) => _menu(entry),
-                                    ),
-                                  ),
-                                );
-                                if (!widget.twoPanes ||
-                                    !entry.attr.isFile ||
-                                    _local == null ||
-                                    _busy) {
-                                  return tile;
-                                }
-                                final entries = _selected.contains(name)
-                                    ? _selection
-                                        .where((entry) => entry.attr.isFile)
-                                        .toList()
-                                    : [entry];
-                                return Draggable<List<SftpName>>(
-                                  data: entries,
-                                  feedback: _dragLabel(name, entries.length),
-                                  child: tile,
-                                );
+                  child: _focusFileList(
+                    focus: _remoteFocus,
+                    local: false,
+                    child: ListView.builder(
+                      controller: _remoteScroll,
+                      itemCount: visible.length,
+                      itemBuilder: (_, i) {
+                        final entry = visible[i];
+                        final name = entry.filename;
+                        final tile = GestureDetector(
+                          onDoubleTap: _busy
+                              ? null
+                              : () {
+                                  if (entry.attr.isDirectory) {
+                                    unawaited(_navigate(
+                                        remoteChild(_loadedPath, name)));
+                                  } else if (entry.attr.isFile) {
+                                    unawaited(_act(_Action.edit, entry));
+                                  }
+                                },
+                          onSecondaryTapUp: _busy
+                              ? null
+                              : (event) async {
+                                  _remoteFocus.requestFocus();
+                                  final result = await showYesDeskContextMenu(
+                                    context,
+                                    event.globalPosition,
+                                    _remoteMenu(entry),
+                                  );
+                                  if (mounted && result != null) {
+                                    await _act(result, entry);
+                                  }
+                                },
+                          child: ListTile(
+                            dense: true,
+                            leading: Checkbox(
+                              value: _selected.contains(name),
+                              onChanged: (value) {
+                                _remoteFocus.requestFocus();
+                                _remoteAnchor = name;
+                                setState(() => value!
+                                    ? _selected.add(name)
+                                    : _selected.remove(name));
                               },
-                            )),
+                            ),
+                            title: Text(name,
+                                maxLines: 1, overflow: TextOverflow.ellipsis),
+                            subtitle: Text([
+                              if (entry.attr.isDirectory)
+                                l.text('Directory', 'Каталог')
+                              else if (entry.attr.isSymbolicLink)
+                                l.text('Link', 'Ссылка')
+                              else if (entry.attr.size != null)
+                                '${entry.attr.size} ${l.text('B', 'Б')}',
+                              formatYesDeskTime(entry.attr.modifyTime),
+                            ].join('   ')),
+                            onTap: () {
+                              _remoteFocus.requestFocus();
+                              setState(() {
+                                _selectFile(
+                                    _selected,
+                                    visible.map((e) => e.filename).toList(),
+                                    name,
+                                    _remoteAnchor);
+                                if (!HardwareKeyboard.instance.isShiftPressed) {
+                                  _remoteAnchor = name;
+                                }
+                              });
+                            },
+                            trailing: PopupMenuButton<_Action>(
+                              enabled: !_busy,
+                              tooltip:
+                                  l.text('File actions', 'Действия с файлом'),
+                              onSelected: (action) => _act(action, entry),
+                              itemBuilder: (_) => _remoteMenu(entry),
+                            ),
+                          ),
+                        );
+                        if (!widget.twoPanes ||
+                            !entry.attr.isFile ||
+                            _local == null ||
+                            _busy) {
+                          return tile;
+                        }
+                        final entries = _selected.contains(name)
+                            ? _selection
+                                .where((entry) => entry.attr.isFile)
+                                .toList()
+                            : [entry];
+                        return Draggable<List<SftpName>>(
+                          data: entries,
+                          feedback: _dragLabel(name, entries.length),
+                          child: tile,
+                        );
+                      },
+                    ),
                   ),
                 ),
               ),
@@ -794,6 +982,34 @@ class _SftpExplorerState extends State<SftpExplorer> {
         ),
       ),
     );
+  }
+
+  List<String> _localTargets(FileSystemEntity entry) =>
+      _localSelected.contains(entry.path)
+          ? _localSelected.toList()
+          : [entry.path];
+
+  List<PopupMenuEntry<_Action>> _localMenu(FileSystemEntity entry) => _menu({
+        _Action.upload: entry is File,
+        _Action.copy: entry is File,
+        _Action.paste: _canPaste(toLocal: true),
+      });
+
+  Future<void> _localMenuAction(
+      _Action action, FileSystemEntity entry, SftpFiles files) async {
+    final local = _local;
+    if (_busy || _localBusy || local == null || !identical(files, _files))
+      return;
+    switch (action) {
+      case _Action.upload:
+        _uploadPaths(_localTargets(entry), files, _loadedPath, local: local);
+      case _Action.copy:
+        await _copyPaths(_localTargets(entry), local: local);
+      case _Action.paste:
+        await _pastePaths(toLocal: true);
+      default:
+        break;
+    }
   }
 
   Widget _localPane(SftpFiles files) {
@@ -844,39 +1060,111 @@ class _SftpExplorerState extends State<SftpExplorer> {
             ]),
             if (directory != null) SelectableText(directory, maxLines: 2),
             Expanded(
-              child: ListView.builder(
-                itemCount: _localEntries.length,
-                itemBuilder: (_, i) {
-                  final entry = _localEntries[i];
-                  final tile = ListTile(
-                    dense: true,
-                    leading: entry is File
-                        ? Checkbox(
-                            value: _localSelected.contains(entry.path),
-                            onChanged: (value) => setState(() => value!
-                                ? _localSelected.add(entry.path)
-                                : _localSelected.remove(entry.path)),
-                          )
-                        : Icon(entry is Directory
-                            ? Icons.folder_outlined
-                            : Icons.link),
-                    title: Text(p.basename(entry.path),
-                        maxLines: 1, overflow: TextOverflow.ellipsis),
-                    onTap: entry is Directory && local != null && !_localBusy
-                        ? () => _localAction(
-                            () => _localNavigate(local, entry.path))
-                        : null,
-                  );
-                  if (entry is! File || _busy || _localBusy) return tile;
-                  final paths = _localSelected.contains(entry.path)
-                      ? _localSelected.toList()
-                      : [entry.path];
-                  return Draggable<List<String>>(
-                    data: paths,
-                    feedback: _dragLabel(p.basename(entry.path), paths.length),
-                    child: tile,
-                  );
-                },
+              child: CallbackShortcuts(
+                bindings: _busy || _localBusy || local == null
+                    ? const {}
+                    : {
+                        ..._listShortcuts(
+                          local: true,
+                          selectAll: () => setState(() => _localSelected.addAll(
+                              _localEntries
+                                  .whereType<File>()
+                                  .map((entry) => entry.path))),
+                          copy: () =>
+                              _copyPaths(_localSelected.toList(), local: local),
+                        ),
+                        if (directory != null)
+                          const SingleActivator(LogicalKeyboardKey.f5,
+                                  includeRepeats: false):
+                              () => _localAction(
+                                  () => _localNavigate(local, directory)),
+                      },
+                child: _focusFileList(
+                  focus: _localFocus,
+                  local: true,
+                  child: ListView.builder(
+                    controller: _localScroll,
+                    itemCount: _localEntries.length,
+                    itemBuilder: (_, i) {
+                      final entry = _localEntries[i];
+                      final tile = GestureDetector(
+                        onSecondaryTapUp: _busy || _localBusy
+                            ? null
+                            : (event) async {
+                                _localFocus.requestFocus();
+                                final action = await showYesDeskContextMenu(
+                                    context,
+                                    event.globalPosition,
+                                    _localMenu(entry));
+                                if (mounted && action != null) {
+                                  await _localMenuAction(action, entry, files);
+                                }
+                              },
+                        child: ListTile(
+                          dense: true,
+                          leading: entry is File
+                              ? Checkbox(
+                                  value: _localSelected.contains(entry.path),
+                                  onChanged: (value) {
+                                    _localFocus.requestFocus();
+                                    _localAnchor = entry.path;
+                                    setState(() => value!
+                                        ? _localSelected.add(entry.path)
+                                        : _localSelected.remove(entry.path));
+                                  },
+                                )
+                              : Icon(entry is Directory
+                                  ? Icons.folder_outlined
+                                  : Icons.link),
+                          title: Text(p.basename(entry.path),
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                          onTap: _localBusy || local == null
+                              ? null
+                              : () {
+                                  _localFocus.requestFocus();
+                                  if (entry is Directory) {
+                                    unawaited(_localAction(() =>
+                                        _localNavigate(local, entry.path)));
+                                  } else if (entry is File) {
+                                    setState(() {
+                                      _selectFile(
+                                          _localSelected,
+                                          _localEntries
+                                              .whereType<File>()
+                                              .map((e) => e.path)
+                                              .toList(),
+                                          entry.path,
+                                          _localAnchor);
+                                      if (!HardwareKeyboard
+                                          .instance.isShiftPressed) {
+                                        _localAnchor = entry.path;
+                                      }
+                                    });
+                                  }
+                                },
+                          trailing: PopupMenuButton<_Action>(
+                            enabled: !_busy && !_localBusy,
+                            tooltip:
+                                l.text('File actions', 'Действия с файлом'),
+                            onSelected: (action) =>
+                                _localMenuAction(action, entry, files),
+                            itemBuilder: (_) => _localMenu(entry),
+                          ),
+                        ),
+                      );
+                      if (entry is! File || _busy || _localBusy) return tile;
+                      final paths = _localSelected.contains(entry.path)
+                          ? _localSelected.toList()
+                          : [entry.path];
+                      return Draggable<List<String>>(
+                        data: paths,
+                        feedback:
+                            _dragLabel(p.basename(entry.path), paths.length),
+                        child: tile,
+                      );
+                    },
+                  ),
+                ),
               ),
             ),
           ],

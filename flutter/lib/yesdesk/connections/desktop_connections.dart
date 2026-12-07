@@ -91,7 +91,8 @@ class DesktopConnections {
     );
   }
 
-  Future<void> _openUnattended(String id, String device, String key) async {
+  Future<void> _openUnattended(
+      String id, String device, String key, String windowsSession) async {
     if (_disposed || bind.isIncomingOnly()) {
       throw UnsupportedError('Outgoing remote desktop is unavailable');
     }
@@ -103,6 +104,7 @@ class DesktopConnections {
       managementUrl: credentials.managementUrl,
       operator: credentials.operator,
       token: credentials.token,
+      windowsSession: windowsSession,
     );
     if (launch.isEmpty) throw StateError('Corporate launch failed');
     await rustDeskWinManager.newRemoteDesktop(id, corporateLaunch: launch);

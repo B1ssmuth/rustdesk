@@ -29,6 +29,7 @@ class ManagedWorkspace extends StatefulWidget {
       required this.query,
       required this.tiles,
       required this.favorites,
+      this.visible = true,
       required this.onConnect,
       this.onUnattended,
       this.api,
@@ -38,10 +39,12 @@ class ManagedWorkspace extends StatefulWidget {
   final String query;
   final bool tiles;
   final bool favorites;
+  final bool visible;
   final WorkspaceApi? api;
   final CorporateSession? session;
   final Future<void> Function(String id) onConnect;
-  final Future<void> Function(String id, String device, String key)?
+  final Future<void> Function(
+          String id, String device, String key, String windowsSession)?
       onUnattended;
 
   @override
@@ -54,14 +57,25 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   Timer? _search;
   late final Timer _refresh;
   late final Timer _durationTick;
-  int _offset = 0;
+  static const _pageSize = 100;
+  final _catalogScroll = ScrollController();
+  final _collapsedFolders = <String>{};
+  final _rows = <String, Map<String, dynamic>>{};
+  List<Map<String, dynamic>> _visibleRows = [];
+  List<({int depth, String? folder, String label, Map<String, dynamic>? row})>
+      _directory = [];
+  Map<String, dynamic>? _catalog;
+  Object? _catalogError;
+  int _nextOffset = 0;
+  int _catalogGeneration = 0;
+  bool _hasNext = false;
+  bool _catalogLoading = false;
   String? _hotel;
   String _statusFilter = 'all';
   String _sort = 'hostname';
   final _columns = {'user', 'status', 'id'};
   Map<String, dynamic>? _selected;
   Future<dynamic>? _history;
-  late Future<dynamic> _data;
   String? _notice;
   bool _treeVisible = true;
   bool _launching = false;
@@ -73,15 +87,15 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   @override
   void initState() {
     super.initState();
-    _load();
-    _refresh = Timer.periodic(
-        const Duration(seconds: 30),
-        (_) => setState(() {
-              _load();
-              _loadHistory();
-            }));
+    _catalogScroll.addListener(_loadNearEnd);
+    if (widget.visible) _load(reset: true);
+    _refresh = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (!widget.visible) return;
+      _load();
+      if (_selected != null) setState(_loadHistory);
+    });
     _durationTick = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (_selected != null) setState(() {});
+      if (widget.visible && _selected != null) setState(() {});
     });
   }
 
@@ -91,12 +105,10 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     if (old.query != widget.query || old.favorites != widget.favorites) {
       _search?.cancel();
       _search = Timer(const Duration(milliseconds: 250), () {
-        if (mounted)
-          setState(() {
-            _offset = 0;
-            _load();
-          });
+        if (mounted) _load(reset: true);
       });
+    } else if (widget.visible && !old.visible) {
+      _load();
     }
   }
 
@@ -105,18 +117,90 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     _search?.cancel();
     _refresh.cancel();
     _durationTick.cancel();
+    _catalogScroll.dispose();
     super.dispose();
   }
 
-  void _load() {
-    _data = _loadCatalog({
+  String _rowKey(Map<String, dynamic> row) {
+    if (row['ad_id'] case final Object id) return 'ad:$id';
+    if (row['device_id'] case final Object id) return 'device:$id';
+    return 'host:${row['dns_name'] ?? row['hostname']}';
+  }
+
+  void _loadNearEnd() {
+    if (widget.visible &&
+        _catalogScroll.hasClients &&
+        _catalogScroll.position.hasContentDimensions &&
+        _catalogScroll.position.extentAfter < 320 &&
+        _hasNext &&
+        _catalogError == null) {
+      _load(append: true);
+    }
+  }
+
+  Future<void> _load({bool reset = false, bool append = false}) async {
+    if (_catalogLoading && !reset) return;
+    if (reset) {
+      _hasNext = false;
+      if (_catalogScroll.hasClients) _catalogScroll.jumpTo(0);
+      _catalog = null;
+      _rows.clear();
+      _visibleRows = [];
+      _directory = [];
+      _nextOffset = 0;
+    }
+    final generation = ++_catalogGeneration;
+    final limit = append ? _nextOffset + _pageSize : _nextOffset;
+    final query = {
       'q': widget.query.trim(),
       if (_hotel case final String hotel) 'hotel': hotel,
       'status': _statusFilter,
       'favorites': '${widget.favorites}',
       'sort': _sort,
-      'offset': '$_offset',
+    };
+    setState(() {
+      _catalogError = null;
+      _catalogLoading = true;
     });
+    try {
+      final rows = <String, Map<String, dynamic>>{};
+      var offset = append ? _nextOffset : 0;
+      late Map<String, dynamic> page;
+      Map<String, dynamic>? catalog;
+      do {
+        page = await _loadCatalog({...query, 'offset': '$offset'})
+            as Map<String, dynamic>;
+        if (!mounted || generation != _catalogGeneration) return;
+        catalog ??= page;
+        for (final row in (page['rows'] as List).cast<Map<String, dynamic>>()) {
+          rows[_rowKey(row)] = row;
+        }
+        offset += _pageSize;
+      } while (offset < limit && page['has_next'] == true);
+      setState(() {
+        _catalog = append ? _catalog : catalog;
+        if (!append) _rows.clear();
+        // Keep the freshest copy when a row moves between offset pages.
+        _rows.addAll(rows);
+        _visibleRows = _rows.values.toList(growable: false);
+        _nextOffset = offset;
+        _hasNext = page['has_next'] == true;
+        _catalogLoading = false;
+        _directory = _directoryEntries();
+        if (_selected case final selected?) {
+          _selected = _rows[_rowKey(selected)] ?? selected;
+        }
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _loadNearEnd();
+      });
+    } catch (error) {
+      if (!mounted || generation != _catalogGeneration) return;
+      setState(() {
+        _catalogLoading = false;
+        _catalogError = error;
+      });
+    }
   }
 
   Future<dynamic> _loadCatalog(Map<String, String> query) async {
@@ -188,8 +272,8 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
         setState(() {
           row['favorite'] = favorite ?? row['favorite'];
           row['group_name'] = group ?? row['group_name'];
-          _load();
         });
+      if (mounted) _load();
     } catch (_) {
       if (mounted)
         setState(() => _notice = t('Could not update device preferences.',
@@ -198,9 +282,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   }
 
   bool _matchesSelection(Map<String, dynamic> row) =>
-      _selected != null &&
-      _selected?['device_id'] == row['device_id'] &&
-      _selected?['ad_id'] == row['ad_id'];
+      _selected != null && _rowKey(_selected!) == _rowKey(row);
 
   Widget _record(Map<String, dynamic> row) {
     return ListTile(
@@ -391,6 +473,56 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     }
   }
 
+  Future<String?> _chooseWindowsSession(Object? inventory) async {
+    // Older Management versions support the original Console-only handshake.
+    if (inventory == null) return '';
+    final choices = <String, (String, String, String)>{};
+    for (final entry in (inventory as List).whereType<Map>()) {
+      if (entry
+          case {
+            'session_id': final int id,
+            'logon_us': final int logon,
+            'username': final String username,
+            'transport': final String transport,
+            'state': final String state,
+          }
+          when id > 0 &&
+              (transport == 'console' || transport == 'rdp') &&
+              (state == 'active' || state == 'locked')) {
+        choices['$id:$logon:${transport == 'rdp' ? 1 : 0}'] =
+            (transport, username, state);
+      }
+    }
+    if (choices.isEmpty) return 'console';
+    if (choices.length == 1) return choices.keys.single;
+    return showDialog<String>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: Text(t('Select a Windows session', 'Выберите сеанс Windows')),
+        children: [
+          for (final choice in choices.entries)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, choice.key),
+              child: ListTile(
+                leading: Icon(choice.value.$1 == 'rdp'
+                    ? Icons.desktop_windows_outlined
+                    : Icons.computer_outlined),
+                title: Text(
+                    '${choice.value.$1 == 'rdp' ? 'RDP' : 'Console'} · ${choice.value.$2}'),
+                subtitle: Text(choice.value.$3 == 'locked'
+                    ? t('Locked', 'Заблокирован')
+                    : t('Active', 'Активен')),
+              ),
+            ),
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(t('Cancel', 'Отмена')),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _launchUnattended(String id, String device) async {
     setState(() {
       _launching = true;
@@ -406,7 +538,10 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
             'yesdesk_id': final String deskId,
             'endpoint_key': final String key,
           } when target == device && deskId == id) {
-        await widget.onUnattended!(id, device, key);
+        final session = await _chooseWindowsSession(result['windows_sessions']);
+        if (mounted && session != null) {
+          await widget.onUnattended!(id, device, key, session);
+        }
       } else {
         throw StateError('Corporate device identity changed');
       }
@@ -454,9 +589,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
           Text(t('A valid YES Desk ID is required.',
               'Требуется корректный YES Desk ID.')),
         if (row['active_rdp'] == true)
-          Text(
-              t('An RDP session is active. Signing in to the local console may interrupt it.',
-                  'Активен RDP-сеанс. Вход в локальную консоль может прервать его.'),
+          Text(t('An RDP session is active.', 'Активен RDP-сеанс.'),
               style: TextStyle(color: YesDeskColors.of(context).warning)),
         if (warning != null)
           Text(warning,
@@ -481,12 +614,11 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
           ),
       ]);
 
-  void _choose(String? hotel) => setState(() {
-        _hotel = hotel;
-        _offset = 0;
-        _selected = null;
-        _load();
-      });
+  void _choose(String? hotel) {
+    _hotel = hotel;
+    _selected = null;
+    _load(reset: true);
+  }
 
   Iterable<(String, String)> _folderPath(Map<String, dynamic> row) sync* {
     if (row['ad_tree'] case final List nodes when nodes.isNotEmpty) {
@@ -512,9 +644,10 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     }
   }
 
-  Widget _directoryComputers(List<Map<String, dynamic>> rows) {
+  List<({int depth, String? folder, String label, Map<String, dynamic>? row})>
+      _directoryEntries() {
     final root = _DirectoryFolder('');
-    for (final row in rows) {
+    for (final row in _rows.values) {
       var parent = root;
       for (final (id, label) in _folderPath(row)) {
         parent = parent.children.putIfAbsent(id, () => _DirectoryFolder(label));
@@ -522,178 +655,203 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
       parent.computers.add(row);
     }
 
-    List<Widget> children(_DirectoryFolder folder, List<String> ancestry) => [
-          for (final child in folder.children.entries)
-            ExpansionTile(
-              key: PageStorageKey(jsonEncode([...ancestry, child.key])),
-              initiallyExpanded: true,
-              title: Text(ancestry.isEmpty
-                  ? _hotelName(child.value.label)
-                  : child.value.label),
-              childrenPadding: const EdgeInsetsDirectional.only(start: 16),
-              children: children(child.value, [...ancestry, child.key]),
-            ),
-          ...folder.computers.map(_record),
-        ];
+    return _flattenDirectory(root, []).toList();
+  }
 
-    return ListView(children: children(root, []));
+  Iterable<
+          ({
+            int depth,
+            String? folder,
+            String label,
+            Map<String, dynamic>? row
+          })>
+      _flattenDirectory(_DirectoryFolder folder, List<String> ancestry) sync* {
+    for (final child in folder.children.entries) {
+      final path = [...ancestry, child.key];
+      final key = jsonEncode(path);
+      yield (
+        depth: ancestry.length,
+        folder: key,
+        label: ancestry.isEmpty
+            ? _hotelName(child.value.label)
+            : child.value.label,
+        row: null,
+      );
+      if (!_collapsedFolders.contains(key)) {
+        yield* _flattenDirectory(child.value, path);
+      }
+    }
+    for (final row in folder.computers) {
+      yield (depth: ancestry.length, folder: null, label: '', row: row);
+    }
+  }
+
+  Widget _directoryRow(int index) {
+    final entry = _directory[index];
+    final folder = entry.folder;
+    final expanded = !_collapsedFolders.contains(folder);
+    return Padding(
+      padding: EdgeInsetsDirectional.only(start: 16.0 * entry.depth),
+      child: folder == null
+          ? _record(entry.row!)
+          : ListTile(
+              key: ValueKey(folder),
+              leading: Icon(expanded ? Icons.expand_more : Icons.chevron_right),
+              title: Text(entry.label),
+              onTap: () {
+                setState(() {
+                  if (!_collapsedFolders.add(folder)) {
+                    _collapsedFolders.remove(folder);
+                  }
+                  _directory = _directoryEntries();
+                });
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) _loadNearEnd();
+                });
+              },
+            ),
+    );
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<dynamic>(
-        future: _data,
-        builder: (context, snapshot) {
-          if (snapshot.hasError) {
-            final error = snapshot.error;
-            return Center(
-                child: TextButton(
-                    onPressed: () => setState(_load),
-                    child: Text(error is CorporateApiError &&
-                            [401, 403].contains(error.statusCode)
-                        ? t('Directory access denied.',
-                            'Доступ к каталогу запрещён.')
-                        : t('Directory unavailable. Retry',
-                            'Каталог недоступен. Повторить'))));
-          }
-          if (!snapshot.hasData)
-            return const Center(child: CircularProgressIndicator());
-          final data = snapshot.data as Map<String, dynamic>;
-          final rows = (data['rows'] as List).cast<Map<String, dynamic>>();
-          final sync = data['sync'] as Map<String, dynamic>?;
-          final hotels = data['hotels'] as List? ?? [];
-          return Column(children: [
-            Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
-              IconButton(
-                  icon: const Icon(Icons.account_tree_outlined),
-                  tooltip: t('Hotels', 'Отели'),
-                  onPressed: () =>
-                      setState(() => _treeVisible = !_treeVisible)),
-              IconButton(
-                  icon: const Icon(Icons.refresh),
-                  tooltip: t('Refresh', 'Обновить'),
-                  onPressed: () => setState(_load)),
-              DropdownButton<String>(
-                value: _statusFilter,
-                onChanged: (value) => setState(() {
-                  _statusFilter = value!;
-                  _offset = 0;
-                  _selected = null;
-                  _load();
+  Widget build(BuildContext context) {
+    final data = _catalog;
+    final error = _catalogError;
+    if (data == null) {
+      if (error == null) {
+        return const Center(child: CircularProgressIndicator());
+      }
+      return Center(
+          child: TextButton(
+              onPressed: _load,
+              child: Text(error is CorporateApiError &&
+                      [401, 403].contains(error.statusCode)
+                  ? t('Directory access denied.', 'Доступ к каталогу запрещён.')
+                  : t('Directory unavailable. Retry',
+                      'Каталог недоступен. Повторить'))));
+    }
+    final rows = _visibleRows;
+    final sync = data['sync'] as Map<String, dynamic>?;
+    final hotels = data['hotels'] as List? ?? [];
+    return Column(children: [
+      Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
+        IconButton(
+            icon: const Icon(Icons.account_tree_outlined),
+            tooltip: t('Hotels', 'Отели'),
+            onPressed: () => setState(() => _treeVisible = !_treeVisible)),
+        IconButton(
+            icon: const Icon(Icons.refresh),
+            tooltip: t('Refresh', 'Обновить'),
+            onPressed: _load),
+        DropdownButton<String>(
+          value: _statusFilter,
+          onChanged: (value) {
+            _statusFilter = value!;
+            _selected = null;
+            _load(reset: true);
+          },
+          items: [
+            for (final entry in {
+              'all': t('All agent statuses', 'Все статусы агента'),
+              'online': t('Agent reporting', 'Агент на связи'),
+              'offline': t('Stale agent status', 'Статус агента устарел'),
+              'no_agent': t('No agent', 'Без агента'),
+            }.entries)
+              DropdownMenuItem(value: entry.key, child: Text(entry.value)),
+          ],
+        ),
+        PopupMenuButton<String>(
+            tooltip: t('Sort', 'Сортировка'),
+            icon: const Icon(Icons.sort),
+            onSelected: (field) {
+              _sort = field;
+              _load(reset: true);
+            },
+            itemBuilder: (_) => [
+                  PopupMenuItem(
+                      value: 'hostname', child: Text(t('Hostname', 'Имя ПК'))),
+                  PopupMenuItem(
+                      value: 'heartbeat',
+                      child: Text(t('Last heartbeat', 'Последняя связь'))),
+                ]),
+        PopupMenuButton<String>(
+            tooltip: t('Columns', 'Колонки'),
+            icon: const Icon(Icons.view_column_outlined),
+            onSelected: (field) => setState(() {
+                  if (!_columns.add(field)) _columns.remove(field);
                 }),
-                items: [
-                  for (final entry in {
-                    'all': t('All agent statuses', 'Все статусы агента'),
-                    'online': t('Agent reporting', 'Агент на связи'),
-                    'offline': t('Stale agent status', 'Статус агента устарел'),
-                    'no_agent': t('No agent', 'Без агента'),
+            itemBuilder: (_) => [
+                  for (final column in {
+                    'user': t('User', 'Пользователь'),
+                    'status': t('Agent status', 'Статус агента'),
+                    'id': 'YES Desk ID'
                   }.entries)
-                    DropdownMenuItem(
-                        value: entry.key, child: Text(entry.value)),
-                ],
-              ),
-              PopupMenuButton<String>(
-                  tooltip: t('Sort', 'Сортировка'),
-                  icon: const Icon(Icons.sort),
-                  onSelected: (field) => setState(() {
-                        _sort = field;
-                        _offset = 0;
-                        _load();
-                      }),
-                  itemBuilder: (_) => [
-                        PopupMenuItem(
-                            value: 'hostname',
-                            child: Text(t('Hostname', 'Имя ПК'))),
-                        PopupMenuItem(
-                            value: 'heartbeat',
-                            child:
-                                Text(t('Last heartbeat', 'Последняя связь'))),
-                      ]),
-              PopupMenuButton<String>(
-                  tooltip: t('Columns', 'Колонки'),
-                  icon: const Icon(Icons.view_column_outlined),
-                  onSelected: (field) => setState(() {
-                        if (!_columns.add(field)) _columns.remove(field);
-                      }),
-                  itemBuilder: (_) => [
-                        for (final column in {
-                          'user': t('User', 'Пользователь'),
-                          'status': t('Agent status', 'Статус агента'),
-                          'id': 'YES Desk ID'
-                        }.entries)
-                          CheckedPopupMenuItem(
-                              value: column.key,
-                              checked: _columns.contains(column.key),
-                              child: Text(column.value)),
-                      ]),
-              if (sync != null)
-                Text(
-                    'AD · ${sync['result'] == 'ok' ? t('Synced', 'Синхронизировано') : t('Sync failed', 'Ошибка синхронизации')} · ${formatYesDeskTime(sync['successful_at'] ?? sync['attempted_at'], seconds: true)}'),
-            ]),
-            if (_notice != null) Text(_notice!),
-            Expanded(child: LayoutBuilder(builder: (context, bounds) {
-              final list = rows.isEmpty
-                  ? Center(
-                      child: Text(
-                          t('No devices found.', 'Устройства не найдены.')))
-                  : widget.tiles
-                      ? GridView.builder(
-                          itemCount: rows.length,
-                          gridDelegate:
-                              const SliverGridDelegateWithMaxCrossAxisExtent(
-                                  maxCrossAxisExtent: 300, mainAxisExtent: 90),
-                          itemBuilder: (_, index) =>
-                              Card(child: _record(rows[index])))
-                      : widget.query.trim().isEmpty
-                          ? _directoryComputers(rows)
-                          : ListView.builder(
-                              itemCount: rows.length,
-                              itemBuilder: (_, index) => _record(rows[index]));
-              final narrow = bounds.maxWidth <
-                  MediaQuery.textScalerOf(context)
-                      .scale(_treeVisible ? 900 : 690);
-              final catalog = !_treeVisible
-                  ? list
-                  : narrow
-                      ? Column(children: [
-                          Expanded(child: _tree(hotels)),
-                          Expanded(flex: 2, child: list),
-                        ])
-                      : Row(children: [
-                          SizedBox(width: 180, child: _tree(hotels)),
-                          const VerticalDivider(width: 1),
-                          Expanded(child: list),
-                        ]);
-              final selected =
-                  rows.where((row) => _matchesSelection(row)).firstOrNull;
-              if (selected == null) return catalog;
-              if (!narrow)
-                return Row(children: [
-                  Expanded(child: catalog),
-                  const VerticalDivider(width: 1),
-                  SizedBox(width: 315, child: _details(selected)),
-                ]);
-              return _details(selected);
-            })),
-            if (_offset > 0 || data['has_next'] == true)
-              Wrap(children: [
-                TextButton(
-                    onPressed: _offset == 0
-                        ? null
-                        : () => setState(() {
-                              _offset -= 100;
-                              _load();
-                            }),
-                    child: Text(t('Previous', 'Назад'))),
-                TextButton(
-                    onPressed: data['has_next'] != true
-                        ? null
-                        : () => setState(() {
-                              _offset += 100;
-                              _load();
-                            }),
-                    child: Text(t('Next', 'Далее'))),
-              ]),
+                    CheckedPopupMenuItem(
+                        value: column.key,
+                        checked: _columns.contains(column.key),
+                        child: Text(column.value)),
+                ]),
+        if (sync != null)
+          Text(
+              'AD · ${sync['result'] == 'ok' ? t('Synced', 'Синхронизировано') : t('Sync failed', 'Ошибка синхронизации')} · ${formatYesDeskTime(sync['successful_at'] ?? sync['attempted_at'], seconds: true)}'),
+      ]),
+      if (_notice != null) Text(_notice!),
+      Expanded(child: LayoutBuilder(builder: (context, bounds) {
+        final list = rows.isEmpty
+            ? Center(
+                child: Text(t('No devices found.', 'Устройства не найдены.')))
+            : widget.tiles
+                ? GridView.builder(
+                    key: const PageStorageKey('managed-catalog'),
+                    controller: _catalogScroll,
+                    itemCount: rows.length,
+                    gridDelegate:
+                        const SliverGridDelegateWithMaxCrossAxisExtent(
+                            maxCrossAxisExtent: 300, mainAxisExtent: 90),
+                    itemBuilder: (_, index) =>
+                        Card(child: _record(rows[index])))
+                : widget.query.trim().isEmpty
+                    ? ListView.builder(
+                        key: const PageStorageKey('managed-catalog'),
+                        controller: _catalogScroll,
+                        itemCount: _directory.length,
+                        itemBuilder: (_, index) => _directoryRow(index))
+                    : ListView.builder(
+                        key: const PageStorageKey('managed-catalog'),
+                        controller: _catalogScroll,
+                        itemCount: rows.length,
+                        itemBuilder: (_, index) => _record(rows[index]));
+        final narrow = bounds.maxWidth <
+            MediaQuery.textScalerOf(context).scale(_treeVisible ? 900 : 690);
+        final catalog = !_treeVisible
+            ? list
+            : narrow
+                ? Column(children: [
+                    Expanded(child: _tree(hotels)),
+                    Expanded(flex: 2, child: list),
+                  ])
+                : Row(children: [
+                    SizedBox(width: 180, child: _tree(hotels)),
+                    const VerticalDivider(width: 1),
+                    Expanded(child: list),
+                  ]);
+        final selected = _selected == null ? null : _rows[_rowKey(_selected!)];
+        if (selected == null) return catalog;
+        if (!narrow)
+          return Row(children: [
+            Expanded(child: catalog),
+            const VerticalDivider(width: 1),
+            SizedBox(width: 315, child: _details(selected)),
           ]);
-        },
-      );
+        return _details(selected);
+      })),
+      if (_catalogLoading) const LinearProgressIndicator(),
+      if (error != null)
+        TextButton(
+          onPressed: _load,
+          child: Text(t(
+              'Directory unavailable. Retry', 'Каталог недоступен. Повторить')),
+        ),
+    ]);
+  }
 }

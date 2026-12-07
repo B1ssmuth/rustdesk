@@ -965,12 +965,15 @@ message CorporateChallengeRequest {
   bytes channel_binding = 2;
   string operator = 3;
   string mode = 4;
+  string windows_session = 5;
+  bool allow_session_switch = 6;
 }
 
 message CorporateChallenge {
   string device_id = 1;
   bytes endpoint_key = 2;
   string issue_proof = 3;
+  bool session_switch_required = 4;
 }
 
 message Message {

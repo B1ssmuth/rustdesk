@@ -47,6 +47,8 @@ class ServerModel with ChangeNotifier {
   final tabController = DesktopTabController(tabType: DesktopTabType.cm);
 
   final List<Client> _clients = [];
+  bool get hasActiveCorporateConnection => _clients.any((client) =>
+      client.corporate && client.authorized && !client.disconnected);
 
   Timer? cmHiddenTimer;
 
@@ -178,7 +180,7 @@ class ServerModel with ChangeNotifier {
             }
           } else {
             _zeroClientLengthCounter = 0;
-            if (!hideCm) showCmWindow();
+            _updateManagerVisibility();
           }
         }
       }
@@ -535,16 +537,19 @@ class ServerModel with ChangeNotifier {
         debugPrint("Failed to decode clientJson '$clientJson', error $e");
       }
     }
-    if (desktopType == DesktopType.cm) {
-      if (_clients.isEmpty) {
-        hideCmWindow();
-      } else if (!hideCm) {
-        showCmWindow();
-      }
-    }
+    if (desktopType == DesktopType.cm) _updateManagerVisibility();
     if (_clients.length != oldClientLenght) {
       notifyListeners();
       if (isAndroid) androidUpdatekeepScreenOn();
+    }
+  }
+
+  void _updateManagerVisibility() {
+    final corporate = hasActiveCorporateConnection;
+    if (_clients.isEmpty || (hideCm && !corporate)) {
+      hideCmWindow();
+    } else {
+      showCmWindow(inactive: corporate);
     }
   }
 
@@ -573,9 +578,7 @@ class ServerModel with ChangeNotifier {
         _clients.removeAt(index_disconnected);
         tabController.remove(index_disconnected);
       }
-      if (desktopType == DesktopType.cm && !hideCm) {
-        showCmWindow();
-      }
+      if (desktopType == DesktopType.cm) _updateManagerVisibility();
       scrollToBottom();
       notifyListeners();
       if (isAndroid && !client.authorized) showLoginDialog(client);
@@ -593,10 +596,16 @@ class ServerModel with ChangeNotifier {
         onTap: () {},
         page: desktop.buildConnectionCard(client)));
     Future.delayed(Duration.zero, () async {
-      if (!hideCm) windowOnTop(null);
+      if (!hideCm && !client.corporate) windowOnTop(null);
     });
     // Only do the hidden task when on Desktop.
-    if (client.authorized && isDesktop) {
+    if (client.corporate) {
+      cmHiddenTimer?.cancel();
+      cmHiddenTimer = null;
+    } else if (client.authorized &&
+        isDesktop &&
+        !hasActiveCorporateConnection) {
+      cmHiddenTimer?.cancel();
       cmHiddenTimer = Timer(const Duration(seconds: 3), () {
         if (!hideCm) windowManager.minimize();
         cmHiddenTimer = null;
@@ -833,12 +842,19 @@ class Client {
 
   RxInt unreadChatMessageCount = 0.obs;
 
+  bool get corporate => peerId.startsWith('corporate:');
+  DateTime connectedAt = DateTime.now();
+
   Client(this.id, this.authorized, this.isFileTransfer, this.isViewCamera,
       this.name, this.peerId, this.keyboard, this.clipboard, this.audio);
 
   Client.fromJson(Map<String, dynamic> json) {
     id = json['id'];
     authorized = json['authorized'];
+    if (json['connected_at_ms'] case final int milliseconds
+        when milliseconds > 0) {
+      connectedAt = DateTime.fromMillisecondsSinceEpoch(milliseconds);
+    }
     isFileTransfer = json['is_file_transfer'];
     // TODO: no entry then default.
     isViewCamera = json['is_view_camera'];

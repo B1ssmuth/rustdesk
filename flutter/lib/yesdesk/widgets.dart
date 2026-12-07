@@ -2,6 +2,20 @@ import 'package:flutter/material.dart';
 
 import 'theme.dart';
 
+Future<T?> showYesDeskContextMenu<T>(
+  BuildContext context,
+  Offset globalPosition,
+  List<PopupMenuEntry<T>> items,
+) {
+  final overlay = Overlay.of(context).context.findRenderObject()! as RenderBox;
+  return showMenu<T>(
+    context: context,
+    position: RelativeRect.fromSize(
+        overlay.globalToLocal(globalPosition) & Size.zero, overlay.size),
+    items: items,
+  );
+}
+
 class YesDeskPanel extends StatelessWidget {
   const YesDeskPanel({super.key, required this.child});
 

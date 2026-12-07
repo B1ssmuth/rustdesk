@@ -176,15 +176,29 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
 
-        match Client::start(
-            &self.handler.get_id(),
-            key,
-            token,
-            conn_type,
-            self.handler.clone(),
-        )
-        .await
+        let peer_id = self.handler.get_id();
+        let connect = || Client::start(&peer_id, key, token, conn_type, self.handler.clone());
+        let mut result = connect().await;
+        if result
+            .as_ref()
+            .is_err_and(|error| error.to_string() == super::CORPORATE_SESSION_SWITCH)
         {
+            let retry = self
+                .handler
+                .lc
+                .write()
+                .unwrap()
+                .corporate
+                .as_mut()
+                .is_some_and(|session| std::mem::replace(&mut session.allow_session_switch, false));
+            if retry {
+                // The service starts the new capture process on the selected session.
+                // A fresh transport obtains its own grant under the same authorization.
+                hbb_common::sleep(1.5).await;
+                result = connect().await;
+            }
+        }
+        match result {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
                 let corporate = self.handler.lc.read().unwrap().corporate.is_some();
                 if corporate && !peer.is_secured() {

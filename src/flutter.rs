@@ -1294,6 +1294,7 @@ pub(crate) fn stage_corporate_launch(
     management_url: String,
     operator: String,
     token: String,
+    windows_session: String,
 ) -> ResultType<String> {
     let valid_name = |text: &str| text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
     let api = reqwest::Url::parse(&management_url)?;
@@ -1305,6 +1306,19 @@ pub(crate) fn stage_corporate_launch(
     {
         bail!("Invalid corporate launch");
     }
+    if !windows_session.is_empty()
+        && windows_session != "console"
+        && !windows_session
+            .split_once(':')
+            .is_some_and(|(id, details)| {
+                id.parse::<u32>().is_ok_and(|id| id > 0)
+                    && details.split_once(':').is_some_and(|(logon, transport)| {
+                        logon.parse::<i64>().is_ok() && matches!(transport, "0" | "1")
+                    })
+            })
+    {
+        bail!("Invalid Windows session");
+    }
     let endpoint = CorporateConnection {
         device: SessionID::parse_str(&device)?,
         endpoint_key: hex::decode(endpoint_key)?.try_into().map_err(|_| anyhow!("Invalid endpoint key"))?,
@@ -1312,6 +1326,9 @@ pub(crate) fn stage_corporate_launch(
         operator,
         mode: "unattended".to_owned(),
         operator_access: token,
+        allow_session_switch: !windows_session.is_empty(),
+        bound_windows_session: Default::default(),
+        windows_session,
     };
     let mut pending = CORPORATE_LAUNCHES.lock().unwrap();
     let now = std::time::Instant::now();

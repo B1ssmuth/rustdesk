@@ -3522,6 +3522,7 @@ class FFI {
   }) {
     closed = false;
     ffiModel.corporateConnection = corporateLaunch != null;
+    if (ffiModel.corporateConnection) ffiModel._viewOnly = true;
     if (isMobile) mobileReset();
     assert(
         (!(isPortForward && isViewCamera)) &&

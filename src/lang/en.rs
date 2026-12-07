@@ -1,6 +1,15 @@
 lazy_static::lazy_static! {
 pub static ref T: std::collections::HashMap<&'static str, &'static str> =
     [
+        ("yesdesk_windows_session_unavailable", "The Windows session has changed or is unavailable. Reopen the computer from the directory."),
+        ("yesdesk_windows_session_busy", "YES Desk is already serving another connection. The Windows session was kept."),
+        ("yesdesk_basic_settings", "Basic settings"),
+        ("yesdesk_admin_settings", "Advanced administration"),
+        ("yesdesk_unlock_admin_settings", "Unlock administrative settings"),
+        ("yesdesk_transport_settings", "Video and network transport"),
+        ("yesdesk_connection_diagnostics", "Connection diagnostics"),
+        ("yesdesk_take_control", "Take control"),
+        ("yesdesk_corporate_indicator", "Corporate connection"),
         ("Online", "Online"),
         ("Offline", "Offline"),
         ("Support", "Support"),

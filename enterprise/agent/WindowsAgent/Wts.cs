@@ -104,7 +104,7 @@ static class Wts
                         ? info.Username : $@"{info.Domain}\{info.Username}";
                     var state = info.State switch
                     {
-                        0 when transport == "rdp" => "active",
+                        0 when transport == "rdp" => IsLocked(entry.Id) == true ? "locked" : "active",
                         0 => IsLocked(entry.Id) switch { true => "locked", false => "active", _ => "other" },
                         1 => "connected",
                         4 => "disconnected",

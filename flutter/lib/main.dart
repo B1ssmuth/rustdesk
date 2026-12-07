@@ -300,11 +300,13 @@ void runConnectionManagerScreen() async {
     desktopIdentity: true,
   );
   final hide = await bind.cmGetConfig(name: "hide_cm") == 'true';
-  gFFI.serverModel.hideCm = hide;
-  if (hide) {
+  final server = gFFI.serverModel;
+  server.hideCm = hide;
+  if (hide && !server.hasActiveCorporateConnection) {
     await hideCmWindow(isStartup: true);
   } else {
-    await showCmWindow(isStartup: true);
+    await showCmWindow(
+        isStartup: true, inactive: server.hasActiveCorporateConnection);
   }
   setResizable(false);
   // Start the uni links handler and redirect links to Native, not for Flutter.
@@ -317,7 +319,7 @@ Size get _initialCmSize => isWindows
     ? Size(kConnectionManagerWindowSizeClosedChat.width, 320)
     : kConnectionManagerWindowSizeClosedChat;
 
-showCmWindow({bool isStartup = false}) async {
+showCmWindow({bool isStartup = false, bool inactive = false}) async {
   if (isStartup) {
     WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
         size: _initialCmSize, alwaysOnTop: true);
@@ -327,8 +329,8 @@ showCmWindow({bool isStartup = false}) async {
       await windowManager.setSizeAlignment(_initialCmSize, Alignment.topRight);
     }
     await Future.wait([
-      windowManager.show(),
-      windowManager.focus(),
+      windowManager.show(inactive: inactive),
+      if (!inactive) windowManager.focus(),
       windowManager.setOpacity(1)
     ]);
     // ensure initial window size to be changed
@@ -338,6 +340,12 @@ showCmWindow({bool isStartup = false}) async {
     }
     _isCmReadyToShow = true;
   } else if (_isCmReadyToShow) {
+    if (inactive && await windowManager.getOpacity() != 1) {
+      await windowManager.setOpacity(1);
+      await windowManager.setAlwaysOnTop(true);
+      await windowManager.show(inactive: true);
+      return;
+    }
     if (await windowManager.getOpacity() != 1) {
       await windowManager.setOpacity(1);
       await windowManager.focus();

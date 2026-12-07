@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/yesdesk/ssh/controllers/ssh_tab.dart';
@@ -165,6 +166,54 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
     expect(run.sent.last, '\x03');
+
+    tab.terminal.write('selected text for copying\r\n');
+    for (var line = 0; line < 70; line++) {
+      tab.terminal.write('Scrollback $line\r\n');
+    }
+    await tester.pump();
+    final render = tester
+        .state<TerminalViewState>(find.byType(TerminalView))
+        .renderTerminal;
+    terminalView.scrollController!.jumpTo(0);
+    await tester.pump();
+    final first = render.localToGlobal(const Offset(2, 2));
+    final last = first.translate(render.cellSize.width * 13, 0);
+    final drag =
+        await tester.startGesture(first, kind: PointerDeviceKind.mouse);
+    await drag.moveTo(last);
+    await drag.up();
+    await tester.pump();
+    terminalView.scrollController!.jumpTo(render.lineHeight * 10);
+    await tester.pump();
+    final sentCount = run.sent.length;
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    expect(run.sent, hasLength(sentCount));
+    expect((clipboardWrites.single as Map)['text'], contains('selected'));
+
+    final rightClick = await tester.startGesture(
+      tester.getCenter(find.byType(TerminalView)),
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await rightClick.up();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Copy'));
+    await tester.pumpAndSettle();
+    expect(clipboardWrites, hasLength(2));
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.insert);
+    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.insert);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.insert);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pumpAndSettle();
+    expect(find.text('Paste multiple lines?'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, 'Paste'));
+    await tester.pumpAndSettle();
+    expect(run.sent, hasLength(sentCount + 1));
 
     await tester.pumpWidget(const SizedBox.shrink());
     tab.dispose();

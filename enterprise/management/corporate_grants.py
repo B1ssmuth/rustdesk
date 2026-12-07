@@ -41,6 +41,9 @@ class EndpointProof(BaseModel):
     handshake: str = Field(pattern=HEX_32)
     timestamp: int = Field(strict=True, ge=0, le=253402300799)
     signature: str = Field(pattern=r"^[0-9a-f]{128}$")
+    windows_session: str | None = Field(
+        default=None, pattern=r"^[1-9][0-9]{0,9}:[0-9]{1,19}:[01]$",
+    )
 
 
 class Redemption(EndpointProof):
@@ -64,15 +67,19 @@ def claims_context(device_id, proof):
         "mode": proof.mode,
         "connection": str(proof.connection_id),
         "handshake": proof.handshake,
+        **({"windows_session": proof.windows_session} if proof.windows_session else {}),
     }
 
 
 def proof_bytes(purpose, device_id, proof, grant_hash=""):
     ctx = claims_context(device_id, proof)
-    return "\n".join((
+    parts = (
         "YES Desk endpoint proof v1", purpose, ctx["device"], ctx["sub"], ctx["mode"],
         ctx["connection"], ctx["handshake"], str(proof.timestamp), grant_hash,
-    )).encode("ascii")
+    )
+    if proof.windows_session is not None:
+        parts += (proof.windows_session,)
+    return "\n".join(parts).encode("ascii")
 
 
 def endpoint_key(db, device_id, *, lock=True):
@@ -179,6 +186,8 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         operator = user["username"]
         if proof.mode == "unattended" and not unattended:
             deny(db, operator, action, device_id, "unattended_disabled")
+        if proof.windows_session is not None and proof.mode != "unattended":
+            deny(db, operator, action, device_id, "windows_session_requires_unattended")
         if operator != proof.operator:
             deny(db, operator, action, device_id, "operator_mismatch")
         if pilot_device is not None and device_id != pilot_device:
@@ -221,7 +230,8 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         ).fetchone()
         if not row:
             deny(db, operator, action, device_id, "connection_already_issued", 409)
-        write_audit(db, operator, action, grant_id, "issued")
+        outcome = "issued" if proof.windows_session is None else f"issued: windows_session={proof.windows_session}"
+        write_audit(db, operator, action, grant_id, outcome)
         db.commit()
         return {"grant": grant}
 
@@ -247,7 +257,8 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
             deny(db, "unverified", action, device_id, "expired")
         except (jwt.InvalidTokenError, ValueError, TypeError):
             deny(db, "unverified", action, device_id, "invalid_signature_or_format")
-        if any(claims[field] != expected for field, expected in context.items()):
+        if (claims.get("windows_session") != proof.windows_session or
+                any(claims[field] != expected for field, expected in context.items())):
             deny(db, claims["sub"], action, grant_id, "context_mismatch")
         if pilot_device is not None and device_id != pilot_device:
             deny(db, claims["sub"], action, grant_id, "outside_pilot")
@@ -318,7 +329,8 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         ).fetchone()
         if not consumed:
             deny(db, claims["sub"], action, grant_id, "expired_or_unavailable")
-        write_audit(db, claims["sub"], action, grant_id, "consumed")
+        outcome = "consumed" if proof.windows_session is None else f"consumed: windows_session={proof.windows_session}"
+        write_audit(db, claims["sub"], action, grant_id, outcome)
         db.commit()
         return Response(status_code=204)
 

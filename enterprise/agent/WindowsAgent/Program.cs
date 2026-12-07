@@ -21,7 +21,7 @@ ServiceBase.Run(new AgentService());
 
 sealed class AgentService : ServiceBase
 {
-    internal const string Version = "4.4.1";
+    internal const string Version = "4.4.2";
     private const string CorporateSessionKey = @"SOFTWARE\YES Apart\YES Desk\CorporateSession";
     private static readonly string Root = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "YESDeskAgent");

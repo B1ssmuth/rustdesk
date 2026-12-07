@@ -137,6 +137,21 @@ void main() {
     expect(queries.last?['q'], '192.0.2.8');
     expect(queries.last?['hotel'], 'Pilot Hotel');
     expect(queries.last?['status'], 'all');
+    await tester.tap(find.byTooltip('Catalog source'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Saved and discovered').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Pilot AD workstation'), findsNothing);
+    expect(
+        tester.widget<TextField>(find.byType(TextField).first).controller!.text,
+        isEmpty);
+    await tester.tap(find.byTooltip('Catalog source'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Corporate directory').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Pilot AD workstation'), findsOneWidget);
+    expect(queries.last?['q'], '192.0.2.8');
+    expect(queries.last?['hotel'], 'Pilot Hotel');
     authenticated.value = false;
     await tester.pumpAndSettle();
     expect(find.text('Pilot AD workstation'), findsNothing);

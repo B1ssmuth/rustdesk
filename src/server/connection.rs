@@ -72,6 +72,9 @@ const CORPORATE_INPUT_ACTIVE: u8 = 1;
 const CORPORATE_INPUT_CLOSED: u8 = 2;
 #[cfg(windows)]
 const CORPORATE_INPUT_UNATTENDED: u8 = 3;
+#[cfg(windows)]
+static CORPORATE_SWITCHING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 lazy_static::lazy_static! {
     static ref LOGIN_FAILURES: [Arc::<Mutex<HashMap<String, (i32, i32, i32)>>>; 2] = Default::default();
@@ -235,6 +238,8 @@ pub struct Connection {
     corporate_desktop_switch: Option<Instant>,
     #[cfg(windows)]
     corporate_input: Arc<std::sync::atomic::AtomicU8>,
+    #[cfg(windows)]
+    corporate_windows_session: Arc<std::sync::OnceLock<crate::platform::CorporateWindowsSession>>,
     ordinary_login_seen: bool,
     server: super::ServerPtrWeak,
     hash: Hash,
@@ -433,6 +438,8 @@ impl Connection {
             corporate_desktop_switch: None,
             #[cfg(windows)]
             corporate_input: Arc::default(),
+            #[cfg(windows)]
+            corporate_windows_session: Arc::default(),
             ordinary_login_seen: false,
             server,
             hash,
@@ -515,6 +522,11 @@ impl Connection {
             terminal_generic_service: None,
         };
         let addr = hbb_common::try_into_v4(addr);
+        #[cfg(windows)]
+        if CORPORATE_SWITCHING.load(Ordering::Acquire) {
+            conn.closed = true;
+            return;
+        }
         if !conn.on_open(addr).await {
             conn.closed = true;
             // sleep to ensure msg got received.
@@ -564,8 +576,11 @@ impl Connection {
         {
             #[cfg(windows)]
             let corporate_input = conn.corporate_input.clone();
+            #[cfg(windows)]
+            let corporate_windows_session = conn.corporate_windows_session.clone();
             std::thread::spawn(move || Self::handle_input(
                 _rx_input, tx_cloned, #[cfg(windows)] corporate_input,
+                #[cfg(windows)] corporate_windows_session,
             ));
         }
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
@@ -992,7 +1007,7 @@ impl Connection {
                     }
                     #[cfg(windows)]
                     if conn.corporate_active.is_some()
-                        && (crate::platform::corporate_rdp_in_use() || conn.corporate_desktop_ready().is_err())
+                        && conn.corporate_desktop_ready().is_err()
                     {
                         conn.close_corporate_desktop().await;
                         break;
@@ -1100,6 +1115,9 @@ impl Connection {
         receiver: std_mpsc::Receiver<MessageInput>,
         tx: Sender,
         #[cfg(windows)] corporate_input: Arc<std::sync::atomic::AtomicU8>,
+        #[cfg(windows)] corporate_windows_session: Arc<
+            std::sync::OnceLock<crate::platform::CorporateWindowsSession>,
+        >,
     ) {
         let mut block_input_mode = false;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -1115,7 +1133,12 @@ impl Connection {
             match corporate_input.load(Ordering::Acquire) {
                 CORPORATE_INPUT_CLOSED => break,
                 CORPORATE_INPUT_ACTIVE if !crate::platform::restrict_corporate_input() => break,
-                CORPORATE_INPUT_UNATTENDED if !crate::platform::select_corporate_service_desktop() => {
+                CORPORATE_INPUT_UNATTENDED
+                    if !corporate_windows_session
+                        .get()
+                        .copied()
+                        .is_some_and(crate::platform::select_corporate_service_desktop) =>
+                {
                     if matches!(input, Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) {
                         break;
                     }
@@ -1704,7 +1727,12 @@ impl Connection {
         #[cfg(windows)]
         if crate::platform::is_root()
             && (self.corporate_grant_id.is_none()
-                || self.corporate_active.is_some() && crate::platform::corporate_sas_allowed())
+                || self.corporate_active.is_some()
+                    && self
+                        .corporate_windows_session
+                        .get()
+                        .is_some_and(|session| !session.rdp)
+                    && crate::platform::corporate_sas_allowed())
         {
             sas_enabled = true;
         }
@@ -1899,6 +1927,7 @@ impl Connection {
 
     fn session_file_allowed(&self) -> bool {
         self.supports_session_file_manager() && self.file
+            && (self.corporate_active.is_none() || self.peer_keyboard_enabled())
             && self.host_allows(keys::OPTION_ENABLE_FILE_TRANSFER)
     }
 
@@ -1987,10 +2016,12 @@ impl Connection {
 
     fn peer_keyboard_enabled(&self) -> bool {
         self.keyboard && !self.disable_keyboard
+            && (self.corporate_active.is_none() || self.host_allows(keys::OPTION_ENABLE_KEYBOARD))
     }
 
     fn clipboard_enabled(&self) -> bool {
         self.clipboard && !self.disable_clipboard
+            && (self.corporate_active.is_none() || self.peer_keyboard_enabled())
     }
 
     #[inline]
@@ -2386,6 +2417,7 @@ impl Connection {
                 if crate::is_control_key(key, &ControlKey::CtrlAltDel))
         {
             if self.corporate_active.is_some() && self.peer_keyboard_enabled()
+                && self.corporate_windows_session.get().is_some_and(|session| !session.rdp)
                 && crate::platform::corporate_sas_allowed()
             {
                 if let Ok(mut service) = ipc::connect(1000, crate::POSTFIX_SERVICE).await {
@@ -2395,11 +2427,19 @@ impl Connection {
             return true;
         }
         if let Some(denial) = self.process_corporate(&msg).await {
+            #[cfg(windows)]
+            if denial == CorporateDenial::SessionSwitch {
+                return false;
+            }
             log::warn!("Corporate access rejected on connection {}: {:?}", self.inner.id(), denial);
             let error = match denial {
                 CorporateDenial::UnboundTransport => "yesdesk_corporate_transport_required",
                 #[cfg(windows)]
                 CorporateDenial::ActiveRemoteDesktop => "yesdesk_corporate_rdp_in_use",
+                #[cfg(windows)]
+                CorporateDenial::WindowsSessionUnavailable => "yesdesk_windows_session_unavailable",
+                #[cfg(windows)]
+                CorporateDenial::SessionBusy => "yesdesk_windows_session_busy",
                 _ => "yesdesk_corporate_access_unavailable",
             };
             self.send_login_error(error).await;
@@ -3309,7 +3349,9 @@ impl Connection {
                     }
                     Some(misc::Union::RestartRemoteDevice(_)) => {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        if self.restart {
+                        if self.restart
+                            && (self.corporate_active.is_none() || self.peer_keyboard_enabled())
+                        {
                             // force_reboot, not work on linux vm and macos 14
                             #[cfg(any(target_os = "linux", target_os = "windows"))]
                             match system_shutdown::force_reboot() {
@@ -3500,6 +3542,10 @@ impl Connection {
                 };
                 match decision {
                     Ok(admission) => {
+                        #[cfg(windows)]
+                        if admission.switch_required {
+                            return Some(self.switch_corporate_session(&admission).await);
+                        }
                         if self.admit_corporate(admission, request).await {
                             None
                         } else {
@@ -3515,11 +3561,61 @@ impl Connection {
         }
     }
 
+    #[cfg(windows)]
+    async fn switch_corporate_session(
+        &mut self,
+        admission: &corporate_grant::Admission,
+    ) -> CorporateDenial {
+        use tokio::io::AsyncWriteExt;
+        use CorporateDenial::*;
+        let Some(target) = admission.windows_session else {
+            return EndpointAdmissionUnavailable;
+        };
+        if !admission.managed || CORPORATE_SWITCHING.swap(true, Ordering::AcqRel) {
+            return EndpointAdmissionUnavailable;
+        }
+        let mut reset = crate::SimpleCallOnReturn {
+            b: true,
+            f: Box::new(|| CORPORATE_SWITCHING.store(false, Ordering::Release)),
+        };
+        // Refuse to move the capture process with another RustDesk transport alive.
+        if Self::alive_conns().as_slice() != [self.inner.id()] {
+            return SessionBusy;
+        }
+        if let Ok(mut pipe) = crate::platform::prepare_corporate_session_switch(target).await {
+            self.send_login_error("yesdesk_corporate_session_switch")
+                .await;
+            if matches!(timeout(1000, pipe.write_u8(1)).await, Ok(Ok(()))) {
+                self.post_conn_audit(json!({
+                    "action": "corporate_session_switch",
+                    "grant_id": admission.grant_id,
+                    "windows_session": target.id,
+                }));
+                // Keep the old capture process from accepting connections during handoff.
+                // Recover if the service could not replace it.
+                reset.b = false;
+                tokio::spawn(async {
+                    sleep(8.).await;
+                    CORPORATE_SWITCHING.store(false, Ordering::Release);
+                });
+                return SessionSwitch;
+            }
+        }
+        EndpointAdmissionUnavailable
+    }
+
+    #[cfg(windows)]
+    fn corporate_capture_state(&self) -> Option<bool> {
+        crate::platform::corporate_service_desktop_state(
+            self.corporate_windows_session.get().copied()?,
+        )
+    }
+
     fn corporate_desktop_available(&self) -> bool {
         #[cfg(windows)]
         if self.corporate_grant_id.is_some() {
             return if self.corporate_active.is_some() {
-                crate::platform::corporate_service_desktop()
+                self.corporate_capture_state() == Some(true)
             } else {
                 crate::platform::corporate_user_desktop()
             };
@@ -3530,7 +3626,7 @@ impl Connection {
     fn corporate_desktop_ready(&mut self) -> Result<bool, ()> {
         #[cfg(windows)]
         if self.corporate_active.is_some() {
-            return match crate::platform::corporate_service_desktop_state() {
+            return match self.corporate_capture_state() {
                 Some(true) => {
                     if self.corporate_desktop_switch.take().is_some() {
                         self.refresh_video_display(None);
@@ -3547,7 +3643,12 @@ impl Connection {
 
     async fn close_corporate_desktop(&mut self) {
         #[cfg(windows)]
-        if crate::platform::corporate_rdp_in_use() {
+        if self
+            .corporate_windows_session
+            .get()
+            .is_some_and(|session| !session.rdp)
+            && crate::platform::corporate_rdp_in_use()
+        {
             self.send_close_reason_no_retry("yesdesk_corporate_rdp_in_use").await;
             self.on_close("active Windows RDP session", false).await;
             return;
@@ -3565,10 +3666,17 @@ impl Connection {
         if admission.console.as_ref().is_some_and(|session| !session.still_current()) {
             return false;
         }
+        #[cfg(windows)]
+        if let Some(session) = admission.windows_session {
+            if self.corporate_windows_session.set(session).is_err() {
+                return false;
+            }
+        }
         self.lr.my_id = format!("corporate:{}", admission.grant_id);
         self.corporate_grant_id = Some(admission.grant_id);
         self.corporate_active = admission.unattended.map(Arc::new);
         if self.corporate_active.is_some() {
+            self.disable_keyboard = true;
             self.stream.set_send_timeout(1_500);
         }
         if !self.corporate_desktop_available() {
@@ -3581,7 +3689,17 @@ impl Connection {
         if self.corporate_tools {
             self.lr.version = request.client_version.clone();
             self.lr.option = request.desktop_options.clone();
-            self.options_in_login = request.desktop_options.as_ref().cloned();
+            self.options_in_login = request
+                .desktop_options
+                .as_ref()
+                .cloned()
+                .map(|mut options| {
+                    options.disable_keyboard = BoolOption::Yes.into();
+                    options.disable_clipboard = BoolOption::Yes.into();
+                    options.enable_file_transfer = BoolOption::No.into();
+                    options.lock_after_session_end = BoolOption::No.into();
+                    options
+                });
         }
         self.clipboard = self.corporate_tools && self.host_allows(keys::OPTION_ENABLE_CLIPBOARD);
         self.audio = self.corporate_tools && self.host_allows(keys::OPTION_ENABLE_AUDIO);
@@ -4298,7 +4416,19 @@ impl Connection {
         }
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
-                self.disable_keyboard = q == BoolOption::Yes;
+                let disable_keyboard = q == BoolOption::Yes
+                    || self.corporate_active.is_some()
+                        && !(self.keyboard && self.host_allows(keys::OPTION_ENABLE_KEYBOARD));
+                let mode_changed = self.disable_keyboard != disable_keyboard;
+                self.disable_keyboard = disable_keyboard;
+                if mode_changed && self.corporate_active.is_some() {
+                    let mode = if disable_keyboard { "view" } else { "control" };
+                    self.post_conn_audit(json!({
+                        "action": "corporate_mode", "mode": mode, "grant_id": self.corporate_grant_id
+                    }));
+                    self.send_permission(Permission::File, self.session_file_allowed())
+                        .await;
+                }
                 if let Some(s) = self.server.upgrade() {
                     s.write().unwrap().subscribe(
                         super::clipboard_service::NAME,
@@ -5143,6 +5273,12 @@ pub(super) enum CorporateDenial {
     EndpointAdmissionUnavailable,
     #[cfg(windows)]
     ActiveRemoteDesktop,
+    #[cfg(windows)]
+    WindowsSessionUnavailable,
+    #[cfg(windows)]
+    SessionBusy,
+    #[cfg(windows)]
+    SessionSwitch,
 }
 
 fn verify_corporate_channel<'a>(

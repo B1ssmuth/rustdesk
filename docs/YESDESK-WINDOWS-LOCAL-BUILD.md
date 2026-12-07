@@ -70,7 +70,7 @@ pwsh -NoProfile -File .\scripts\build-windows-local.ps1 -Build -BridgeMode Nativ
 pwsh -NoProfile -File .\scripts\build-windows-local.ps1 -Build -Ref HEAD -ResumeRun 'C:\Projects\YESDesk-local\runs\20261123-171747-958-3f49a70b8-2588'
 ~~~
 
-Готовые файлы находятся в C:\Projects\YESDesk-local\runs\<запуск>\SignOutput. Для версии 4.4.1 это YES_Desk-4.4.1-x86_64.exe, YES_Desk-4.4.1-x86_64.msi и SHA256SUMS.txt. Сборка создаёт локальные неподписанные артефакты. Расшифровка команд и вывод инструментов записываются в logs. Ошибки Visual Studio Installer можно дополнительно искать в dd_*.log в TEMP учётной записи установщика.
+Готовые файлы находятся в C:\Projects\YESDesk-local\runs\<запуск>\SignOutput. Для версии 4.4.2 это YES_Desk-4.4.2-x86_64.exe, YES_Desk-4.4.2-x86_64.msi и SHA256SUMS.txt. Сборка создаёт локальные неподписанные артефакты. Расшифровка команд и вывод инструментов записываются в logs. Ошибки Visual Studio Installer можно дополнительно искать в dd_*.log в TEMP учётной записи установщика.
 
 Одинаковые входы позволяют повторить процесс сборки. Хеши файлов разных запусков могут различаться из-за даты сборки Rust, метки времени portable и идентификаторов MSI.
 
@@ -82,7 +82,7 @@ pwsh -NoProfile -File .\scripts\build-windows-local.ps1 -Build -Ref HEAD -Resume
 $env:GITHUB_ACTIONS = 'true'
 $env:RUNNER_TEMP = Join-Path $env:TEMP 'yesdesk-local-smoke'
 New-Item -ItemType Directory -Path $env:RUNNER_TEMP -Force | Out-Null
-.\test-yesdesk-install.ps1 -Msi .\YES_Desk-4.4.1-x86_64.msi -PortableExe .\YES_Desk-4.4.1-x86_64.exe
+.\test-yesdesk-install.ps1 -Msi .\YES_Desk-4.4.2-x86_64.msi -PortableExe .\YES_Desk-4.4.2-x86_64.exe
 ~~~
 
 [Windows CI](../.github/workflows/flutter-build.yml) · [Bridge CI](../.github/workflows/bridge.yml) · [История VS Build Tools](https://learn.microsoft.com/en-us/visualstudio/releases/2022/release-history) · [CPython для CI](https://docs.python.org/3.12/using/windows.html#the-nuget-org-packages)

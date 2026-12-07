@@ -636,10 +636,18 @@ class _YesDeskRemoteToolbarState extends State<YesDeskRemoteToolbar> {
         ),
       if (supportsViewMode && (model.keyboard || model.viewOnly))
         SessionBarAction(
-          label: translate('View Mode'),
-          icon: model.viewOnly ? Icons.visibility : Icons.visibility_outlined,
+          label: translate(model.corporateConnection
+              ? (model.viewOnly && model.keyboard
+                  ? 'yesdesk_take_control'
+                  : 'View Mode')
+              : 'View Mode'),
+          icon: model.viewOnly && model.keyboard && model.corporateConnection
+              ? Icons.mouse_outlined
+              : model.viewOnly
+                  ? Icons.visibility
+                  : Icons.visibility_outlined,
           selected: model.viewOnly,
-          showLabel: model.viewOnly,
+          showLabel: model.viewOnly || model.corporateConnection,
           onPressed:
               model.keyboard && !_changingViewMode ? _toggleViewMode : null,
         ),

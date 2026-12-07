@@ -531,7 +531,6 @@ class MyIdMenu: Reactor.Component {
                 {!disable_settings && !hide_proxy_settings && <li #socks5-server>{translate('Socks5/Http(s) Proxy')}</li>}
                 {!disable_settings && !hide_websocket_settings && <li #allow-websocket><span>{svg_checkmark}</span>{translate('Use WebSocket')}</li>}
                 {!disable_settings && !using_public_server && !outgoing_only && <li #disable-udp class={disable_udp ? "selected" : "line-through"}><span>{svg_checkmark}</span>{translate('Disable UDP')}</li>}
-                {!disable_settings && !using_public_server && <li #allow-insecure-tls-fallback><span>{svg_checkmark}</span>{translate('Allow insecure TLS fallback')}</li>}
                 <div .separator />
                 {(!hide_stop_service || service_stopped) && <li #stop-service class={service_stopped ? "line-through" : "selected"}><span>{svg_checkmark}</span>{translate("Enable service")}</li>}
                 {!disable_settings && is_win && handler.is_installed() ? <ShareRdp /> : ""}
@@ -577,7 +576,9 @@ class MyIdMenu: Reactor.Component {
             if (!id) continue;
             var is_opt_fixed = handler.is_option_fixed(id);
             if (id.indexOf("enable-") == 0) {
-                var enabled = handler.get_option(id) != "N";
+                var enabled = id == "enable-camera"
+                    ? handler.get_option(id) == "Y"
+                    : handler.get_option(id) != "N";
                 el.attributes.toggleClass("selected", enabled);
                 el.attributes.toggleClass("line-through", !enabled);
             } else if (id.indexOf("allow-") == 0) {
@@ -615,7 +616,9 @@ class MyIdMenu: Reactor.Component {
 
     event click $(menu#config-options>li) (_, me) {
         if (me.state.disabled) return;
-        if (me.id && me.id.indexOf("enable-") == 0) {
+        if (me.id == "enable-camera") {
+            handler.set_option(me.id, handler.get_option(me.id) == "Y" ? "N" : "Y");
+        } else if (me.id && me.id.indexOf("enable-") == 0) {
             handler.set_option(me.id, handler.get_option(me.id) == "N" ? default_option_yes : "N");
         }
         if (me.id && me.id.indexOf("allow-") == 0) {

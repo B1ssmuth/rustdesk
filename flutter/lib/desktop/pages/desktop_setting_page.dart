@@ -68,9 +68,7 @@ class DesktopSettingPage extends StatefulWidget {
         !bind.isDisableSettings() &&
         bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) != 'Y')
       SettingsTabKey.safety,
-    if (!bind.isDisableSettings() &&
-        bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) != 'Y')
-      SettingsTabKey.network,
+    if (!bind.isDisableSettings()) SettingsTabKey.network,
     if (!bind.isIncomingOnly()) SettingsTabKey.display,
     if (!isWeb && !bind.isIncomingOnly() && bind.pluginFeatureIsEnabled())
       SettingsTabKey.plugin,
@@ -175,16 +173,16 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
     for (final tab in DesktopSettingPage.tabKeys) {
       switch (tab) {
         case SettingsTabKey.general:
-          settingTabs.add(_TabInfo(
-              tab, 'General', Icons.settings_outlined, Icons.settings));
+          settingTabs.add(_TabInfo(tab, 'yesdesk_basic_settings',
+              Icons.settings_outlined, Icons.settings));
           break;
         case SettingsTabKey.safety:
           settingTabs.add(_TabInfo(tab, 'Security',
               Icons.enhanced_encryption_outlined, Icons.enhanced_encryption));
           break;
         case SettingsTabKey.network:
-          settingTabs
-              .add(_TabInfo(tab, 'Network', Icons.link_outlined, Icons.link));
+          settingTabs.add(_TabInfo(tab, 'yesdesk_admin_settings',
+              Icons.admin_panel_settings_outlined, Icons.admin_panel_settings));
           break;
         case SettingsTabKey.display:
           settingTabs.add(_TabInfo(tab, 'Display',
@@ -366,7 +364,9 @@ class _DesktopSettingPageState extends State<DesktopSettingPage>
 //#region pages
 
 class _General extends StatefulWidget {
-  const _General({Key? key}) : super(key: key);
+  const _General({Key? key, this.advanced = false}) : super(key: key);
+
+  final bool advanced;
 
   @override
   State<_General> createState() => _GeneralState();
@@ -379,9 +379,8 @@ class _GeneralState extends State<_General> {
 
   @override
   Widget build(BuildContext context) {
-    final scrollController = ScrollController();
+    if (widget.advanced) return _advancedSettings(context);
     return ListView(
-      controller: scrollController,
       children: [
         if (!isWeb) service(),
         theme(),
@@ -398,10 +397,8 @@ class _GeneralState extends State<_General> {
             }),
           ]),
         _Card(title: 'Language', children: [language()]),
-        if (!isWeb) hwcodec(),
         if (!isWeb) audio(context),
         if (!isWeb) record(context),
-        if (!isWeb) WaylandCard(),
         other()
       ],
     ).marginOnly(bottom: _kListViewBottomMargin);
@@ -470,7 +467,6 @@ class _GeneralState extends State<_General> {
         _OptionCheckBox(context, 'Confirm before closing multiple tabs',
             kOptionEnableConfirmClosingTabs,
             isServer: false),
-      _OptionCheckBox(context, 'Adaptive bitrate', kOptionEnableAbr),
       if (!isWeb) wallpaper(),
       if (!isWeb && !bind.isIncomingOnly()) ...[
         _OptionCheckBox(
@@ -479,6 +475,50 @@ class _GeneralState extends State<_General> {
           kOptionOpenNewConnInTabs,
           isServer: false,
         ),
+        if (usesYesDeskDesktopIdentity)
+          _Button('YES Desk Releases',
+              () => launchUrlString(YesDeskIdentity.releases)),
+        if (!isWeb && !bind.isCustomClient() && !usesYesDeskDesktopIdentity)
+          _OptionCheckBox(
+            context,
+            'Check for software update on startup',
+            kOptionEnableCheckUpdate,
+            isServer: false,
+          ),
+        if (showAutoUpdate)
+          _OptionCheckBox(
+            context,
+            'Auto update',
+            kOptionAllowAutoUpdate,
+            isServer: true,
+          ),
+      ],
+    ];
+
+    // Add client-side wakelock option for desktop platforms
+    if (!bind.isIncomingOnly()) {
+      children.add(_OptionCheckBox(
+        context,
+        'keep-awake-during-outgoing-sessions-label',
+        kOptionKeepAwakeDuringOutgoingSessions,
+        isServer: false,
+      ));
+    }
+
+    if (!isWeb && bind.mainShowOption(key: kOptionAllowLinuxHeadless)) {
+      children.add(_OptionCheckBox(
+          context, 'Allow linux headless', kOptionAllowLinuxHeadless));
+    }
+    return _Card(title: 'Other', children: children);
+  }
+
+  Widget _advancedSettings(BuildContext context) => Column(children: [
+        if (!isWeb) hwcodec(),
+        if (!isWeb) WaylandCard(),
+        if (!bind.isIncomingOnly()) const _Display(advanced: true),
+        _Card(title: 'yesdesk_transport_settings', children: [
+          _OptionCheckBox(context, 'Adaptive bitrate', kOptionEnableAbr),
+          if (!isWeb && !bind.isIncomingOnly()) ...[
         // though this is related to GUI, but opengl problem affects all users, so put in config rather than local
         if (isLinux)
           Tooltip(
@@ -511,23 +551,6 @@ class _GeneralState extends State<_General> {
               isServer: false,
             ),
           ),
-        if (usesYesDeskDesktopIdentity)
-          _Button('YES Desk Releases',
-              () => launchUrlString(YesDeskIdentity.releases)),
-        if (!isWeb && !bind.isCustomClient() && !usesYesDeskDesktopIdentity)
-          _OptionCheckBox(
-            context,
-            'Check for software update on startup',
-            kOptionEnableCheckUpdate,
-            isServer: false,
-          ),
-        if (showAutoUpdate)
-          _OptionCheckBox(
-            context,
-            'Auto update',
-            kOptionAllowAutoUpdate,
-            isServer: true,
-          ),
         if (isWindows && !bind.isOutgoingOnly())
           _OptionCheckBox(
             context,
@@ -548,25 +571,9 @@ class _GeneralState extends State<_General> {
             isServer: false,
           ),
         ],
-      ],
-    ];
-
-    // Add client-side wakelock option for desktop platforms
-    if (!bind.isIncomingOnly()) {
-      children.add(_OptionCheckBox(
-        context,
-        'keep-awake-during-outgoing-sessions-label',
-        kOptionKeepAwakeDuringOutgoingSessions,
-        isServer: false,
-      ));
-    }
-
-    if (!isWeb && bind.mainShowOption(key: kOptionAllowLinuxHeadless)) {
-      children.add(_OptionCheckBox(
-          context, 'Allow linux headless', kOptionAllowLinuxHeadless));
-    }
-    return _Card(title: 'Other', children: children);
-  }
+          ],
+        ]),
+      ]);
 
   Widget wallpaper() {
     if (bind.isOutgoingOnly()) {
@@ -1514,17 +1521,43 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
   Widget build(BuildContext context) {
     super.build(context);
     return ListView(controller: scrollController, children: [
-      _lock(locked, 'Unlock Network Settings', () {
+      _lock(locked, 'yesdesk_unlock_admin_settings', () {
         locked = false;
         setState(() => {});
       }),
       preventMouseKeyBuilder(
         block: locked,
         child: Column(children: [
-          network(context),
+          if (bind.mainGetBuildinOption(key: kOptionHideNetworkSetting) != 'Y')
+            network(context),
+          const _General(advanced: true),
         ]),
       ),
     ]).marginOnly(bottom: _kListViewBottomMargin);
+  }
+
+  bool _checkingConnection = false;
+  String? _connectionResult;
+
+  Future<void> _checkConnection() async {
+    if (_checkingConnection) return;
+    setState(() {
+      _checkingConnection = true;
+      _connectionResult = null;
+    });
+    try {
+      await bind.mainCheckConnectStatus();
+      final response = jsonDecode(await bind.mainGetConnectStatus()) as Map;
+      final status = response['status_num'] as int;
+      if (mounted) {
+        setState(() =>
+            _connectionResult = status > 0 ? 'Ready' : 'not_ready_status');
+      }
+    } catch (error) {
+      if (mounted) setState(() => _connectionResult = 'not_ready_status');
+    } finally {
+      if (mounted) setState(() => _checkingConnection = false);
+    }
   }
 
   Widget network(BuildContext context) {
@@ -1534,10 +1567,6 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
         isWeb || bind.mainGetBuildinOption(key: kOptionHideProxySetting) == 'Y';
     final hideWebSocket = isWeb ||
         bind.mainGetBuildinOption(key: kOptionHideWebSocketSetting) == 'Y';
-
-    if (hideServer && hideProxy && hideWebSocket) {
-      return Offstage();
-    }
 
     // Helper function to create network setting ListTiles
     Widget listTile({
@@ -1613,8 +1642,6 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
           ),
         );
 
-    final outgoingOnly = bind.isOutgoingOnly();
-
     final divider = const Divider(height: 1, indent: 16, endIndent: 16);
     return _Card(
       title: 'Network',
@@ -1643,49 +1670,51 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
                     'Use WebSocket',
                     '${translate('websocket_tip')}\n\n${translate('server-oss-not-support-tip')}',
                     kOptionAllowWebSocket),
+              if (!isWeb && (!hideServer || !hideProxy || !hideWebSocket))
+                divider,
               if (!isWeb)
+                listTile(
+                  icon: Icons.network_check,
+                  title: 'yesdesk_connection_diagnostics',
+                  onTap:
+                      locked || _checkingConnection ? null : _checkConnection,
+                  trailing: _checkingConnection
+                      ? const SizedBox.square(
+                          dimension: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : _connectionResult == null
+                          ? null
+                          : Text(translate(_connectionResult!)),
+                ),
+              if (!isWeb && !bind.isOutgoingOnly())
                 futureBuilder(
                   future: bind.mainIsUsingPublicServer(),
-                  hasData: (isUsingPublicServer) {
-                    if (isUsingPublicServer) {
-                      return Offstage();
-                    } else {
-                      return Column(
-                        children: [
-                          if (!hideServer || !hideProxy || !hideWebSocket)
-                            divider,
-                          switchWidget(
-                              Icons.no_encryption_outlined,
-                              'Allow insecure TLS fallback',
-                              'allow-insecure-tls-fallback-tip',
-                              kOptionAllowInsecureTLSFallback),
-                          if (!outgoingOnly) divider,
-                          if (!outgoingOnly)
-                            listTile(
-                              icon: Icons.lan_outlined,
-                              title: 'Disable UDP',
-                              showTooltip: true,
-                              tooltipMessage:
-                                  '${translate('disable-udp-tip')}\n\n${translate('server-oss-not-support-tip')}',
-                              trailing: Switch(
-                                value: bind.mainGetOptionSync(
-                                        key: kOptionDisableUdp) ==
-                                    'Y',
-                                onChanged:
-                                    locked || isOptionFixed(kOptionDisableUdp)
-                                        ? null
-                                        : (value) async {
-                                            await bind.mainSetOption(
-                                                key: kOptionDisableUdp,
-                                                value: value ? 'Y' : 'N');
-                                            setState(() {});
-                                          },
-                              ),
+                  hasData: (isUsingPublicServer) => isUsingPublicServer
+                      ? const SizedBox.shrink()
+                      : Column(children: [
+                          divider,
+                          listTile(
+                            icon: Icons.lan_outlined,
+                            title: 'Disable UDP',
+                            showTooltip: true,
+                            tooltipMessage: translate('disable-udp-tip'),
+                            trailing: Switch(
+                              value: bind.mainGetOptionSync(
+                                      key: kOptionDisableUdp) ==
+                                  'Y',
+                              onChanged:
+                                  locked || isOptionFixed(kOptionDisableUdp)
+                                      ? null
+                                      : (value) async {
+                                          await bind.mainSetOption(
+                                              key: kOptionDisableUdp,
+                                              value: value ? 'Y' : 'N');
+                                          if (mounted) setState(() {});
+                                        },
                             ),
-                        ],
-                      );
-                    }
-                  },
+                          ),
+                        ]),
                 ),
             ],
           ),
@@ -1696,7 +1725,9 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
 }
 
 class _Display extends StatefulWidget {
-  const _Display({Key? key}) : super(key: key);
+  const _Display({Key? key, this.advanced = false}) : super(key: key);
+
+  final bool advanced;
 
   @override
   State<_Display> createState() => _DisplayState();
@@ -1705,12 +1736,11 @@ class _Display extends StatefulWidget {
 class _DisplayState extends State<_Display> {
   @override
   Widget build(BuildContext context) {
-    final scrollController = ScrollController();
-    return ListView(controller: scrollController, children: [
+    if (widget.advanced) return codec(context);
+    return ListView(children: [
       viewStyle(context),
       scrollStyle(context),
       imageQuality(context),
-      codec(context),
       if (isDesktop) trackpadSpeed(context),
       if (!isWeb) privacyModeImpl(context),
       other(context),

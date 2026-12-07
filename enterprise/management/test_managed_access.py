@@ -359,12 +359,15 @@ class ManagedAccessTests(unittest.TestCase):
             path = f"/v2/devices/{device_id}"
             self.assertEqual(cli.post(path + "/connection?mode=unattended", headers=auth).status_code, 200)
 
-            def proof(purpose, nonce, grant=None, *, timestamp=None, signing_key=endpoint):
+            def proof(purpose, nonce, grant=None, *, timestamp=None, signing_key=endpoint,
+                      windows_session=None):
                 body = dict(operator=operator["profile"]["username"], mode="unattended",
                             connection_id=nonce, handshake=nonce.hex + uuid4().hex,
                             timestamp=int(time.time()) if timestamp is None else timestamp, signature="0" * 128)
                 if grant is not None:
                     body["handshake"] = grant[1]
+                if windows_session is not None:
+                    body["windows_session"] = windows_session
                 parsed = EndpointProof(**body)
                 body["connection_id"] = str(nonce)
                 body["signature"] = signing_key.sign(proof_bytes(
@@ -376,9 +379,9 @@ class ManagedAccessTests(unittest.TestCase):
 
             grants = path + "/session-grants"
 
-            def issue_grant():
+            def issue_grant(windows_session=None):
                 nonce = uuid4()
-                issue = proof("issue", nonce)
+                issue = proof("issue", nonce, windows_session=windows_session)
                 response = cli.post(grants, headers=auth, json=issue)
                 self.assertEqual(response.status_code, 201, response.text)
                 self.assertEqual(cli.post(grants, headers=auth, json=issue).status_code, 409)
@@ -389,6 +392,20 @@ class ManagedAccessTests(unittest.TestCase):
                 return nonce, token, claims
 
             nonce, token, claims = issue_grant()
+            # Session binding survives issuance through redemption and status checks.
+            session = "8:134000000000000000:1"
+            switched_nonce, switched_token, switched_claims = issue_grant(session)
+            self.assertEqual(switched_claims["windows_session"], session)
+            for incorrect in (None, "9:134000000000000000:1"):
+                response = cli.post(grants + "/redeem", json=proof(
+                    "redeem", switched_nonce, switched_token, windows_session=incorrect))
+                self.assertEqual(response.status_code, 403)
+            response = cli.post(grants + "/redeem", json=proof(
+                "redeem", switched_nonce, switched_token, windows_session=session))
+            self.assertEqual(response.status_code, 204, response.text)
+            self.assertEqual(cli.post(grants + "/status", json=proof(
+                "status", switched_nonce, switched_token, windows_session=session)).status_code, 204)
+
             unverified = cli.post(grants + "/identity", json=proof("redeem", nonce, token))
             self.assertEqual(unverified.status_code, 403)
             identity = cli.post(grants + "/identity", json=proof("identity", nonce, token))

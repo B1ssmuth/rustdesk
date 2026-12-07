@@ -650,7 +650,8 @@ class PostgresTests(unittest.TestCase):
                                   headers=agent).status_code, 403)
         self.assertEqual(cli.post(launch_path, headers=local_auth).status_code, 403)
         self.assertEqual(cli.post(launch_path, headers=auth).json(),
-                         {"device_id": device, "yesdesk_id": "12345678", "endpoint_key": endpoint})
+                         {"device_id": device, "yesdesk_id": "12345678", "endpoint_key": endpoint,
+                          "windows_sessions": []})
 
         def context():
             connection = uuid4()

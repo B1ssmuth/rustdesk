@@ -59,6 +59,7 @@ class ConnectionsWorkspace extends StatefulWidget {
 
 class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
   final _search = FocusNode();
+  final _searchText = TextEditingController();
   final _shortcutFocus = FocusNode();
   final _toolbarScroll = ScrollController();
   final _managedWorkspaceKey = GlobalKey();
@@ -68,8 +69,10 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
   String? _selected;
   CatalogSort _sort = CatalogSort.name;
   CatalogFilter _filter = CatalogFilter.all;
+  CatalogFilter _managedFilter = CatalogFilter.all;
   ConnectionType? _type;
   String _query = '';
+  String _managedQuery = '';
   bool _tiles = false;
   bool _loading = false;
   bool _loadFailed = false;
@@ -94,7 +97,9 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
     if (!widget.visible) _poll?.cancel();
     if (oldWidget.managementAvailable != widget.managementAvailable) {
       _managed = widget.managementAvailable;
-      _filter = CatalogFilter.all;
+      _managedFilter = CatalogFilter.all;
+      _managedQuery = '';
+      _searchText.text = _managed ? _managedQuery : _query;
       _selected = null;
     }
   }
@@ -126,6 +131,7 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
     widget.sessionChanges?.removeListener(_changed);
     _poll?.cancel();
     _search.dispose();
+    _searchText.dispose();
     _shortcutFocus.dispose();
     _toolbarScroll.dispose();
     super.dispose();
@@ -588,11 +594,19 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
               if (!_managed) CatalogFilter.recent: t('Recent', 'Недавние'),
             }.entries)
               TextButton(
-                onPressed: () => setState(() => _filter = entry.key),
+                onPressed: () => setState(() {
+                  if (_managed) {
+                    _managedFilter = entry.key;
+                  } else {
+                    _filter = entry.key;
+                  }
+                }),
                 child: Text(entry.value,
                     style: TextStyle(
                         fontWeight:
-                            _filter == entry.key ? FontWeight.bold : null)),
+                            (_managed ? _managedFilter : _filter) == entry.key
+                                ? FontWeight.bold
+                                : null)),
               ),
           ]),
         ),
@@ -689,9 +703,10 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
     final managed = ManagedWorkspace(
         key: _managedWorkspaceKey,
         language: widget.language,
-        query: _query,
+        query: _managedQuery,
+        visible: _managed && widget.visible,
         tiles: _tiles,
-        favorites: _filter == CatalogFilter.favorites,
+        favorites: _managedFilter == CatalogFilter.favorites,
         onConnect: (id) => widget.launcher.openRemoteDesktop(id, false),
         onUnattended: widget.launcher.openUnattended,
         api: widget.managementApi);
@@ -751,7 +766,14 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
             padding: const EdgeInsets.symmetric(horizontal: YesDeskSpace.sm),
             child: TextField(
               focusNode: _search,
-              onChanged: (value) => setState(() => _query = value),
+              controller: _searchText,
+              onChanged: (value) => setState(() {
+                if (_managed) {
+                  _managedQuery = value;
+                } else {
+                  _query = value;
+                }
+              }),
               decoration: InputDecoration(
                 prefixIcon: const Icon(Icons.search),
                 labelText: widget.unified
@@ -769,9 +791,7 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
                 initialValue: _managed,
                 onSelected: (managed) => setState(() {
                   _managed = managed;
-                  if (managed && _filter == CatalogFilter.recent) {
-                    _filter = CatalogFilter.all;
-                  }
+                  _searchText.text = _managed ? _managedQuery : _query;
                 }),
                 itemBuilder: (_) => [
                   PopupMenuItem(
@@ -817,7 +837,16 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
             const LinearProgressIndicator(minHeight: 2),
           const Divider(height: 1),
           Expanded(
-            child: _managed && widget.managementAvailable ? managed : local,
+            child: widget.managementAvailable
+                ? IndexedStack(
+                    index: _managed ? 1 : 0,
+                    sizing: StackFit.expand,
+                    children: [
+                      ExcludeFocus(excluding: _managed, child: local),
+                      ExcludeFocus(excluding: !_managed, child: managed),
+                    ],
+                  )
+                : local,
           ),
         ]),
       ),

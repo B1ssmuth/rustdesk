@@ -16,7 +16,8 @@ class ConnectionLauncher {
   });
 
   final OpenRemoteDesktop openRemoteDesktop;
-  final Future<void> Function(String id, String device, String key)?
+  final Future<void> Function(
+          String id, String device, String key, String windowsSession)?
       openUnattended;
   final OpenSshTab openSshTab;
   final RdpLauncher rdp;

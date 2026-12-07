@@ -81,6 +81,7 @@ class RustdeskImpl {
       required String managementUrl,
       required String operator,
       required String token,
+      required String windowsSession,
       dynamic hint}) => '';
 
   String sessionAddSync(

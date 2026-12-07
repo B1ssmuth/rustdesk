@@ -5,6 +5,7 @@
 #include <xpsprint.h>
 #include <cstdio>
 #include <cstdint>
+#include <climits>
 #include <intrin.h>
 #include <string>
 #include <memory>
@@ -618,6 +619,44 @@ extern "C"
         }
         WTSFreeMemory(sessions);
         return active;
+    }
+
+    // Return the WTS logon generation for an attachable Console or RDP session.
+    // The generation is zero at the physical console sign-in screen.
+    BOOL corporate_session_logon(DWORD session, LONGLONG *logon, BOOL *is_rdp)
+    {
+        if (session == 0 || session == 0xFFFFFFFF)
+            return FALSE;
+        LPWSTR protocol = NULL;
+        DWORD bytes = 0;
+        if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session,
+                                         WTSClientProtocolType, &protocol, &bytes))
+            return FALSE;
+        const USHORT type = protocol && bytes >= sizeof(USHORT)
+            ? *reinterpret_cast<USHORT *>(protocol) : USHRT_MAX;
+        WTSFreeMemory(protocol);
+        const bool console = session == WTSGetActiveConsoleSessionId() && type == 0;
+        if (!console && type != 2)
+            return FALSE;
+
+        PWTSINFOEXW info = NULL;
+        if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session,
+                                         WTSSessionInfoEx, (LPWSTR *)&info, &bytes))
+            return FALSE;
+        BOOL available = FALSE;
+        if (info && bytes >= sizeof(WTSINFOEXW) && info->Level == 1) {
+            const auto &data = info->Data.WTSInfoExLevel1;
+            const bool sign_in = console && data.UserName[0] == L'\0';
+            if (data.SessionId == session &&
+                (data.SessionState == WTSActive || (sign_in && data.SessionState == WTSConnected)) &&
+                (sign_in || (data.UserName[0] != L'\0' && data.LogonTime.QuadPart > 0))) {
+                *logon = sign_in ? 0 : data.LogonTime.QuadPart;
+                *is_rdp = type == 2;
+                available = TRUE;
+            }
+        }
+        WTSFreeMemory(info);
+        return available;
     }
 
     BOOL is_session_locked(DWORD session_id)

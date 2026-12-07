@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:xterm/xterm.dart';
@@ -19,8 +20,23 @@ class SshTerminalView extends StatefulWidget {
   State<SshTerminalView> createState() => _SshTerminalViewState();
 }
 
+enum _TerminalAction { copy, paste }
+
 class _SshTerminalViewState extends State<SshTerminalView> {
-  final _selection = TerminalController();
+  final _view = GlobalKey<TerminalViewState>();
+  late final _selection = _TerminalSelection(
+    cellAt: (position) {
+      final render = _view.currentState!.renderTerminal;
+      final local = render.globalToLocal(position);
+      return render.getCellOffset(Offset(
+        local.dx.clamp(0, render.size.width - 1).toDouble(),
+        local.dy.clamp(0, render.size.height - 1).toDouble(),
+      ));
+    },
+    anchor: (offset) => tab.terminal.buffer.createAnchorFromOffset(offset),
+  );
+  int? _selectionPointer;
+  Timer? _selectionScroll;
   final _scroll = ScrollController();
   final _focus = FocusNode();
   bool _pasting = false;
@@ -28,21 +44,99 @@ class _SshTerminalViewState extends State<SshTerminalView> {
   SshStrings get l => widget.labels;
 
   @override
+  void initState() {
+    super.initState();
+    _scroll.addListener(_selection.extendDrag);
+  }
+
+  @override
   void dispose() {
-    _selection.clearSelection();
-    _selection.dispose();
+    _selectionScroll?.cancel();
     _scroll.dispose();
+    _selection.dispose();
     _focus.dispose();
     super.dispose();
   }
 
-  void _copy() {
+  String? get _selectedText {
     final selection = _selection.selection;
-    if (selection != null) {
-      unawaited(Clipboard.setData(
-        ClipboardData(text: tab.terminal.buffer.getText(selection)),
-      ));
+    if (selection == null) return null;
+    final text = tab.terminal.buffer.getText(selection);
+    return text.isEmpty ? null : text;
+  }
+
+  Future<void> _copy() async {
+    final text = _selectedText;
+    if (text == null) return;
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+    } on PlatformException {
+      if (mounted) await _clipboardUnavailable();
     }
+  }
+
+  Future<void> _clipboardUnavailable() => sshConfirm(
+        context,
+        l,
+        l.text('Clipboard is unavailable', 'Буфер обмена недоступен'),
+        l.close,
+      );
+
+  Future<void> _contextMenu(Offset position) async {
+    _focus.requestFocus();
+    final action = await showYesDeskContextMenu(context, position, [
+      PopupMenuItem(
+        value: _TerminalAction.copy,
+        enabled: _selectedText != null,
+        child: Text(l.text('Copy', 'Копировать')),
+      ),
+      PopupMenuItem(
+        value: _TerminalAction.paste,
+        enabled: !_pasting && tab.run?.active == true,
+        child: Text(l.text('Paste', 'Вставить')),
+      ),
+    ]);
+    if (!mounted) return;
+    _focus.requestFocus();
+    switch (action) {
+      case _TerminalAction.copy:
+        await _copy();
+      case _TerminalAction.paste:
+        await _paste();
+      case null:
+        break;
+    }
+  }
+
+  void _endSelection(PointerEvent event) {
+    if (_selectionPointer != event.pointer) return;
+    _selectionPointer = null;
+    _selectionScroll?.cancel();
+    _selectionScroll = null;
+    _selection.endDrag();
+  }
+
+  void _moveSelection(PointerMoveEvent event) {
+    if (_selectionPointer != event.pointer) return;
+    _selection.dragPosition = event.position;
+    final render = _view.currentState!.renderTerminal;
+    final y = render.globalToLocal(event.position).dy;
+    if (y >= 0 && y < render.size.height) {
+      _selectionScroll?.cancel();
+      _selectionScroll = null;
+      return;
+    }
+    _selectionScroll ??= Timer.periodic(const Duration(milliseconds: 32), (_) {
+      if (!_scroll.hasClients || !_selection.dragging) return;
+      final render = _view.currentState!.renderTerminal;
+      final pointer = render.globalToLocal(_selection.dragPosition!);
+      final scroll = _scroll.position;
+      final lines = pointer.dy < 0 ? -1 : 1;
+      final next = (scroll.pixels + lines * render.lineHeight)
+          .clamp(scroll.minScrollExtent, scroll.maxScrollExtent)
+          .toDouble();
+      if (next != scroll.pixels) scroll.jumpTo(next);
+    });
   }
 
   Future<void> _paste() async {
@@ -87,35 +181,38 @@ class _SshTerminalViewState extends State<SshTerminalView> {
         tab.terminal.paste(text);
       }
     } on PlatformException {
-      if (mounted) {
-        await sshConfirm(
-            context,
-            l,
-            l.text('Clipboard is unavailable', 'Буфер обмена недоступен'),
-            l.close);
-      }
+      if (mounted) await _clipboardUnavailable();
     } finally {
       _pasting = false;
     }
   }
 
   KeyEventResult _key(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (event is KeyUpEvent) return KeyEventResult.ignored;
     final keyboard = HardwareKeyboard.instance;
-    final shortcut = keyboard.isMetaPressed ||
-        (keyboard.isControlPressed && keyboard.isShiftPressed);
-    if (!shortcut) return KeyEventResult.ignored;
-    switch (event.logicalKey) {
-      case LogicalKeyboardKey.keyC:
-        _copy();
-      case LogicalKeyboardKey.keyV:
-        unawaited(_paste());
-      case LogicalKeyboardKey.keyF:
-        unawaited(_search());
-      default:
-        return KeyEventResult.ignored;
+    if (keyboard.isAltPressed) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    final ctrl = keyboard.isControlPressed;
+    final shift = keyboard.isShiftPressed;
+    final meta = keyboard.isMetaPressed;
+
+    if ((ctrl || meta) && key == LogicalKeyboardKey.keyC) {
+      if (!shift && !meta && _selectedText == null) {
+        return KeyEventResult.ignored; // xterm sends Ctrl+C to the shell.
+      }
+      if (event is KeyDownEvent) unawaited(_copy());
+      return KeyEventResult.handled;
     }
-    return KeyEventResult.handled;
+    if (((ctrl || meta) && key == LogicalKeyboardKey.keyV) ||
+        (shift && !ctrl && !meta && key == LogicalKeyboardKey.insert)) {
+      if (event is KeyDownEvent) unawaited(_paste());
+      return KeyEventResult.handled;
+    }
+    if ((meta || (ctrl && shift)) && key == LogicalKeyboardKey.keyF) {
+      if (event is KeyDownEvent) unawaited(_search());
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
   }
 
   Future<void> _search() async {
@@ -233,24 +330,95 @@ class _SshTerminalViewState extends State<SshTerminalView> {
               ],
             ),
             Expanded(
-              child: TerminalView(
-                tab.terminal,
-                controller: _selection,
-                scrollController: _scroll,
-                focusNode: _focus,
-                autofocus: true,
-                theme: tab.profile.palette == SshPalette.dark
-                    ? TerminalThemes.defaultTheme
-                    : _light,
-                textStyle: TerminalStyle(fontSize: tab.fontSize),
-                hardwareKeyboardOnly: true,
-                shortcuts: const {},
-                onKeyEvent: _key,
+              child: Listener(
+                onPointerDown: (event) {
+                  if (event.kind == PointerDeviceKind.mouse &&
+                      event.buttons == kPrimaryMouseButton) {
+                    _selectionPointer = event.pointer;
+                    _selection.beginDrag(event.position);
+                    _focus.requestFocus();
+                  }
+                },
+                onPointerMove: _moveSelection,
+                onPointerUp: _endSelection,
+                onPointerCancel: _endSelection,
+                child: ClipRect(
+                    child: TerminalView(
+                  tab.terminal,
+                  key: _view,
+                  controller: _selection,
+                  scrollController: _scroll,
+                  focusNode: _focus,
+                  autofocus: true,
+                  theme: tab.profile.palette == SshPalette.dark
+                      ? TerminalThemes.defaultTheme
+                      : _light,
+                  textStyle: TerminalStyle(fontSize: tab.fontSize),
+                  hardwareKeyboardOnly: true,
+                  shortcuts: const {},
+                  onKeyEvent: _key,
+                  onSecondaryTapUp: (details, _) =>
+                      unawaited(_contextMenu(details.globalPosition)),
+                )),
               ),
             ),
           ],
         ),
       );
+}
+
+// xterm keeps a drag origin in viewport coordinates. Save the original cell
+// so it continues to refer to the same line when the user scrolls.
+class _TerminalSelection extends TerminalController {
+  _TerminalSelection({required this.cellAt, required this.anchor});
+
+  final CellOffset Function(Offset) cellAt;
+  final CellAnchor Function(CellOffset) anchor;
+  CellAnchor? _dragStart;
+  Offset? dragPosition;
+  bool dragging = false;
+
+  void beginDrag(Offset position) {
+    endDrag();
+    _dragStart = anchor(cellAt(position));
+  }
+
+  void endDrag() {
+    _dragStart?.dispose();
+    _dragStart = null;
+    dragPosition = null;
+    dragging = false;
+  }
+
+  void extendDrag() {
+    final start = _dragStart;
+    final position = dragPosition;
+    if (dragging && position != null && start != null && start.attached) {
+      super.setSelection(anchor(start.offset), anchor(cellAt(position)));
+    }
+  }
+
+  @override
+  void setSelection(CellAnchor base, CellAnchor extent, {SelectionMode? mode}) {
+    final start = _dragStart;
+    final position = dragPosition;
+    if (start != null && position != null) {
+      base.dispose();
+      extent.dispose();
+      if (!start.attached) return;
+      dragging = true;
+      base = anchor(start.offset);
+      extent = anchor(cellAt(position));
+    }
+    super.setSelection(base, extent, mode: mode);
+  }
+
+  @override
+  void dispose() {
+    endDrag();
+    clearSelection();
+    super.dispose();
+  }
 }
 
 const _light = TerminalTheme(

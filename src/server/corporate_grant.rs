@@ -92,6 +92,7 @@ struct Claims {
     mode: Mode,
     yesdesk_id: Option<String>,
     managed: Option<bool>,
+    windows_session: Option<String>,
     connection: String,
     handshake: String,
     iat: u64,
@@ -213,6 +214,8 @@ struct Proof<'a> {
     handshake: String,
     timestamp: u64,
     signature: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    windows_session: Option<&'a str>,
 }
 
 fn sign_proof<'a>(
@@ -222,6 +225,7 @@ fn sign_proof<'a>(
     mode: Mode,
     purpose: &str,
     grant: Option<&str>,
+    windows_session: Option<&'a str>,
 ) -> Result<Proof<'a>, CorporateDenial> {
     use hbb_common::config::Config;
     let unavailable = CorporateDenial::EndpointVerificationUnavailable;
@@ -237,14 +241,19 @@ fn sign_proof<'a>(
         handshake: hex::encode(transport.binding.as_ref()),
         timestamp: epoch()?,
         signature: String::new(),
+        windows_session,
     };
     let digest = grant
         .map(|token| hex::encode(sha256::hash(token.as_bytes()).as_ref()))
         .unwrap_or_default();
-    let payload = format!(
+    let mut payload = format!(
         "YES Desk endpoint proof v1\n{purpose}\n{device}\n{}\n{}\n{}\n{}\n{}\n{digest}",
         proof.operator, proof.mode, proof.connection_id, proof.handshake, proof.timestamp
     );
+    if let Some(session) = windows_session {
+        payload.push('\n');
+        payload.push_str(session);
+    }
     proof.signature = hex::encode(sign::sign_detached(payload.as_bytes(), &secret).to_bytes());
     Ok(proof)
 }
@@ -253,6 +262,11 @@ pub(super) struct Attempt {
     operator: String,
     mode: Mode,
     deadline: std::time::Instant,
+    signed_session: Option<String>,
+    #[cfg(windows)]
+    windows_session: Option<crate::platform::CorporateWindowsSession>,
+    #[cfg(windows)]
+    switch_required: bool,
 }
 
 pub(super) struct Admission {
@@ -262,6 +276,10 @@ pub(super) struct Admission {
     #[cfg(windows)]
     pub(super) console: Option<crate::platform::CorporateConsoleConsent>,
     pub(super) unattended: Option<ActiveGrant>,
+    #[cfg(windows)]
+    pub(super) windows_session: Option<crate::platform::CorporateWindowsSession>,
+    #[cfg(windows)]
+    pub(super) switch_required: bool,
 }
 
 pub(super) fn challenge(
@@ -281,10 +299,39 @@ pub(super) fn challenge(
     if !mode.allowed(&trust) {
         return Err(LocalPolicyDenied);
     }
-    #[cfg(windows)]
-    if mode == Mode::Unattended && crate::platform::corporate_rdp_in_use() {
-        return Err(ActiveRemoteDesktop);
+    if mode == Mode::Consent && !request.windows_session.is_empty() {
+        return Err(GrantContextMismatch);
     }
+    #[cfg(windows)]
+    let windows_session = if mode == Mode::Unattended {
+        let session = if request.windows_session.is_empty() {
+            if crate::platform::corporate_rdp_in_use() {
+                return Err(ActiveRemoteDesktop);
+            }
+            crate::platform::CorporateWindowsSession::select("console")
+        } else {
+            crate::platform::CorporateWindowsSession::select(&request.windows_session)
+        }
+        .ok_or(WindowsSessionUnavailable)?;
+        Some(session)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let switch_required = windows_session.is_some_and(|session| !session.is_current());
+    #[cfg(not(windows))]
+    let switch_required = false;
+    if switch_required && (!request.allow_session_switch || request.windows_session.is_empty()) {
+        return Err(EndpointAdmissionUnavailable);
+    }
+    #[cfg(windows)]
+    let signed_session = if request.windows_session.is_empty() {
+        None
+    } else {
+        windows_session.map(|session| session.signed_identity())
+    };
+    #[cfg(not(windows))]
+    let signed_session: Option<String> = None;
     let proof = sign_proof(
         transport,
         trust.device,
@@ -292,11 +339,13 @@ pub(super) fn challenge(
         mode,
         "issue",
         None,
+        signed_session.as_deref(),
     )?;
     let message = hbb_common::message_proto::CorporateChallenge {
         device_id: trust.device.to_string(),
         endpoint_key: transport.endpoint_key.to_vec().into(),
         issue_proof: serde_json::to_string(&proof).map_err(|_| InvalidGrant)?,
+        session_switch_required: switch_required,
         ..Default::default()
     };
     Ok((
@@ -304,6 +353,11 @@ pub(super) fn challenge(
             operator: request.operator.clone(),
             mode,
             deadline: std::time::Instant::now() + Duration::from_secs(MAX_LIFETIME),
+            signed_session,
+            #[cfg(windows)]
+            windows_session,
+            #[cfg(windows)]
+            switch_required,
         },
         message,
     ))
@@ -351,6 +405,7 @@ pub(super) async fn redeem(
     let claims = check_grant(grant, transport, &trust, epoch()?)?;
     if claims.sub != attempt.operator
         || claims.mode != attempt.mode
+        || claims.windows_session != attempt.signed_session
         || std::time::Instant::now() >= attempt.deadline
     {
         return Err(GrantContextMismatch);
@@ -361,6 +416,7 @@ pub(super) async fn redeem(
         operator: claims.sub.clone(),
         mode: claims.mode,
         grant: grant.to_owned(),
+        windows_session: claims.windows_session.clone(),
         management_key: trust.management_key,
         api,
         client: redemption_client()
@@ -386,10 +442,13 @@ pub(super) async fn redeem(
         .map_err(|_| LocalConsentUnavailable)?;
         Some(answer.ok_or(LocalConsentUnavailable)?)
     } else {
-        if crate::platform::corporate_rdp_in_use() {
-            return Err(ActiveRemoteDesktop);
-        }
-        if !crate::platform::corporate_service_desktop() {
+        let session = attempt
+            .windows_session
+            .ok_or(EndpointAdmissionUnavailable)?;
+        if crate::platform::CorporateWindowsSession::find(session.id) != Some(session)
+            || (!attempt.switch_required
+                && crate::platform::corporate_service_desktop_state(session) != Some(true))
+        {
             return Err(EndpointAdmissionUnavailable);
         }
         None
@@ -423,6 +482,10 @@ pub(super) async fn redeem(
         #[cfg(windows)]
         console,
         unattended: (claims.mode == Mode::Unattended).then_some(active),
+        #[cfg(windows)]
+        windows_session: attempt.windows_session,
+        #[cfg(windows)]
+        switch_required: attempt.switch_required,
     })
 }
 
@@ -432,6 +495,7 @@ pub(super) struct ActiveGrant {
     operator: String,
     mode: Mode,
     grant: String,
+    windows_session: Option<String>,
     management_key: sign::PublicKey,
     api: reqwest::Url,
     client: reqwest::Client,
@@ -528,6 +592,7 @@ impl ActiveGrant {
             self.mode,
             purpose,
             Some(&self.grant),
+            self.windows_session.as_deref(),
         )?;
         Ok(self.client.post(api).json(&Redemption {
             proof,

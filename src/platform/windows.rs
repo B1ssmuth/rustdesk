@@ -523,6 +523,7 @@ const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 extern "C" {
     fn get_current_session(rdp: BOOL) -> DWORD;
     fn rdp_owns_console() -> BOOL;
+    fn corporate_session_logon(session: DWORD, logon: *mut i64, is_rdp: *mut BOOL) -> BOOL;
     fn is_session_locked(session_id: DWORD) -> BOOL;
     fn LaunchProcessWin(
         cmd: *const u16,
@@ -569,6 +570,64 @@ extern "system" {
     fn BlockInput(v: BOOL) -> BOOL;
 }
 
+const CORPORATE_SWITCH_PIPE: &str = "_corporate_switch";
+
+pub(crate) async fn prepare_corporate_session_switch(
+    session: CorporateWindowsSession,
+) -> ResultType<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::windows::named_pipe::ClientOptions,
+    };
+    let mut pipe = ClientOptions::new().open(Config::ipc_path(CORPORATE_SWITCH_PIPE))?;
+    let mut request = [0; 13];
+    request[..4].copy_from_slice(&session.id.to_le_bytes());
+    request[4..12].copy_from_slice(&session.logon.to_le_bytes());
+    request[12] = u8::from(session.rdp);
+    timeout(1000, pipe.write_all(&request)).await??;
+    if timeout(1000, pipe.read_u8()).await?? != 1 {
+        bail!("Windows session switch refused");
+    }
+    Ok(pipe)
+}
+
+async fn corporate_switch_target(
+    pipe: &mut tokio::net::windows::named_pipe::NamedPipeServer,
+    process: HANDLE,
+    source: DWORD,
+) -> Option<CorporateWindowsSession> {
+    use std::os::windows::io::AsRawHandle;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetNamedPipeClientProcessId(pipe: HANDLE, process: *mut DWORD) -> BOOL;
+        fn GetProcessId(process: HANDLE) -> DWORD;
+    }
+    let mut pid = 0;
+    if process.is_null()
+        || unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle().cast(), &mut pid) } != TRUE
+        || pid != unsafe { GetProcessId(process) }
+        || get_session_id_of_process(pid) != Some(source)
+    {
+        return None;
+    }
+    let mut request = [0; 13];
+    timeout(1000, pipe.read_exact(&mut request))
+        .await
+        .ok()?
+        .ok()?;
+    let target = CorporateWindowsSession::find(u32::from_le_bytes(request[..4].try_into().ok()?))?;
+    let logon = i64::from_le_bytes(request[4..12].try_into().ok()?);
+    if target.id == source || target.logon != logon || request[12] != u8::from(target.rdp) {
+        return None;
+    }
+    timeout(1000, pipe.write_u8(1)).await.ok()?.ok()?;
+    if timeout(2500, pipe.read_u8()).await.ok()?.ok()? != 1 {
+        return None;
+    }
+    (CorporateWindowsSession::find(target.id) == Some(target)).then_some(target)
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
@@ -609,8 +668,40 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     log::info!("session id {}", session_id);
     let mut h_process = launch_server(session_id, true).await.unwrap_or(NULL);
     let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
+    let mut corporate_pipe = match tokio::net::windows::named_pipe::ServerOptions::new()
+        .first_pipe_instance(true)
+        .reject_remote_clients(true)
+        .create(Config::ipc_path(CORPORATE_SWITCH_PIPE))
+    {
+        Ok(pipe) => Some(pipe),
+        Err(error) => {
+            log::warn!("Failed to create corporate session switch pipe: {error}");
+            None
+        }
+    };
     let mut stored_usid = None;
+    let mut corporate_pin = None::<(u32, Instant)>;
     loop {
+        if let Some((id, since)) = corporate_pin {
+            if since.elapsed() >= Duration::from_secs(30) {
+                if let Ok(mut pipe) = ipc::connect(1000, "").await {
+                    if pipe
+                        .send(&ipc::Data::ControlledSessionCount(0))
+                        .await
+                        .is_ok()
+                        && matches!(
+                            pipe.next_timeout(1000).await,
+                            Ok(Some(ipc::Data::ControlledSessionCount(0)))
+                        )
+                    {
+                        corporate_pin = None;
+                        if stored_usid == Some(id) {
+                            stored_usid = None;
+                        }
+                    }
+                }
+            }
+        }
         let sids: Vec<_> = get_available_sessions(false)
             .iter()
             .map(|e| e.sid)
@@ -618,6 +709,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         if !sids.contains(&session_id) || !is_share_rdp() {
             let current_active_session = unsafe { get_current_session(share_rdp()) };
             if current_active_session != u32::MAX && session_id != current_active_session {
+                corporate_pin = None;
                 session_id = current_active_session;
                 // https://github.com/rustdesk/rustdesk/discussions/10039
                 let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
@@ -626,7 +718,37 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                 }
             }
         }
-        let res = timeout(super::SERVICE_INTERVAL, incoming.next()).await;
+        let res = if let Some(pipe) = corporate_pipe.as_mut() {
+            tokio::select! {
+                result = timeout(super::SERVICE_INTERVAL, incoming.next()) => result,
+                connected = pipe.connect() => {
+                    if connected.is_ok() {
+                        let target = corporate_switch_target(pipe, h_process, session_id).await;
+                        let _ = pipe.disconnect();
+                        if let Some(target) = target {
+                            if let Ok(process) = launch_server(target.id, true).await {
+                                if !process.is_null() {
+                                    if !h_process.is_null() {
+                                        unsafe { CloseHandle(h_process) };
+                                    }
+                                    h_process = process;
+                                    session_id = target.id;
+                                    stored_usid = Some(session_id);
+                                    corporate_pin = Some((session_id, Instant::now()));
+                                    log::info!("Corporate capture switched to Windows session {session_id}");
+                                }
+                            }
+                        }
+                    } else {
+                        log::warn!("Corporate session switch pipe unavailable");
+                        corporate_pipe = None;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            timeout(super::SERVICE_INTERVAL, incoming.next()).await
+        };
         match res {
             Ok(res) => match res {
                 Some(Ok(stream)) => {
@@ -655,6 +777,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                                         );
                                         session_id = usid;
                                         stored_usid = Some(session_id);
+                                        corporate_pin = None;
                                         h_process =
                                             launch_server(session_id, true).await.unwrap_or(NULL);
                                     }
@@ -1238,23 +1361,66 @@ pub(crate) fn corporate_rdp_in_use() -> bool {
     unsafe { rdp_owns_console() == TRUE }
 }
 
-pub(crate) fn corporate_service_desktop() -> bool {
-    corporate_service_desktop_state() == Some(true)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CorporateWindowsSession {
+    pub(crate) id: u32,
+    logon: i64,
+    pub(crate) rdp: bool,
 }
 
-// None means Windows did not expose a desktop during a console transition.
-pub(crate) fn corporate_service_desktop_state() -> Option<bool> {
-    if !crate::is_server() || !is_root() {
+impl CorporateWindowsSession {
+    pub(crate) fn find(id: u32) -> Option<Self> {
+        let mut logon = 0;
+        let mut rdp = FALSE;
+        if unsafe { corporate_session_logon(id, &mut logon, &mut rdp) } != TRUE
+            || (rdp == TRUE && !is_share_rdp())
+        {
+            return None;
+        }
+        Some(Self {
+            id,
+            logon,
+            rdp: rdp == TRUE,
+        })
+    }
+
+    pub(crate) fn select(selector: &str) -> Option<Self> {
+        if selector == "console" {
+            return Self::find(get_current_session_id(false)).filter(|session| !session.rdp);
+        }
+        let (id, details) = selector.split_once(':')?;
+        let (logon, transport) = details.split_once(':')?;
+        let session = Self::find(id.parse().ok()?)?;
+        if transport != if session.rdp { "1" } else { "0" } {
+            return None;
+        }
+        // PostgreSQL round-trips the inventory timestamp at microsecond precision.
+        let micros: i64 = logon.parse().ok()?;
+        let expected = micros
+            .checked_mul(10)?
+            .checked_add(116_444_736_000_000_000)?;
+        (session.logon.abs_diff(expected) <= 10).then_some(session)
+    }
+
+    pub(crate) fn signed_identity(self) -> String {
+        format!("{}:{}:{}", self.id, self.logon, u8::from(self.rdp))
+    }
+
+    pub(crate) fn is_current(self) -> bool {
+        get_current_process_session_id() == Some(self.id) && Self::find(self.id) == Some(self)
+    }
+}
+
+// None means Windows did not expose a desktop during a desktop transition.
+pub(crate) fn corporate_service_desktop_state(session: CorporateWindowsSession) -> Option<bool> {
+    if !crate::is_server() || !is_root() || !session.is_current() {
         return Some(false);
     }
-    match is_physical_console_session()? {
-        true => corporate_input_desktop(true),
-        false => Some(false),
-    }
+    corporate_input_desktop(true)
 }
 
-pub(crate) fn select_corporate_service_desktop() -> bool {
-    if !corporate_service_desktop() {
+pub(crate) fn select_corporate_service_desktop(session: CorporateWindowsSession) -> bool {
+    if corporate_service_desktop_state(session) != Some(true) {
         return false;
     }
     try_change_desktop();

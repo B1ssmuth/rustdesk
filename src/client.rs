@@ -1761,6 +1761,8 @@ struct ConnToken {
     session_id: u64,
 }
 
+pub(crate) const CORPORATE_SESSION_SWITCH: &str = "yesdesk_corporate_session_switch";
+
 #[derive(Clone)]
 pub(crate) struct CorporateConnection {
     pub(crate) device: uuid::Uuid,
@@ -1769,6 +1771,9 @@ pub(crate) struct CorporateConnection {
     pub(crate) operator: String,
     pub(crate) mode: String,
     pub(crate) operator_access: String,
+    pub(crate) windows_session: String,
+    pub(crate) allow_session_switch: bool,
+    pub(crate) bound_windows_session: Arc<Mutex<Option<String>>>,
 }
 
 impl CorporateConnection {
@@ -1783,6 +1788,7 @@ impl CorporateConnection {
             handshake: String,
             timestamp: u64,
             signature: String,
+            windows_session: Option<String>,
         }
         let mut request = Message::new();
         request.set_corporate_challenge_request(CorporateChallengeRequest {
@@ -1790,6 +1796,8 @@ impl CorporateConnection {
             channel_binding: binding.to_vec().into(),
             operator: self.operator.clone(),
             mode: self.mode.clone(),
+            windows_session: self.windows_session.clone(),
+            allow_session_switch: self.allow_session_switch,
             ..Default::default()
         });
         timeout(CONNECT_TIMEOUT, conn.send(&request)).await??;
@@ -1826,12 +1834,51 @@ impl CorporateConnection {
         if proof.timestamp > now || now - proof.timestamp >= 30 {
             bail!("Corporate challenge expired");
         }
-        let bytes = format!("YES Desk endpoint proof v1\nissue\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        let mut bytes = format!("YES Desk endpoint proof v1\nissue\n{}\n{}\n{}\n{}\n{}\n{}\n",
             self.device, proof.operator, proof.mode, proof.connection_id, proof.handshake, proof.timestamp);
+        if let Some(session) = &proof.windows_session {
+            let (id, parts) = session
+                .split_once(':')
+                .ok_or_else(|| hbb_common::anyhow::anyhow!("Invalid Windows session binding"))?;
+            let (generation, transport) = parts
+                .split_once(':')
+                .ok_or_else(|| hbb_common::anyhow::anyhow!("Invalid Windows session binding"))?;
+            let logon = generation.parse::<i64>()?;
+            let matches = if self.windows_session == "console" {
+                transport == "0"
+            } else if let Some((selected, details)) = self.windows_session.split_once(':') {
+                let (micros, selected_transport) = details.split_once(':').ok_or_else(|| {
+                    hbb_common::anyhow::anyhow!("Invalid Windows session selector")
+                })?;
+                let expected = micros
+                    .parse::<i64>()?
+                    .checked_mul(10)
+                    .and_then(|value| value.checked_add(116_444_736_000_000_000));
+                selected == id
+                    && selected_transport == transport
+                    && expected.is_some_and(|time| logon.abs_diff(time) <= 10)
+            } else {
+                false
+            };
+            if !matches || !matches!(transport, "0" | "1") {
+                bail!("Corporate challenge Windows session mismatch");
+            }
+            bytes.push('\n');
+            bytes.push_str(session);
+        } else if !self.windows_session.is_empty() || challenge.session_switch_required {
+            bail!("Corporate challenge Windows session missing");
+        }
         let signature = sign::Signature::from_bytes(&hex::decode(&proof.signature)?)
             .map_err(|_| hbb_common::anyhow::anyhow!("Invalid corporate proof signature"))?;
         if !sign::verify_detached(&signature, bytes.as_bytes(), &sign::PublicKey(self.endpoint_key)) {
             bail!("Invalid corporate endpoint signature");
+        }
+        if let Some(session) = &proof.windows_session {
+            let mut bound = self.bound_windows_session.lock().unwrap();
+            if bound.as_ref().is_some_and(|previous| previous != session) {
+                bail!("Corporate Windows session changed");
+            }
+            *bound = Some(session.clone());
         }
         let mut url = self.api.clone();
         url.path_segments_mut().map_err(|_| hbb_common::anyhow::anyhow!("Invalid Management URL"))?
@@ -1868,6 +1915,31 @@ impl CorporateConnection {
             ..Default::default()
         });
         timeout(CONNECT_TIMEOUT, conn.send(&message)).await??;
+        if challenge.session_switch_required {
+            if !self.allow_session_switch {
+                bail!("yesdesk_corporate_access_unavailable");
+            }
+            let _: () = timeout(READ_TIMEOUT, async {
+                for _ in 0..16 {
+                    let bytes = conn.next().await.ok_or_else(|| {
+                        hbb_common::anyhow::anyhow!("Corporate endpoint disconnected")
+                    })??;
+                    match Message::parse_from_bytes(&bytes)?.union {
+                        Some(message::Union::LoginResponse(response)) => {
+                            if let Some(login_response::Union::Error(error)) = response.union {
+                                bail!(error);
+                            }
+                            bail!("Unexpected Windows session response");
+                        }
+                        Some(message::Union::TestDelay(_)) => {}
+                        Some(message::Union::Misc(misc)) if misc.has_permission_info() => {}
+                        _ => bail!("Unexpected Windows session response"),
+                    }
+                }
+                bail!("Windows session handoff was not acknowledged")
+            })
+            .await??;
+        }
         Ok(())
     }
 }
@@ -1876,6 +1948,7 @@ impl CorporateConnection {
 #[derive(Default)]
 pub struct LoginConfigHandler {
     pub(crate) corporate: Option<CorporateConnection>,
+    corporate_view_only: bool,
     id: String,
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,
@@ -2274,7 +2347,12 @@ impl LoginConfigHandler {
         } else if name == "allow_swap_key" {
             config.allow_swap_key.v = !config.allow_swap_key.v;
         } else if name == "view-only" {
-            config.view_only.v = !config.view_only.v;
+            let view_only = !self.get_toggle_option("view-only");
+            if self.corporate.is_some() {
+                self.corporate_view_only = view_only;
+            } else {
+                config.view_only.v = view_only;
+            }
             let f = |b: bool| {
                 if b {
                     BoolOption::Yes.into()
@@ -2282,7 +2360,7 @@ impl LoginConfigHandler {
                     BoolOption::No.into()
                 }
             };
-            if config.view_only.v {
+            if view_only {
                 option.disable_keyboard = f(true);
                 option.disable_clipboard = f(true);
                 option.show_remote_cursor = f(true);
@@ -2327,7 +2405,7 @@ impl LoginConfigHandler {
             crate::clipboard::try_empty_clipboard_files(crate::clipboard::ClipboardSide::Client, 0);
         }
 
-        if !name.contains("block-input") {
+        if !name.contains("block-input") && !(name == "view-only" && self.corporate.is_some()) {
             self.save_config(config);
         }
         let mut misc = Misc::new();
@@ -2346,7 +2424,8 @@ impl LoginConfigHandler {
 
     fn corporate_handshake(&mut self, direct: bool) -> (Option<CorporateConnection>, Option<OptionMessage>) {
         let corporate = self.corporate.clone();
-        let options = corporate.as_ref().and_then(|_| {
+        let options = corporate.as_ref().and_then(|connection| {
+            self.corporate_view_only = connection.mode == "unattended";
             self.direct = Some(direct);
             self.get_option_message(false)
         });
@@ -2494,7 +2573,11 @@ impl LoginConfigHandler {
         } else if name == "allow_swap_key" {
             self.config.allow_swap_key.v
         } else if name == "view-only" {
-            self.config.view_only.v
+            if self.corporate.is_some() {
+                self.corporate_view_only
+            } else {
+                self.config.view_only.v
+            }
         } else if name == "show-my-cursor" {
             self.config.show_my_cursor.v
         } else if name == "follow-remote-cursor" {

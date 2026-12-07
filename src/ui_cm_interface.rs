@@ -128,6 +128,7 @@ pub fn check_file_count_limit(file_count: usize) -> Result<(), String> {
 pub struct Client {
     pub id: i32,
     pub authorized: bool,
+    pub connected_at_ms: Option<i64>,
     pub disconnected: bool,
     pub is_file_transfer: bool,
     pub is_view_camera: bool,
@@ -236,6 +237,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
         let client = Client {
             id,
             authorized,
+            connected_at_ms: authorized.then(hbb_common::get_time),
             disconnected: false,
             is_file_transfer,
             is_view_camera,

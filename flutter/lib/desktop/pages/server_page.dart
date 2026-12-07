@@ -384,6 +384,15 @@ Widget buildConnectionCard(Client client) {
           client.type_() != ClientType.file &&
           client.type_() != ClientType.portForward &&
           client.type_() != ClientType.terminal;
+      if (client.corporate && client.authorized && !client.disconnected) {
+        return _CorporateConnectionCard(
+          key: ValueKey(client.id),
+          client: client,
+          onWindowHeight: fitWindow
+              ? (height) => manager!.fitConnectionWindow(client, height)
+              : null,
+        );
+      }
       if (pending) {
         return IncomingConnectionLayout(
           key: ValueKey(client.id),
@@ -423,6 +432,87 @@ Widget buildConnectionCard(Client client) {
       ).paddingSymmetric(vertical: 4.0, horizontal: 8.0);
     }),
   );
+}
+
+class _CorporateConnectionCard extends StatefulWidget {
+  const _CorporateConnectionCard({
+    super.key,
+    required this.client,
+    this.onWindowHeight,
+  });
+
+  final Client client;
+  final ValueChanged<double>? onWindowHeight;
+
+  @override
+  State<_CorporateConnectionCard> createState() =>
+      _CorporateConnectionCardState();
+}
+
+class _CorporateConnectionCardState extends State<_CorporateConnectionCard> {
+  late final Timer _ticker;
+  bool _details = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker =
+        Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
+  }
+
+  @override
+  void dispose() {
+    _ticker.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final client = widget.client;
+    final palette = YesDeskColors.of(context);
+    final difference = DateTime.now().difference(client.connectedAt);
+    final elapsed = difference.isNegative ? Duration.zero : difference;
+    return IncomingConnectionLayout(
+      onWindowHeight: widget.onWindowHeight,
+      padding: const EdgeInsets.all(YesDeskSpace.sm),
+      children: [
+        Row(children: [
+          Icon(Icons.visibility_outlined, color: palette.text, size: 18),
+          const SizedBox(width: YesDeskSpace.sm),
+          Expanded(
+            child: Tooltip(
+              message: client.name,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(translate('yesdesk_corporate_indicator'),
+                      style: Theme.of(context).textTheme.labelMedium),
+                  Text(client.name,
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
+                ],
+              ),
+            ),
+          ),
+          Text(formatDurationToTime(elapsed),
+              style: Theme.of(context)
+                  .textTheme
+                  .bodySmall
+                  ?.copyWith(fontFeatures: YesDeskTheme.numericFeatures)),
+          YesDeskIconButton(
+            label: translate('Permissions'),
+            icon: _details ? Icons.expand_less : Icons.expand_more,
+            onPressed: () => setState(() => _details = !_details),
+          ),
+          YesDeskIconButton(
+            label: translate('Disconnect'),
+            icon: Icons.link_off,
+            onPressed: () => bind.cmCloseConnection(connId: client.id),
+          ),
+        ]),
+        if (_details) _PrivilegeBoard(client: client),
+      ],
+    );
+  }
 }
 
 class _AppIcon extends StatelessWidget {

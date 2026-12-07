@@ -732,7 +732,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
             "SELECT ou_path FROM ad_organizational_units UNION SELECT ou_path FROM ad_workstations ORDER BY ou_path",
         ).fetchall()
         hotels = db.execute(
-            """SELECT hotel FROM ad_workstations WHERE hotel<>''
+            """SELECT DISTINCT hotel FROM ad_workstations WHERE hotel<>''
                ORDER BY hotel"""
         ).fetchall()
         sync = db.execute("SELECT attempted_at,successful_at,result,computer_count FROM ad_sync_status").fetchone()
@@ -892,6 +892,20 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         if mode == "unattended" and policy["unattended"]:
             launch = launch_identity(db, device_id)
             if launch:
+                sessions = db.execute(
+                    """SELECT w.session_id, w.username, w.transport, w.state,
+                              (extract(epoch FROM w.logon_at) * 1000000)::bigint AS logon_us
+                       FROM windows_sessions w JOIN devices d ON d.id=w.device_id
+                       WHERE w.device_id=%s AND w.current
+                         AND d.windows_inventory_known IS TRUE
+                         AND d.last_heartbeat > clock_timestamp()-interval '2 minutes'
+                         AND w.last_seen > clock_timestamp()-interval '2 minutes'
+                         AND w.transport IN ('console','rdp')
+                         AND w.state IN ('active','locked')
+                       ORDER BY (w.transport = 'console') DESC, w.session_id, w.logon_at DESC""",
+                    (device_id,),
+                ).fetchall()
+                launch["windows_sessions"] = sessions
                 write_audit(db, user["username"], "connection_unattended", device_id, "launch_allowed")
                 db.commit()
                 return JSONResponse(launch)

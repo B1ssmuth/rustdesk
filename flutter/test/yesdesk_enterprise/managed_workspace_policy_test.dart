@@ -15,8 +15,9 @@ void main() {
     const id = '54787641';
     final endpoint = List.filled(32, 'f2').join();
     final ordinary = <String>[];
-    final launched = <(String, String, String)>[];
+    final launched = <(String, String, String, String)>[];
     var allow = false;
+    var includeRdp = false;
     final session = CorporateSession(
       managementUrl: 'https://management.example.test',
       request: (_, __, ___, ____) async => {
@@ -41,8 +42,8 @@ void main() {
           favorites: false,
           session: session,
           onConnect: (id) async => ordinary.add(id),
-          onUnattended: (id, device, key) async =>
-              launched.add((id, device, key)),
+          onUnattended: (id, device, key, windowsSession) async =>
+              launched.add((id, device, key, windowsSession)),
           api: (path, {query, method = 'GET', body}) async {
             switch (path) {
               case '/v2/workspace/ad-tree':
@@ -68,7 +69,24 @@ void main() {
                 return {
                   'device_id': device,
                   'yesdesk_id': id,
-                  'endpoint_key': endpoint
+                  'endpoint_key': endpoint,
+                  'windows_sessions': [
+                    {
+                      'session_id': 1,
+                      'logon_us': 1321038820000000,
+                      'username': 'Local user',
+                      'transport': 'console',
+                      'state': 'active',
+                    },
+                    if (includeRdp)
+                      {
+                        'session_id': 7,
+                        'logon_us': 1321038830000000,
+                        'username': 'Remote user',
+                        'transport': 'rdp',
+                        'state': 'locked',
+                      },
+                  ],
                 };
               default:
                 throw StateError('Unexpected request');
@@ -92,7 +110,17 @@ void main() {
     allow = true;
     await tester.tap(connect);
     await tester.pumpAndSettle();
-    expect(launched, [(id, device, endpoint)]);
+    expect(launched, [(id, device, endpoint, '1:1321038820000000:0')]);
+    includeRdp = true;
+    await tester.tap(connect);
+    await tester.pumpAndSettle();
+    expect(find.text('Console · Local user'), findsOneWidget);
+    expect(find.text('RDP · Remote user'), findsOneWidget);
+    expect(find.text('Locked'), findsOneWidget);
+    expect(launched, hasLength(1));
+    await tester.tap(find.text('RDP · Remote user'));
+    await tester.pumpAndSettle();
+    expect(launched.last, (id, device, endpoint, '7:1321038830000000:1'));
     await tester.tap(find.text('Connect by ID'));
     await tester.pumpAndSettle();
     expect(ordinary, [id]);
