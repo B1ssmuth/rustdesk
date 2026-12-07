@@ -10,6 +10,7 @@ import '../ssh/widgets/ssh_strings.dart';
 import '../date_time.dart';
 
 import 'corporate_session.dart';
+import 'device_monitoring.dart';
 
 typedef WorkspaceApi = Future<dynamic> Function(String path,
     {Map<String, String>? query, String method, Map<String, dynamic>? body});
@@ -76,6 +77,11 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   final _columns = {'user', 'status', 'id'};
   Map<String, dynamic>? _selected;
   Future<dynamic>? _history;
+  String _historyUser = '';
+  String? _historyTransport;
+  DateTimeRange? _historyDates;
+  Map<String, dynamic>? _cardTab;
+  bool _showCardTab = false;
   String? _notice;
   bool _treeVisible = true;
   bool _launching = false;
@@ -92,10 +98,11 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     _refresh = Timer.periodic(const Duration(seconds: 30), (_) {
       if (!widget.visible) return;
       _load();
-      if (_selected != null) setState(_loadHistory);
+      if (_selected != null || _showCardTab) setState(_loadHistory);
     });
     _durationTick = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (widget.visible && _selected != null) setState(() {});
+      if (widget.visible && (_selected != null || _showCardTab))
+        setState(() {});
     });
   }
 
@@ -249,8 +256,21 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   }
 
   void _loadHistory() {
-    final id = _selected?['device_id'];
-    _history = id == null ? null : request('/v2/devices/$id/history');
+    final id = (_showCardTab ? _cardTab : _selected)?['device_id'];
+    final dates = _historyDates;
+    _history = id == null
+        ? null
+        : request('/v2/devices/$id/history', query: {
+            if (_historyUser.isNotEmpty) 'username': _historyUser,
+            if (_historyTransport case final transport?) 'transport': transport,
+            if (dates != null) ...{
+              'since': dates.start.toUtc().toIso8601String(),
+              'until':
+                  DateTime(dates.end.year, dates.end.month, dates.end.day + 1)
+                      .toUtc()
+                      .toIso8601String(),
+            },
+          });
   }
 
   void _select(Map<String, dynamic> row) => setState(() {
@@ -312,26 +332,70 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     );
   }
 
+  void _switchCardTab(bool show) => setState(() {
+        _showCardTab = show;
+        _notice = null;
+        _loadHistory();
+      });
+
+  Widget _cardTabs() => Row(children: [
+        TextButton(
+          onPressed: _showCardTab ? () => _switchCardTab(false) : null,
+          child: Text(t('Directory', 'Каталог')),
+        ),
+        TextButton(
+          onPressed: _showCardTab ? null : () => _switchCardTab(true),
+          child: Text(_value(_cardTab?['hostname'])),
+        ),
+        IconButton(
+          tooltip: t('Close computer tab', 'Закрыть вкладку компьютера'),
+          icon: const Icon(Icons.close),
+          onPressed: () {
+            _cardTab = null;
+            _switchCardTab(false);
+          },
+        ),
+      ]);
+
   Widget _details(Map<String, dynamic> row) {
     final hardware = row['metadata'] as Map<String, dynamic>? ?? {};
     final lastSeen = formatYesDeskTime(row['last_heartbeat'], seconds: true);
     final id = row['yesdesk_id'] as String?;
+    final deviceId = row['device_id'];
     return DefaultTabController(
-        length: 2,
+        key: ValueKey(_rowKey(row)),
+        length: 5,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             ListTile(
               title: Text(_value(row['hostname'])),
               subtitle: Text(_status(row)),
-              trailing: IconButton(
-                  icon: const Icon(Icons.close),
-                  tooltip: t('Close', 'Закрыть'),
-                  onPressed: () => setState(() => _selected = null)),
+              trailing: _showCardTab
+                  ? null
+                  : Row(mainAxisSize: MainAxisSize.min, children: [
+                      IconButton(
+                        icon: const Icon(Icons.open_in_new),
+                        tooltip: t(
+                            'Open computer tab', 'Открыть вкладку компьютера'),
+                        onPressed: () {
+                          _cardTab = row;
+                          _switchCardTab(true);
+                        },
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close),
+                        tooltip: t('Close', 'Закрыть'),
+                        onPressed: () => setState(() => _selected = null),
+                      ),
+                    ]),
             ),
-            TabBar(tabs: [
+            TabBar(isScrollable: true, tabs: [
               Tab(text: t('Overview', 'Обзор')),
-              Tab(text: t('Sessions', 'Сеансы')),
+              Tab(text: t('Usage history', 'История использования')),
+              Tab(text: t('Monitoring', 'Мониторинг')),
+              Tab(text: t('Programs', 'Программы')),
+              Tab(text: t('Action history', 'История действий')),
             ]),
             Expanded(
                 child: TabBarView(children: [
@@ -373,28 +437,54 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                           labelText: t('Group (Enter to save)',
                               'Группа (Enter для сохранения)'))),
               ]),
-              FutureBuilder<dynamic>(
-                  future: _history,
-                  builder: (context, snapshot) {
-                    if (_history == null)
-                      return Center(
-                          child: Text(
-                              t('No agent sessions.', 'Сеансов агента нет.')));
-                    if (snapshot.hasError)
-                      return Center(
-                          child: Text(t('Session history unavailable.',
-                              'История сеансов недоступна.')));
-                    if (!snapshot.hasData)
-                      return const Center(child: CircularProgressIndicator());
-                    if ((snapshot.data as List).isEmpty)
-                      return Center(
-                          child: Text(t('No session history.',
-                              'История сеансов пуста.')));
-                    return ListView(children: [
-                      for (final entry in snapshot.data as List)
-                        _sessionEntry(entry as Map<String, dynamic>),
-                    ]);
-                  }),
+              Column(children: [
+                if (deviceId != null) _historyFilters(),
+                Expanded(
+                    child: FutureBuilder<dynamic>(
+                        future: _history,
+                        builder: (context, snapshot) {
+                          if (_history == null)
+                            return Center(
+                                child: Text(t('No agent sessions.',
+                                    'Сеансов агента нет.')));
+                          if (snapshot.hasError)
+                            return Center(
+                                child: Text(t('Session history unavailable.',
+                                    'История сеансов недоступна.')));
+                          if (!snapshot.hasData)
+                            return const Center(
+                                child: CircularProgressIndicator());
+                          if ((snapshot.data as List).isEmpty)
+                            return Center(
+                                child: Text(t('No session history.',
+                                    'История сеансов пуста.')));
+                          return ListView(children: [
+                            for (final entry in snapshot.data as List)
+                              _sessionEntry(entry as Map<String, dynamic>),
+                          ]);
+                        })),
+              ]),
+              for (final programs in [false, true])
+                if (deviceId != null)
+                  DeviceMonitoring(
+                    key: ValueKey((deviceId, programs)),
+                    text: t,
+                    programs: programs,
+                    load: () => request('/v2/devices/$deviceId/monitoring',
+                        query: {if (programs) 'programs': 'true'}),
+                  )
+                else
+                  Center(
+                      child: Text(
+                          t('No inventory agent', 'Агент не зарегистрирован'))),
+              if (deviceId != null)
+                _DeviceAudit(
+                    key: ValueKey(deviceId),
+                    text: t,
+                    load: () => request('/v2/devices/$deviceId/audit'))
+              else
+                Center(
+                    child: Text(t('No device audit', 'Нет аудита устройства'))),
             ])),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -403,6 +493,73 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
           ],
         ));
   }
+
+  Widget _historyFilters() => Wrap(
+        spacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          SizedBox(
+            width: 200,
+            child: TextFormField(
+              maxLength: 256,
+              initialValue: _historyUser,
+              decoration: InputDecoration(
+                counterText: '',
+                labelText: t('User (Enter)', 'Пользователь (Enter)'),
+              ),
+              onFieldSubmitted: (value) => setState(() {
+                _historyUser = value.trim();
+                _loadHistory();
+              }),
+            ),
+          ),
+          DropdownButton<String>(
+            value: _historyTransport ?? 'all',
+            items: [
+              for (final entry in {
+                'all': t('All session types', 'Все типы сеансов'),
+                'console': t('Local session', 'Локальный сеанс'),
+                'rdp': 'RDP',
+                'unknown': t('Unknown', 'Неизвестный тип'),
+              }.entries)
+                DropdownMenuItem(value: entry.key, child: Text(entry.value)),
+            ],
+            onChanged: (value) => setState(() {
+              _historyTransport = value == 'all' ? null : value;
+              _loadHistory();
+            }),
+          ),
+          TextButton(
+            onPressed: () async {
+              final today = DateTime.now();
+              final dates = await showDateRangePicker(
+                context: context,
+                firstDate: DateTime(2000),
+                lastDate: today,
+                initialDateRange: _historyDates,
+              );
+              if (!mounted || dates == null) return;
+              setState(() {
+                _historyDates = dates;
+                _loadHistory();
+              });
+            },
+            child: Text(_historyDates == null
+                ? t('Period', 'Период')
+                : '${MaterialLocalizations.of(context).formatCompactDate(_historyDates!.start)}'
+                    ' – ${MaterialLocalizations.of(context).formatCompactDate(_historyDates!.end)}'),
+          ),
+          if (_historyDates != null)
+            IconButton(
+              tooltip: t('Clear period', 'Сбросить период'),
+              icon: const Icon(Icons.clear),
+              onPressed: () => setState(() {
+                _historyDates = null;
+                _loadHistory();
+              }),
+            ),
+        ],
+      );
 
   Widget _sessionEntry(Map<String, dynamic> entry) {
     final start = yesDeskLocalTime(entry['started_at']);
@@ -423,9 +580,15 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     final status = switch (entry['kind']) {
       'active' => t('Active', 'Активен'),
       'locked' => t('Locked', 'Заблокирован'),
+      'lock' => t('Lock', 'Блокировка'),
+      'unlock' => t('Unlock', 'Разблокировка'),
+      'local_logon' => t('Local logon', 'Локальный вход'),
+      'rdp_connect' => t('RDP connection', 'RDP-подключение'),
+      'rdp_disconnect' => t('RDP disconnection', 'RDP-отключение'),
       'connected' => t('Connected', 'Подключён'),
       'disconnected' => t('Disconnected', 'Отключён'),
-      'ended' || 'logoff' => t('Ended', 'Завершён'),
+      'ended' => t('Ended', 'Завершён'),
+      'logoff' => t('Signed out', 'Выход из системы'),
       'logon' => t('Signed in', 'Вход в систему'),
       _ => t('Status unknown', 'Состояние неизвестно'),
     };
@@ -715,6 +878,15 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
 
   @override
   Widget build(BuildContext context) {
+    final tab = _cardTab;
+    if (_showCardTab && tab != null) {
+      final row = _rows[_rowKey(tab)] ?? tab;
+      return Column(children: [
+        _cardTabs(),
+        if (_notice != null) Text(_notice!),
+        Expanded(child: _details(row)),
+      ]);
+    }
     final data = _catalog;
     final error = _catalogError;
     if (data == null) {
@@ -734,6 +906,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     final sync = data['sync'] as Map<String, dynamic>?;
     final hotels = data['hotels'] as List? ?? [];
     return Column(children: [
+      if (_cardTab != null) _cardTabs(),
       Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
         IconButton(
             icon: const Icon(Icons.account_tree_outlined),
@@ -841,7 +1014,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
           return Row(children: [
             Expanded(child: catalog),
             const VerticalDivider(width: 1),
-            SizedBox(width: 315, child: _details(selected)),
+            SizedBox(width: bounds.maxWidth * 0.53, child: _details(selected)),
           ]);
         return _details(selected);
       })),
@@ -854,4 +1027,63 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
         ),
     ]);
   }
+}
+
+class _DeviceAudit extends StatefulWidget {
+  const _DeviceAudit({super.key, required this.load, required this.text});
+
+  final Future<dynamic> Function() load;
+  final String Function(String, String) text;
+
+  @override
+  State<_DeviceAudit> createState() => _DeviceAuditState();
+}
+
+class _DeviceAuditState extends State<_DeviceAudit> {
+  late Future<dynamic> _entries = widget.load();
+
+  @override
+  Widget build(BuildContext context) => Column(children: [
+        Align(
+          alignment: AlignmentDirectional.centerEnd,
+          child: IconButton(
+            tooltip: widget.text('Refresh', 'Обновить'),
+            icon: const Icon(Icons.refresh),
+            onPressed: () => setState(() => _entries = widget.load()),
+          ),
+        ),
+        Expanded(
+          child: FutureBuilder<dynamic>(
+            future: _entries,
+            builder: (_, state) {
+              if (state.hasError) {
+                return Center(
+                    child: Text(widget.text('Action history unavailable.',
+                        'История действий недоступна.')));
+              }
+              final entries = state.data as List?;
+              if (entries == null)
+                return const Center(child: CircularProgressIndicator());
+              if (entries.isEmpty) {
+                return Center(
+                    child: Text(
+                        widget.text('No actions recorded.', 'Операций нет.')));
+              }
+              return ListView.builder(
+                itemCount: entries.length,
+                itemBuilder: (_, index) {
+                  final entry = entries[index] as Map;
+                  return ListTile(
+                    title: Text('${entry['action']} · ${entry['outcome']}'),
+                    subtitle: Text([
+                      entry['actor_display_name'] ?? entry['actor'],
+                      formatYesDeskTime(entry['recorded_at'], seconds: true),
+                    ].join(' · ')),
+                  );
+                },
+              );
+            },
+          ),
+        ),
+      ]);
 }

@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import os
 import secrets
@@ -69,6 +69,47 @@ class WindowsInventory(Hardware):
     logoffs: list[WindowsLogoff] = Field(default_factory=list, max_length=128)
     agent_version: str | None = Field(default=None, max_length=40)
     addresses: list[IPvAnyAddress] = Field(default_factory=list, max_length=64)
+
+
+class MonitoringDisk(Disk):
+    free_bytes: int = Field(ge=0, le=2**63 - 1)
+
+
+class InstalledProgram(Payload):
+    name: str = Field(min_length=1, max_length=256)
+    version: str | None = Field(default=None, max_length=256)
+    publisher: str | None = Field(default=None, max_length=256)
+    installed_on: date | None = None
+    registry_view: Literal["32", "64"]
+
+
+class WindowsUsageEvent(Payload):
+    event_id: UUID
+    session_id: int = Field(ge=1, le=2**31 - 1)
+    sid: str = Field(pattern=r"^S-1-[0-9]+(-[0-9]+){1,15}$", max_length=184)
+    username: str = Field(min_length=1, max_length=256)
+    logon_at: AwareDatetime
+    transport: Literal["console", "rdp", "unknown"]
+    kind: Literal["local_logon", "rdp_connect", "rdp_disconnect", "lock", "unlock", "logoff"]
+    observed_at: AwareDatetime
+
+
+class WindowsMonitoring(Payload):
+    machine_guid: UUID
+    cpu_percent: float | None = Field(default=None, ge=0, le=100)
+    ram_used_bytes: int | None = Field(default=None, ge=0, le=2**63 - 1)
+    uptime_seconds: int = Field(ge=0, le=2**63 - 1)
+    booted_at: AwareDatetime
+    manufacturer: str | None = Field(default=None, max_length=256)
+    serial_number: str | None = Field(default=None, max_length=256)
+    gpus: list[Annotated[str, Field(max_length=256)]] = Field(max_length=32)
+    mac_addresses: list[Annotated[str, Field(pattern=r"^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$")]] = Field(max_length=64)
+    client_version: str | None = Field(default=None, max_length=40)
+    disks: list[MonitoringDisk] = Field(max_length=32)
+    programs: list[InstalledProgram] | None = Field(default=None, max_length=2048)
+    programs_truncated: bool = False
+    software_scanned: bool = False
+    usage_events: list[WindowsUsageEvent] = Field(default_factory=list, max_length=256)
 
 
 class SessionEvent(Payload):
@@ -169,7 +210,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
         raise ValueError("Configure three distinct AD group DNs")
     if not 60 <= directory_max_age <= 3600:
         raise ValueError("Directory snapshot lifetime must be between 60 and 3600 seconds")
-    app = FastAPI(title="YES Desk Management", version="4.4.2")
+    app = FastAPI(title="YES Desk Management", version="4.5.0")
     jwks = jwt.PyJWKClient(jwks_url, timeout=5, lifespan=120) if issuer else None
     bearer = HTTPBearer()
     Db = Annotated[psycopg.Connection, Depends(get_db)]
@@ -425,8 +466,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
             db.commit()
             return {"management_signing_key": corporate_signer.public_key().public_bytes_raw().hex()}
 
-    @app.post("/v2/agents/inventory")
-    def inventory(payload: WindowsInventory, db: Db, cred: Credential):
+    def windows_agent_device(machine_guid: UUID, db: Db, cred: Credential):
         token = cred.credentials
         if not enrolled_agents or not token.isascii() or len(token) != 43:
             raise HTTPException(401, "Invalid agent identity")
@@ -434,13 +474,51 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
             "SELECT id FROM devices WHERE agent_hash=%s AND enabled AND windows_enrollment FOR UPDATE",
             (digest(token),),
         ).fetchone()
-        if not device or device["id"] != payload.machine_guid:
+        if not device or device["id"] != machine_guid:
             raise HTTPException(403, "Device identity mismatch")
+        return device["id"]
+
+    @app.post("/v2/agents/monitoring")
+    def report_monitoring(payload: WindowsMonitoring, db: Db, cred: Credential):
+        device_id = windows_agent_device(payload.machine_guid, db, cred)
+        excluded = {"machine_guid", "usage_events", "software_scanned"}
+        if not payload.software_scanned:
+            excluded.update({"programs", "programs_truncated", "client_version"})
+        metrics = payload.model_dump(mode="json", exclude=excluded)
+        if payload.software_scanned:
+            metrics["software_received_at"] = datetime.now(timezone.utc).isoformat()
+        db.execute(
+            """INSERT INTO windows_monitoring (device_id, received_at, metrics)
+               VALUES (%s,clock_timestamp(),%s)
+               ON CONFLICT (device_id) DO UPDATE
+               SET received_at=excluded.received_at, metrics=windows_monitoring.metrics || excluded.metrics""",
+            (device_id, Jsonb(metrics)),
+        )
+        latest = datetime.now(timezone.utc) + timedelta(minutes=2)
+        events = [
+            (device_id, event.event_id, event.session_id, event.sid, event.username,
+             event.logon_at, event.transport, event.kind, event.observed_at)
+            for event in payload.usage_events if event.logon_at <= event.observed_at <= latest
+        ]
+        if events:
+            with db.cursor() as cursor:
+                cursor.executemany(
+                    """INSERT INTO windows_usage_events
+                       (device_id,event_id,session_id,user_sid,username,logon_at,transport,kind,observed_at)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                       ON CONFLICT (device_id,event_id) DO NOTHING""",
+                    events,
+                )
+        return {"status": "ok"}
+
+    @app.post("/v2/agents/inventory")
+    def inventory(payload: WindowsInventory, db: Db, cred: Credential):
+        device_id = windows_agent_device(payload.machine_guid, db, cred)
         data = payload.model_dump(mode="json", exclude={"machine_guid", "sessions", "logoffs"})
         received = db.execute(
             """UPDATE devices SET last_heartbeat=clock_timestamp(),metadata=%s,windows_inventory_known=%s
                WHERE id=%s RETURNING last_heartbeat""",
-            (Jsonb(data), payload.sessions is not None, device["id"]),
+            (Jsonb(data), payload.sessions is not None, device_id),
         ).fetchone()["last_heartbeat"]
         if payload.sessions is not None:
             reported = {(session.session_id, session.sid, session.logon_at) for session in payload.sessions}
@@ -454,13 +532,13 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
                            current=true,last_seen=excluded.last_seen,absent_at=NULL,
                            last_active_at=COALESCE(excluded.last_active_at,windows_sessions.last_active_at)
                        WHERE windows_sessions.ended_at IS NULL""",
-                    (device["id"], session.session_id, session.sid, session.username,
+                    (device_id, session.session_id, session.sid, session.username,
                      session.logon_at, session.transport, session.state, received,
                      received if session.state in ("active", "locked") else None),
                 )
             current = db.execute(
                 "SELECT session_id,user_sid,logon_at FROM windows_sessions WHERE device_id=%s AND current",
-                (device["id"],),
+                (device_id,),
             ).fetchall()
             logoffs = {(event.session_id, event.sid, event.logon_at): event.ended_at
                        for event in payload.logoffs
@@ -471,7 +549,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
                     """UPDATE windows_sessions SET current=false,absent_at=COALESCE(absent_at,%s),
                            ended_at=COALESCE(ended_at,%s)
                        WHERE device_id=%s AND session_id=%s AND user_sid=%s AND logon_at=%s""",
-                    (received, logoffs.get(key), device["id"], *key),
+                    (received, logoffs.get(key), device_id, *key),
                 )
         return {"status": "ok"}
 

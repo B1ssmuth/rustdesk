@@ -59,7 +59,7 @@ static class Wts
     [DllImport("wtsapi32.dll")]
     private static extern void WTSFreeMemory(IntPtr buffer);
 
-    internal static IReadOnlyList<Session>? Snapshot()
+    internal static IReadOnlyList<Session>? Snapshot(int? sessionId = null)
     {
         if (!Enumerate(IntPtr.Zero, 0, 1, out var buffer, out var count)) return null;
         try
@@ -68,7 +68,8 @@ static class Wts
             for (var i = 0; i < count; i++)
             {
                 var entry = Marshal.PtrToStructure<Entry>(buffer + i * Marshal.SizeOf<Entry>());
-                if (entry.Id == 0 || entry.State is 6 or 7 or 8 or 9) continue;
+                if (entry.Id == 0 || (sessionId.HasValue && entry.Id != sessionId.Value) ||
+                    entry.State is 6 or 7 or 8 or 9) continue;
                 if (!Query(IntPtr.Zero, entry.Id, 24, out var data, out var size)) return null;
                 Info info;
                 try

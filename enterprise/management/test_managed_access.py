@@ -1,5 +1,5 @@
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -358,6 +358,56 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertEqual(cli.post(identity_path, headers=agent, json=transport).status_code, 200)
             path = f"/v2/devices/{device_id}"
             self.assertEqual(cli.post(path + "/connection?mode=unattended", headers=auth).status_code, 200)
+            monitoring = path + "/monitoring"
+            self.assertIsNone(cli.get(monitoring, headers=auth).json()["metrics"])
+            self.assertIn(cli.get(monitoring, headers=agent).status_code, (401, 403))
+            self.assertIn(cli.get(path + "/audit", headers=agent).status_code, (401, 403))
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            logon = now - timedelta(minutes=10)
+            usage = dict(session_id=91, sid=OPERATOR_SID, username="MCM\\fixture",
+                         logon_at=logon.isoformat(), transport="rdp")
+            events = [
+                dict(usage, event_id=str(uuid4()), kind=kind, observed_at=when.isoformat())
+                for kind, when in (
+                    ("rdp_connect", now - timedelta(minutes=5)),
+                    ("rdp_disconnect", now - timedelta(minutes=2)),
+                )
+            ]
+            report = dict(machine_guid=device_id, cpu_percent=42, ram_used_bytes=1024, uptime_seconds=600,
+                          booted_at=logon.isoformat(), gpus=[], mac_addresses=["02:00:00:00:00:01"],
+                          disks=[{"name": "C:", "bytes": 1000, "free_bytes": 100}],
+                          software_scanned=True, programs=[{"name": "Тест", "registry_view": "64"}],
+                          usage_events=events)
+            submission = "/v2/agents/monitoring"
+            self.assertEqual(cli.post(submission, headers=agent,
+                                      json={**report, "machine_guid": str(uuid4())}).status_code, 403)
+            response = cli.post(submission, headers=agent, json=report)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(cli.post(submission, headers=agent, json={
+                **report, "cpu_percent": 60, "software_scanned": False, "programs": None
+            }).status_code, 200)
+            result = cli.get(monitoring, headers=auth).json()
+            self.assertTrue(result["fresh"])
+            self.assertEqual(result["metrics"]["cpu_percent"], 60)
+            self.assertNotIn("programs", result["metrics"])
+            self.assertEqual(cli.get(monitoring, headers=auth, params={"programs": True})
+                             .json()["metrics"]["programs"][0]["name"], "Тест")
+            result = cli.get(path + "/history", headers=auth, params={
+                "transport": "rdp", "username": "FIXTURE", "since": (now - timedelta(minutes=3)).isoformat()
+            })
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual([event["kind"] for event in result.json()], ["rdp_disconnect", "rdp_connect"])
+            self.assertEqual(datetime.fromisoformat(result.json()[1]["ended_at"]),
+                             datetime.fromisoformat(events[1]["observed_at"]))
+            self.assertEqual(cli.get(path + "/history", headers=auth, params={"transport": "console"}).json(), [])
+            self.assertIn("read_device_programs",
+                          [entry["action"] for entry in cli.get(path + "/audit", headers=auth).json()])
+            with psycopg.connect(database_url()) as db:
+                db.execute("UPDATE windows_monitoring SET received_at=now()-interval '3 minutes' WHERE device_id=%s",
+                           (payload.machine_guid,))
+            stale = cli.get(monitoring, headers=auth).json()
+            self.assertFalse(stale["fresh"])
+            self.assertEqual(stale["metrics"]["cpu_percent"], 60)
 
             def proof(purpose, nonce, grant=None, *, timestamp=None, signing_key=endpoint,
                       windows_session=None):

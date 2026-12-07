@@ -21,7 +21,7 @@ ServiceBase.Run(new AgentService());
 
 sealed class AgentService : ServiceBase
 {
-    internal const string Version = "4.4.2";
+    internal const string Version = "4.5.0";
     private const string CorporateSessionKey = @"SOFTWARE\YES Apart\YES Desk\CorporateSession";
     private static readonly string Root = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "YESDeskAgent");
@@ -30,9 +30,13 @@ sealed class AgentService : ServiceBase
     private readonly CancellationTokenSource stop = new();
     private readonly SemaphoreSlim changed = new(0, 1);
     private Task? worker;
+    private long nextProgramScan;
     private readonly object sessionLock = new();
     private Dictionary<int, Wts.Session> observedSessions = new();
     private readonly Queue<Logoff> recentLogoffs = new();
+    private readonly Queue<UsageEvent> usageEvents = new();
+    private sealed record UsageEvent(Guid EventId, int SessionId, string Sid, string Username,
+        DateTimeOffset LogonAt, string Transport, string Kind, DateTimeOffset ObservedAt);
     private sealed record Logoff(int SessionId, string Sid, DateTimeOffset LogonAt, DateTimeOffset EndedAt);
 
     public AgentService()
@@ -46,14 +50,42 @@ sealed class AgentService : ServiceBase
 
     protected override void OnSessionChange(SessionChangeDescription change)
     {
-        if (change.Reason == SessionChangeReason.SessionLogoff)
+        var observedAt = DateTimeOffset.UtcNow;
+        var kind = change.Reason switch
         {
+            SessionChangeReason.SessionLogon => "local_logon",
+            SessionChangeReason.RemoteConnect => "rdp_connect",
+            SessionChangeReason.RemoteDisconnect => "rdp_disconnect",
+            SessionChangeReason.SessionLock => "lock",
+            SessionChangeReason.SessionUnlock => "unlock",
+            SessionChangeReason.SessionLogoff => "logoff",
+            _ => null,
+        };
+        if (kind is not null)
+        {
+            var session = kind == "logoff" ? null : Wts.Snapshot(change.SessionId)?.FirstOrDefault();
             lock (sessionLock)
             {
-                if (observedSessions.Remove(change.SessionId, out var session))
+                if (kind == "logoff")
                 {
-                    if (recentLogoffs.Count == 128) recentLogoffs.Dequeue();
-                    recentLogoffs.Enqueue(new(session.SessionId, session.Sid, session.LogonAt, DateTimeOffset.UtcNow));
+                    if (observedSessions.Remove(change.SessionId, out session))
+                    {
+                        if (recentLogoffs.Count == 128) recentLogoffs.Dequeue();
+                        recentLogoffs.Enqueue(new(session.SessionId, session.Sid, session.LogonAt, observedAt));
+                    }
+                }
+                else
+                {
+                    if (session is not null) observedSessions[change.SessionId] = session;
+                    else if (kind == "rdp_disconnect") observedSessions.TryGetValue(change.SessionId, out session);
+                }
+                if (session is not null && session.LogonAt <= observedAt &&
+                    (kind != "local_logon" || session.Transport == "console"))
+                {
+                    var transport = kind is "rdp_connect" or "rdp_disconnect" ? "rdp" : session.Transport;
+                    if (usageEvents.Count == 256) usageEvents.Dequeue();
+                    usageEvents.Enqueue(new(Guid.NewGuid(), session.SessionId, session.Sid,
+                        session.Username, session.LogonAt, transport, kind, observedAt));
                 }
             }
         }
@@ -72,6 +104,7 @@ sealed class AgentService : ServiceBase
         { Timeout = TimeSpan.FromSeconds(12) };
         var delay = 5;
         var reportedFailure = false;
+        var nextMonitoring = 0L;
         while (!stop.IsCancellationRequested)
         {
             var phase = "configuration";
@@ -84,8 +117,8 @@ sealed class AgentService : ServiceBase
                 phase = "domain_identity";
                 var guid = Guid.Parse((string)Registry.GetValue(
                     @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Cryptography", "MachineGuid", "")!);
-                var machine = Wmi("SELECT Model,Domain,TotalPhysicalMemory,PartOfDomain FROM Win32_ComputerSystem",
-                    "Model", "Domain", "TotalPhysicalMemory", "PartOfDomain");
+                var machine = Wmi("SELECT Model,Domain,TotalPhysicalMemory,PartOfDomain,Manufacturer FROM Win32_ComputerSystem",
+                    "Model", "Domain", "TotalPhysicalMemory", "PartOfDomain", "Manufacturer");
                 if (!bool.TryParse(machine[3], out var domainJoined) || !domainJoined)
                     throw new EnrollmentFailure("computer_not_domain_joined");
                 phase = "enrollment";
@@ -138,6 +171,9 @@ sealed class AgentService : ServiceBase
                 if (verifiedIdentity is { } transport)
                     await SyncCorporateIdentityAsync(client, config, guid, token, transport, stop.Token);
                 WriteDeploymentStatus("inventory_accepted", (int)response.StatusCode);
+                if (Environment.TickCount64 >= nextMonitoring)
+                    nextMonitoring = Environment.TickCount64 + await ReportMonitoringAsync(
+                        client, config, guid, token, long.Parse(machine[2]), machine[4], stop.Token);
                 if (reportedFailure) WriteStatus("Inventory reporting recovered.");
                 reportedFailure = false;
                 delay = 30;
@@ -166,6 +202,39 @@ sealed class AgentService : ServiceBase
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
         }
+    }
+
+    private async Task<int> ReportMonitoringAsync(HttpClient client, Config config, Guid guid,
+        string token, long ramBytes, string manufacturer, CancellationToken cancel)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint(config, "monitoring"));
+            request.Headers.Authorization = new("Bearer", token);
+            UsageEvent[] batch;
+            lock (sessionLock) batch = usageEvents.ToArray();
+            var scanPrograms = Environment.TickCount64 >= nextProgramScan;
+            var report = Monitoring.Collect(guid, ramBytes, manufacturer, batch, scanPrograms, Json);
+            request.Content = JsonContent.Create(report, options: Json);
+            using var response = await client.SendAsync(request, cancel);
+            if (response.IsSuccessStatusCode)
+            {
+                if (scanPrograms) nextProgramScan = Environment.TickCount64 + 600000;
+                var acknowledged = batch.ToHashSet();
+                lock (sessionLock)
+                    while (usageEvents.TryPeek(out var entry) && acknowledged.Contains(entry))
+                        usageEvents.Dequeue();
+                return 30000;
+            }
+            if (response.StatusCode == HttpStatusCode.NotFound) return 300000;
+            WriteStatus($"Monitoring report failed (HTTP {(int)response.StatusCode}).");
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
+        catch (Exception error)
+        {
+            WriteStatus($"Monitoring report failed ({error.GetType().Name}).");
+        }
+        return 60000;
     }
 
     private static async Task SyncCorporateIdentityAsync(HttpClient client, Config config,

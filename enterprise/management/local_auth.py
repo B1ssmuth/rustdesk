@@ -20,7 +20,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr
 import psycopg
 from psycopg.rows import dict_row
 
@@ -766,8 +766,43 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                      user: Annotated[dict, Depends(mutation_admin)]):
         raise HTTPException(410, "Hotels are assigned by Active Directory OU")
 
+    @app.get("/v2/devices/{device_id}/monitoring")
+    def monitoring(device_id: UUID, db: Db, user: Annotated[dict, Depends(admin)],
+                   programs: bool = False):
+        row = db.execute(
+            """SELECT d.metadata, d.last_heartbeat, m.received_at,
+                      CASE WHEN %s THEN m.metrics ELSE m.metrics - 'programs' END AS metrics,
+                      COALESCE(d.agent_hash IS NOT NULL
+                               AND d.last_heartbeat > now()-interval '2 minutes'
+                               AND m.received_at > now()-interval '2 minutes', false) AS fresh
+               FROM devices d LEFT JOIN windows_monitoring m ON m.device_id=d.id
+               WHERE d.id=%s AND d.enabled""",
+            (programs, device_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Device unavailable")
+        write_audit(db, user["username"],
+                    "read_device_programs" if programs else "read_device_monitoring", device_id, "allowed")
+        return row
+
+    @app.get("/v2/devices/{device_id}/audit")
+    def device_audit(device_id: UUID, db: Db, user: Annotated[dict, Depends(admin)],
+                     offset: Annotated[int, Query(ge=0)] = 0):
+        return db.execute(
+            """SELECT actor, actor_display_name, action, outcome, recorded_at
+               FROM audit WHERE target=%s
+               ORDER BY recorded_at DESC,id DESC LIMIT 100 OFFSET %s""",
+            (str(device_id), offset),
+        ).fetchall()
+
     @app.get("/v2/devices/{device_id}/history")
-    def history(device_id: UUID, db: Db, user: Annotated[dict, Depends(admin)]):
+    def history(device_id: UUID, db: Db, user: Annotated[dict, Depends(admin)],
+                username: Annotated[str, Query(max_length=256)] = "",
+                transport: Literal["console", "rdp", "unknown"] | None = None,
+                since: AwareDatetime | None = None, until: AwareDatetime | None = None,
+                offset: Annotated[int, Query(ge=0)] = 0):
+        if since and until and since >= until:
+            raise HTTPException(422, "Invalid history date range")
         write_audit(db, user["username"], "read_device_history", device_id, "allowed")
         return db.execute(
             """SELECT * FROM (
@@ -786,14 +821,38 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                  LEFT JOIN ad_catalog_users u ON u.sid=w.user_sid
                  WHERE d.id=%(device)s AND d.enabled
                  UNION ALL
+                 SELECT e.user_sid,e.username,COALESCE(u.display_name,e.username),e.kind,e.transport,
+                        e.observed_at,e.received_at,
+                        CASE WHEN e.kind IN ('rdp_connect','lock') THEN e.observed_at END,
+                        CASE WHEN closing.kind NOT IN ('rdp_connect','lock') THEN closing.observed_at END,false
+                 FROM windows_usage_events e JOIN devices d ON d.id=e.device_id
+                 LEFT JOIN ad_catalog_users u ON u.sid=e.user_sid
+                 LEFT JOIN LATERAL (
+                     SELECT c.observed_at,c.kind FROM windows_usage_events c
+                     WHERE c.device_id=e.device_id AND c.session_id=e.session_id
+                       AND c.user_sid=e.user_sid AND c.logon_at=e.logon_at
+                       AND c.observed_at>e.observed_at
+                       AND ((e.kind='rdp_connect' AND c.kind IN ('rdp_disconnect','logoff','rdp_connect'))
+                            OR (e.kind='lock' AND c.kind IN ('unlock','logoff','lock')))
+                     ORDER BY c.observed_at,c.event_id LIMIT 1
+                 ) closing ON e.kind IN ('rdp_connect','lock')
+                 WHERE d.id=%(device)s AND d.enabled
+                 UNION ALL
                  SELECT s.employee_sid,e.username,e.display_name,s.kind,s.transport,s.observed_at,s.received_at,
                         NULL,NULL,false
                  FROM session_events s JOIN employees e ON e.sid=s.employee_sid
                  JOIN devices d ON d.id=s.device_id
                  WHERE d.id=%(device)s AND d.enabled
                ) history
-               ORDER BY observed_at DESC,received_at DESC,employee_sid LIMIT 100""",
-            {"device": device_id},
+               WHERE (%(username)s = '' OR strpos(lower(username), lower(%(username)s)) > 0
+                      OR strpos(lower(display_name), lower(%(username)s)) > 0)
+                 AND (%(transport)s::text IS NULL OR transport=%(transport)s)
+                 AND (%(since)s::timestamptz IS NULL OR
+                      COALESCE(ended_at, CASE WHEN current THEN now() END, observed_at) >= %(since)s)
+                 AND (%(until)s::timestamptz IS NULL OR observed_at < %(until)s)
+               ORDER BY observed_at DESC,received_at DESC,employee_sid LIMIT 100 OFFSET %(offset)s""",
+            {"device": device_id, "username": username, "transport": transport,
+             "since": since, "until": until, "offset": offset},
         ).fetchall()
 
     @app.put("/v2/devices/{device_id}/preferences")
