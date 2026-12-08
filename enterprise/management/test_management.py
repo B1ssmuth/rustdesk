@@ -82,6 +82,11 @@ class ContractTests(unittest.TestCase):
                              ("windows_events_security", str(device_id), "denied", "operator"))
             with patch.dict(os.environ, {"YESDESK_WINDOWS_SECURITY_SIDS": ADMIN}):
                 self.assertEqual(client.post(path + "security", headers=headers).status_code, 200)
+            process = f"/v2/workspace/ad/{ad_id}/windows/process_stop"
+            self.assertEqual(client.post(process, headers=headers).status_code, 422)
+            self.assertEqual(client.post(process, headers=headers, params={"pid": 42}).status_code, 200)
+            self.assertEqual(db.execute.call_args.args[1],
+                             ("windows_process_stop", str(device_id), "authorized:pid=42", "operator"))
             identity.return_value["ad_mfa"] = False
             self.assertEqual(client.post(path + "system", headers=headers).status_code, 403)
             identity.return_value.update(role="support", ad_mfa=True)

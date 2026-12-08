@@ -14,6 +14,7 @@ import 'corporate_session.dart';
 import 'device_monitoring.dart';
 import 'windows_admin.dart';
 import 'windows_events.dart';
+import 'windows_processes.dart';
 
 typedef WorkspaceApi = Future<dynamic> Function(String path,
     {Map<String, String>? query, String method, Map<String, dynamic>? body});
@@ -371,7 +372,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
         : null;
     return DefaultTabController(
         key: ValueKey(_rowKey(row)),
-        length: windows == null ? 5 : 6,
+        length: windows == null ? 5 : 7,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -405,6 +406,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               Tab(text: t('Action history', 'История действий')),
               if (windows != null)
                 Tab(text: t('Windows events', 'Журналы Windows')),
+              if (windows != null) Tab(text: t('Processes', 'Процессы')),
             ]),
             Expanded(
                 child: TabBarView(children: [
@@ -495,6 +497,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                 Center(
                     child: Text(t('No device audit', 'Нет аудита устройства'))),
               if (windows != null) WindowsEvents(admin: windows, text: t),
+              if (windows != null) WindowsProcesses(admin: windows, text: t),
             ])),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),

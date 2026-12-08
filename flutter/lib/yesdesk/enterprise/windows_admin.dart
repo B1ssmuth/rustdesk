@@ -21,7 +21,10 @@ class WindowsAdmin {
     }
     final auth = await request(
         '/v2/workspace/ad/$computerId/windows/$operation',
-        method: 'POST') as Map;
+        method: 'POST',
+        query: {
+          if (operation == 'process_stop') 'pid': arguments['pid'].toString(),
+        }) as Map;
     final host = _encoded(auth['host'] as String);
     final sid = _encoded(auth['sid'] as String);
     final input = _encoded(jsonEncode({...arguments, 'operation': operation}));

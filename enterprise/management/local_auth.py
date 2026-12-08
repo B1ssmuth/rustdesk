@@ -768,8 +768,13 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
 
     @app.post("/v2/workspace/ad/{computer_id}/windows/{operation}")
     def authorize_windows(computer_id: UUID,
-                          operation: Literal["events_system", "events_application", "events_security"],
-                          db: Db, user: Annotated[dict, Depends(account)]):
+                          operation: Literal["events_system", "events_application", "events_security",
+                                             "process_list", "process_stop"],
+                          db: Db, user: Annotated[dict, Depends(account)],
+                          pid: Annotated[int | None, Query(ge=1, le=2147483647)] = None):
+        if (operation == "process_stop") != (pid is not None):
+            raise HTTPException(422, "Process ID required for process termination only")
+        detail = f":pid={pid}" if pid is not None else ""
         row = db.execute(
             """SELECT lower(rtrim(a.dns_name,'.')) AS host,
                       (SELECT (array_agg(d.id))[1] FROM devices d WHERE d.enabled
@@ -790,13 +795,13 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         if (user["role"] != "admin" or not user.get("ad_mfa") or not sid
                 or not listed("YESDESK_WINDOWS_ADMIN_SIDS")
                 or (operation == "events_security" and not listed("YESDESK_WINDOWS_SECURITY_SIDS"))):
-            write_audit(db, user["username"], f"windows_{operation}", target, "denied")
+            write_audit(db, user["username"], f"windows_{operation}", target, f"denied{detail}")
             db.commit()
             raise HTTPException(403, "Windows administration permission required")
         if not re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
                             r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", row["host"] or ""):
             raise HTTPException(404, "Domain computer unavailable")
-        write_audit(db, user["username"], f"windows_{operation}", target, "authorized")
+        write_audit(db, user["username"], f"windows_{operation}", target, f"authorized{detail}")
         return {"host": row["host"], "sid": sid}
 
     @app.get("/v2/devices/{device_id}/monitoring")

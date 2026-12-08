@@ -1,0 +1,215 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import 'windows_admin.dart';
+
+class WindowsProcesses extends StatefulWidget {
+  const WindowsProcesses({super.key, required this.admin, required this.text});
+
+  final WindowsAdmin admin;
+  final String Function(String, String) text;
+
+  @override
+  State<WindowsProcesses> createState() => _WindowsProcessesState();
+}
+
+class _WindowsProcessesState extends State<WindowsProcesses> {
+  static const _asset = 'yesdesk-windows-processes.ps1';
+  late final Timer _timer;
+  List<Map> _rows = [];
+  String _query = '';
+  String _sort = 'cpu';
+  bool _ascending = false;
+  bool _auto = true;
+  bool _busy = false;
+  bool _confirming = false;
+  String? _error;
+
+  String t(String en, String ru) => widget.text(en, ru);
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+    _timer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (_auto && !_confirming) _load();
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer.cancel();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final result = await widget.admin.run('process_list', _asset);
+      if (mounted) setState(() => _rows = (result['rows'] as List).cast<Map>());
+    } catch (error) {
+      if (mounted) setState(() => _error = error.toString());
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _stop(Map process) async {
+    _confirming = true;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(t('End process?', 'Завершить процесс?')),
+        content: Text('${process['name']} · PID ${process['pid']}'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(t('Cancel', 'Отмена')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(t('End process', 'Завершить процесс')),
+          ),
+        ],
+      ),
+    );
+    _confirming = false;
+    if (!mounted || confirmed != true) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final result = await widget.admin.run('process_stop', _asset, {
+        'pid': process['pid'],
+        'started': process['started'],
+      });
+      if (result['stopped'] != true) {
+        throw StateError(t('Windows did not confirm exit.',
+            'Windows не подтвердила завершение.'));
+      }
+      if (mounted) {
+        setState(() {
+          _rows.removeWhere((row) =>
+              row['pid'] == process['pid'] &&
+              row['started'] == process['started']);
+        });
+      }
+    } catch (error) {
+      if (mounted) setState(() => _error = error.toString());
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  int _compare(Map a, Map b) {
+    final left = a[_sort];
+    final right = b[_sort];
+    if (left == null) return right == null ? 0 : 1;
+    if (right == null) return -1;
+    final order = left is num && right is num
+        ? left.compareTo(right)
+        : left
+            .toString()
+            .toLowerCase()
+            .compareTo(right.toString().toLowerCase());
+    return _ascending ? order : -order;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final rows = _rows
+        .where((row) => row.entries.any((entry) =>
+            entry.key != 'started' &&
+            (entry.value?.toString().toLowerCase().contains(_query) ?? false)))
+        .toList()
+      ..sort(_compare);
+    final columns = {
+      'name': t('Name', 'Название'),
+      'pid': 'PID',
+      'cpu': 'CPU %',
+      'ram': 'RAM',
+      'user': t('User', 'Пользователь'),
+      'path': t('Program path', 'Путь программы'),
+    };
+    return Column(children: [
+      Padding(
+        padding: const EdgeInsets.all(8),
+        child: Wrap(
+          spacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            SizedBox(
+              width: 190,
+              child: TextField(
+                onChanged: (value) =>
+                    setState(() => _query = value.trim().toLowerCase()),
+                decoration: InputDecoration(labelText: t('Search', 'Поиск')),
+              ),
+            ),
+            DropdownButton<String>(
+              value: _sort,
+              items: [
+                for (final column in columns.entries)
+                  DropdownMenuItem(
+                      value: column.key, child: Text(column.value)),
+              ],
+              onChanged: (value) => setState(() => _sort = value!),
+            ),
+            IconButton(
+              tooltip: t('Reverse sort', 'Обратная сортировка'),
+              onPressed: () => setState(() => _ascending = !_ascending),
+              icon:
+                  Icon(_ascending ? Icons.arrow_upward : Icons.arrow_downward),
+            ),
+            IconButton(
+              tooltip: t('Refresh', 'Обновить'),
+              onPressed: _busy ? null : _load,
+              icon: const Icon(Icons.refresh),
+            ),
+            FilterChip(
+              label: Text(t('Auto refresh', 'Автообновление')),
+              selected: _auto,
+              onSelected: (value) => setState(() => _auto = value),
+            ),
+          ],
+        ),
+      ),
+      if (_busy) const LinearProgressIndicator(),
+      if (_error case final String error)
+        Padding(
+            padding: const EdgeInsets.all(8),
+            child: SelectableText(error, maxLines: 5)),
+      Expanded(
+        child: ListView.builder(
+          itemCount: rows.length,
+          itemBuilder: (context, index) {
+            final row = rows[index];
+            final ram = row['ram'] as num?;
+            return ListTile(
+              dense: true,
+              title: Text('${row['name']} · PID ${row['pid']}'),
+              subtitle: SelectableText([
+                'CPU ${row['cpu'] ?? '—'} %',
+                'RAM ${ram == null ? '—' : (ram / (1 << 20)).toStringAsFixed(1)} MiB',
+                '${row['user'] ?? '—'}',
+                '${row['path'] ?? '—'}',
+              ].join(' · ')),
+              trailing: IconButton(
+                tooltip: t('End process', 'Завершить процесс'),
+                icon: const Icon(Icons.stop_circle_outlined),
+                onPressed:
+                    _busy || row['started'] == null ? null : () => _stop(row),
+              ),
+            );
+          },
+        ),
+      ),
+    ]);
+  }
+}
