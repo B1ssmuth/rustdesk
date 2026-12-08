@@ -496,6 +496,8 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
                SET received_at=excluded.received_at, metrics=windows_monitoring.metrics || excluded.metrics""",
             (device_id, Jsonb(metrics)),
         )
+        if payload.software_scanned and payload.software_identity_version == 1:
+            db.execute("DELETE FROM software_inventory_refresh WHERE device_id=%s", (device_id,))
         latest = datetime.now(timezone.utc) + timedelta(minutes=2)
         events = [
             (device_id, event.event_id, event.session_id, event.sid, event.username,
@@ -514,7 +516,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
         return {"status": "ok"}
 
     @app.post("/v2/agents/inventory")
-    def inventory(payload: WindowsInventory, db: Db, cred: Credential):
+    def inventory(payload: WindowsInventory, request: Request, db: Db, cred: Credential):
         device_id = windows_agent_device(payload.machine_guid, db, cred)
         data = payload.model_dump(mode="json", exclude={"machine_guid", "sessions", "logoffs"})
         received = db.execute(
@@ -553,7 +555,13 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
                        WHERE device_id=%s AND session_id=%s AND user_sid=%s AND logon_at=%s""",
                     (received, logoffs.get(key), device_id, *key),
                 )
-        return {"status": "ok", "software_identity_version": 1}
+        if request.headers.get("X-Yesdesk-Software-Identity") != "1":
+            return {"status": "ok"}
+        refresh = db.execute(
+            "SELECT 1 FROM software_inventory_refresh WHERE device_id=%s "
+            "AND requested_at > clock_timestamp()-interval '15 minutes'", (device_id,),
+        ).fetchone()
+        return {"status": "ok", "software_identity_version": 1, "software_refresh_requested": bool(refresh)}
 
     @app.post("/v1/agents/heartbeat")
     def heartbeat(payload: Hardware, db: Db, device: Annotated[UUID, Depends(agent)]):

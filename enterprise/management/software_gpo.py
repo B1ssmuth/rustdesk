@@ -360,6 +360,31 @@ def install_routes(app, Db, User, require, audit):
         ).fetchall()
         return {"rows": rows[:100], "more": len(rows) > 100}
 
+    @app.post(PREFIX + "/inventory/{computer}/refresh", status_code=202)
+    def refresh_inventory(computer: UUID, db: Db, user: User):
+        require(db, user, "deploy")
+        row = db.execute(
+            """SELECT d.id,d.metadata->>'agent_version' AS version
+               FROM ad_workstations a JOIN devices d ON a.computer_sid=d.computer_sid
+                  AND lower(rtrim(a.dns_name,'.'))=lower(rtrim(d.dns_name,'.'))
+               WHERE a.object_id=%s AND a.account_enabled AND d.enabled AND d.agent_hash IS NOT NULL""",
+            (computer,),
+        ).fetchone()
+        version = row["version"] if row else None
+        if not version or not re.fullmatch(r"[0-9]{1,5}(?:[.][0-9]{1,5}){2}", version) or (
+            tuple(map(int, version.split("."))) < (4, 5, 1)
+        ):
+            raise HTTPException(409, "On-demand software inventory requires a registered agent 4.5.1 or later")
+        requested = db.execute(
+            """INSERT INTO software_inventory_refresh(device_id) VALUES (%s)
+               ON CONFLICT(device_id) DO UPDATE SET requested_at=excluded.requested_at
+               WHERE software_inventory_refresh.requested_at < clock_timestamp()-interval '1 minute'
+               RETURNING requested_at""", (row["id"],),
+        ).fetchone()
+        if requested:
+            audit(db, user["username"], "software_inventory_refresh", row["id"], "queued")
+        return {"queued": True}
+
     @app.get(PREFIX + "/inventory")
     def inventory(db: Db, user: User,
                   q: Annotated[str, Query(max_length=160)] = "",

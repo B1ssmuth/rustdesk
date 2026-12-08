@@ -13,7 +13,7 @@ import '../date_time.dart';
 import 'corporate_session.dart';
 import 'device_monitoring.dart';
 import 'windows_admin.dart';
-import 'windows_deployment.dart';
+import 'software_workspace.dart';
 import 'windows_events.dart';
 import 'windows_processes.dart';
 import 'windows_services.dart';
@@ -93,8 +93,13 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   bool _treeVisible = true;
   bool _launching = false;
   bool _legacyWorkspace = false;
-  bool _deploymentSelection = false;
-  final _deploymentTargets = <String>{};
+  int? _softwareTab;
+  String? _softwareComputer;
+
+  void _openSoftware(int tab, [String? computer]) => setState(() {
+        _softwareComputer = computer;
+        _softwareTab = tab;
+      });
   CorporateSession get _session => widget.session ?? corporateSession;
   WorkspaceApi get request => widget.api ?? _session.api;
   String t(String en, String ru) => SshStrings(widget.language).text(en, ru);
@@ -314,14 +319,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
       _selected != null && _rowKey(_selected!) == _rowKey(row);
 
   Widget _record(Map<String, dynamic> row) {
-    final adId = row['ad_id'];
     return ListTile(
-      leading: _deploymentSelection && adId is String
-          ? Checkbox(
-              value: _deploymentTargets.contains(adId),
-              onChanged: (value) => _toggleDeploymentTarget(adId),
-            )
-          : null,
       selected: _matchesSelection(row),
       title: Text(_value(row['hostname']),
           maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -344,17 +342,8 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               onPressed: () =>
                   _preferences(row, favorite: row['favorite'] != true))
           : null,
-      onTap: _deploymentSelection
-          ? (adId is String ? () => _toggleDeploymentTarget(adId) : null)
-          : () => _select(row),
+      onTap: () => _select(row),
     );
-  }
-
-  void _toggleDeploymentTarget(String adId) {
-    setState(() {
-      if (_deploymentTargets.remove(adId)) return;
-      if (_deploymentTargets.length < 100) _deploymentTargets.add(adId);
-    });
   }
 
   void _switchCardTab(bool show) => setState(() {
@@ -498,19 +487,30 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                           ]);
                         })),
               ]),
-              for (final programs in [false, true])
-                if (deviceId != null)
-                  DeviceMonitoring(
-                    key: ValueKey((deviceId, programs)),
-                    text: t,
-                    programs: programs,
-                    load: () => request('/v2/devices/$deviceId/monitoring',
-                        query: {if (programs) 'programs': 'true'}),
-                  )
-                else
-                  Center(
+              _deviceInventory(deviceId, programs: false),
+              Column(children: [
+                if (adId is String && Platform.isWindows && _session.hasAdMfa)
+                  Wrap(spacing: 8, children: [
+                    TextButton(
+                        onPressed: () => _openSoftware(0, adId),
+                        child: Text(t(
+                            'Install from catalog', 'Установить из каталога'))),
+                    TextButton(
+                        onPressed: () => _openSoftware(3, adId),
+                        child:
+                            Text(t('Check updates', 'Проверить обновления'))),
+                    TextButton(
+                      onPressed: () => _requestSoftwareInventory(adId),
                       child: Text(
-                          t('No inventory agent', 'Агент не зарегистрирован'))),
+                          t('Request inventory', 'Запросить инвентаризацию')),
+                    ),
+                    TextButton(
+                        onPressed: () => _openSoftware(4, adId),
+                        child: Text(
+                            t('Installation history', 'История установки'))),
+                  ]),
+                Expanded(child: _deviceInventory(deviceId, programs: true)),
+              ]),
               if (deviceId != null)
                 _DeviceAudit(
                     key: ValueKey(deviceId),
@@ -532,6 +532,38 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
             ),
           ],
         ));
+  }
+
+  Future<void> _requestSoftwareInventory(String computer) async {
+    String message;
+    try {
+      await request('/v2/software/inventory/$computer/refresh', method: 'POST');
+      message = t('Software inventory queued for the next agent check-in.',
+          'Запрос передан. Инвентаризация обновится после связи с агентом.');
+    } catch (error) {
+      message = error is CorporateApiError && error.statusCode == 409
+          ? t('A registered agent 4.5.1 or later is required.',
+              'Требуется зарегистрированный агент 4.5.1 или новее.')
+          : t('Could not request software inventory.',
+              'Не удалось запросить инвентаризацию.');
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Widget _deviceInventory(Object? deviceId, {required bool programs}) {
+    if (deviceId == null) {
+      return Center(
+          child: Text(t('No inventory agent', 'Агент не зарегистрирован')));
+    }
+    return DeviceMonitoring(
+      key: ValueKey((deviceId, programs)),
+      text: t,
+      programs: programs,
+      load: () => request('/v2/devices/$deviceId/monitoring',
+          query: {if (programs) 'programs': 'true'}),
+    );
   }
 
   Widget _historyFilters() => Wrap(
@@ -918,6 +950,16 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
 
   @override
   Widget build(BuildContext context) {
+    if (_softwareTab case final int tab) {
+      return SoftwareWorkspace(
+        api: request,
+        session: _session,
+        text: t,
+        initialTab: tab,
+        computer: _softwareComputer,
+        close: () => setState(() => _softwareTab = null),
+      );
+    }
     final tab = _cardTab;
     if (_showCardTab && tab != null) {
       final row = _rows[_rowKey(tab)] ?? tab;
@@ -1004,31 +1046,11 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                         checked: _columns.contains(column.key),
                         child: Text(column.value)),
                 ]),
-        if (Platform.isWindows && !_legacyWorkspace)
-          IconButton(
-            tooltip: t('Deployment selection', 'Выбор для развёртывания'),
-            icon: Icon(
-                _deploymentSelection ? Icons.close : Icons.install_desktop),
-            onPressed: () => setState(() {
-              _deploymentSelection = !_deploymentSelection;
-              _deploymentTargets.clear();
-              _selected = null;
-            }),
-          ),
-        if (_deploymentSelection)
-          TextButton(
-            onPressed: _deploymentTargets.isEmpty
-                ? null
-                : () => showDialog<void>(
-                      context: context,
-                      builder: (_) => WindowsDeployment(
-                        computers: _deploymentTargets.toList(),
-                        request: request,
-                        text: t,
-                      ),
-                    ),
-            child: Text('${t('Deployment plan', 'План развёртывания')} '
-                '· ${_deploymentTargets.length}/100'),
+        if (Platform.isWindows && !_legacyWorkspace && _session.hasAdMfa)
+          TextButton.icon(
+            onPressed: () => _openSoftware(0),
+            icon: const Icon(Icons.install_desktop),
+            label: Text(t('Software deployment', 'Развёртывание ПО')),
           ),
         if (sync != null)
           Text(

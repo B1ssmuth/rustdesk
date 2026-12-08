@@ -327,17 +327,70 @@ class CorporateSession extends ChangeNotifier {
     return result;
   }
 
+  Future<void> uploadInstaller(
+      String path, File file, Map<String, String> query) async {
+    final generation = _generation;
+    if (_refreshToken != null && _needsRenewal) await _renew();
+    final token = _validAccess;
+    if (token == null || generation != _generation) {
+      throw StateError('Corporate sign-in required');
+    }
+    final length = await file.length();
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final request = await client.postUrl(_uri(path, query));
+      request.followRedirects = false;
+      request.headers.set('Authorization', 'Bearer $token');
+      request.headers.contentType = ContentType.binary;
+      request.contentLength = length;
+      await request
+          .addStream(file.openRead().timeout(const Duration(minutes: 2)));
+      final response =
+          await request.close().timeout(const Duration(minutes: 3));
+      if (response.statusCode != 201) {
+        throw CorporateApiError(
+            response.statusCode, await _softwareDetail(response));
+      }
+      await response.drain<void>().timeout(const Duration(seconds: 10));
+      if (generation != _generation) {
+        throw StateError('Corporate session ended');
+      }
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Uri _uri(String path, Map<String, String>? query) {
+    final base = _base!;
+    final prefix = base.path.endsWith('/')
+        ? base.path.substring(0, base.path.length - 1)
+        : base.path;
+    return base.replace(path: '$prefix$path', queryParameters: query);
+  }
+
   Future<dynamic> _request(String path,
       {String? bearer,
       Map<String, String>? query,
       String method = 'GET',
       Map<String, dynamic>? body}) async {
-    final base = _base!;
-    final prefix = base.path.endsWith('/')
-        ? base.path.substring(0, base.path.length - 1)
-        : base.path;
-    final uri = base.replace(path: '$prefix$path', queryParameters: query);
-    return _transport(uri, method, bearer, body);
+    return _transport(_uri(path, query), method, bearer, body);
+  }
+
+  static Future<String?> _softwareDetail(HttpClientResponse response) async {
+    final bytes = BytesBuilder();
+    try {
+      await for (final chunk in response.timeout(const Duration(seconds: 5))) {
+        if (bytes.length + chunk.length > 4096) return null;
+        bytes.add(chunk);
+      }
+      final message = jsonDecode(utf8.decode(bytes.takeBytes()));
+      return message is Map && message['detail'] is String
+          ? message['detail'] as String
+          : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   static Future<dynamic> _sendRequest(Uri uri, String method, String? bearer,
@@ -356,7 +409,11 @@ class CorporateSession extends ChangeNotifier {
       final response =
           await request.close().timeout(const Duration(seconds: 10));
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw CorporateApiError(response.statusCode);
+        throw CorporateApiError(
+            response.statusCode,
+            uri.path.contains('/v2/software/')
+                ? await _softwareDetail(response)
+                : null);
       }
       final result = BytesBuilder();
       await for (final chunk in response.timeout(const Duration(seconds: 10))) {
@@ -375,6 +432,7 @@ class CorporateSession extends ChangeNotifier {
 }
 
 class CorporateApiError implements Exception {
-  const CorporateApiError(this.statusCode);
+  const CorporateApiError(this.statusCode, [this.detail]);
   final int statusCode;
+  final String? detail;
 }
