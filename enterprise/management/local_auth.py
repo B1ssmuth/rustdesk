@@ -771,7 +771,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                           operation: Literal["events_system", "events_application", "events_security",
                                              "process_list", "process_stop", "service_list",
                                              "service_start", "service_stop", "service_restart",
-                                             "service_mode"],
+                                             "service_mode", "terminal_powershell", "terminal_cmd"],
                           db: Db, user: Annotated[dict, Depends(account)],
                           pid: Annotated[int | None, Query(ge=1, le=2147483647)] = None,
                           service: Annotated[str | None, Query(pattern=r"^[a-zA-Z0-9_.\- ]{1,128}$")] = None,
@@ -806,6 +806,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         if (user["role"] != "admin" or not user.get("ad_mfa") or not sid
                 or not listed("YESDESK_WINDOWS_ADMIN_SIDS")
                 or (service_change and service.lower() not in service_names)
+                or (operation.startswith("terminal_") and not listed("YESDESK_WINDOWS_TERMINAL_SIDS"))
                 or (operation == "events_security" and not listed("YESDESK_WINDOWS_SECURITY_SIDS"))):
             write_audit(db, user["username"], f"windows_{operation}", target, f"denied{detail}")
             db.commit()
@@ -817,6 +818,8 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         result = {"host": row["host"], "sid": sid}
         if operation == "service_list":
             result["services"] = sorted(service_names)
+        if operation.startswith("terminal_"):
+            result["login"] = user["login"]
         return result
 
     @app.get("/v2/devices/{device_id}/monitoring")

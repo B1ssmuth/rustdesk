@@ -54,9 +54,7 @@ $script
 ''';
     final executable = p.windows.join(
         systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    final encoded = base64Encode([
-      for (final unit in command.codeUnits) ...[unit & 0xff, unit >> 8],
-    ]);
+    final encoded = encodePowerShell(command);
     final process = await Process.start(executable, [
       '-NoLogo',
       '-NoProfile',
@@ -79,6 +77,22 @@ $script
       if (operation == 'service_list') 'allowed': auth['services'],
     };
   }
+
+  Future<({String host, String sid, String login})> terminalAccess(
+      bool cmd) async {
+    final auth = await request(
+        '/v2/workspace/ad/$computerId/windows/terminal_${cmd ? 'cmd' : 'powershell'}',
+        method: 'POST') as Map;
+    return (
+      host: auth['host'] as String,
+      sid: auth['sid'] as String,
+      login: auth['login'] as String,
+    );
+  }
+
+  static String encodePowerShell(String command) => base64Encode([
+        for (final unit in command.codeUnits) ...[unit & 0xff, unit >> 8],
+      ]);
 
   static String _encoded(String value) => base64Encode(utf8.encode(value));
 }

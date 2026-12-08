@@ -16,6 +16,7 @@ import 'windows_admin.dart';
 import 'windows_events.dart';
 import 'windows_processes.dart';
 import 'windows_services.dart';
+import 'windows_terminal.dart';
 
 typedef WorkspaceApi = Future<dynamic> Function(String path,
     {Map<String, String>? query, String method, Map<String, dynamic>? body});
@@ -373,7 +374,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
         : null;
     return DefaultTabController(
         key: ValueKey(_rowKey(row)),
-        length: windows == null ? 5 : 8,
+        length: windows == null ? 5 : 9,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -409,6 +410,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                 Tab(text: t('Windows events', 'Журналы Windows')),
               if (windows != null) Tab(text: t('Processes', 'Процессы')),
               if (windows != null) Tab(text: t('Services', 'Службы')),
+              if (windows != null) Tab(text: t('Terminal', 'Терминал')),
             ]),
             Expanded(
                 child: TabBarView(children: [
@@ -501,6 +503,9 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               if (windows != null) WindowsEvents(admin: windows, text: t),
               if (windows != null) WindowsProcesses(admin: windows, text: t),
               if (windows != null) WindowsServices(admin: windows, text: t),
+              if (windows != null)
+                WindowsTerminal(
+                    admin: windows, labels: SshStrings(widget.language)),
             ])),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),

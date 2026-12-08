@@ -58,7 +58,7 @@ class SshTab extends ChangeNotifier {
         _ => false,
       };
 
-  void connect(SshPrompts prompts) {
+  void connect(SshPrompts prompts, {String? terminalCommand}) {
     if (busy) return;
     final attempt = SshRun(
       profile: profile,
@@ -71,6 +71,7 @@ class SshTab extends ChangeNotifier {
       onText: terminal.write,
       size: () => _size,
       terminal: !filesOnly,
+      terminalCommand: terminalCommand,
     );
     run = attempt;
     unawaited(attempt.start());

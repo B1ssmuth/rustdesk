@@ -71,7 +71,8 @@ class ContractTests(unittest.TestCase):
         with TestClient(app) as client, patch.dict(os.environ, {
             "YESDESK_WINDOWS_ADMIN_SIDS": ADMIN, "YESDESK_WINDOWS_SECURITY_SIDS": "",
         }), patch("local_auth.current_local", return_value={
-            "username": "operator", "role": "admin", "ad_mfa": True,
+            "username": "operator", "login": "operator@example.test",
+            "role": "admin", "ad_mfa": True,
         }) as identity:
             allowed = client.post(path + "system", headers=headers)
             self.assertEqual(allowed.json(), {"host": "workstation.example.test", "sid": ADMIN})
@@ -100,6 +101,13 @@ class ContractTests(unittest.TestCase):
                 }).status_code, 200)
                 self.assertEqual(db.execute.call_args.args[1], ("windows_service_mode", str(device_id),
                                  "authorized:service=ExampleAgent:mode=Manual", "operator"))
+            terminal = f"/v2/workspace/ad/{ad_id}/windows/terminal_cmd"
+            with patch.dict(os.environ, {"YESDESK_WINDOWS_TERMINAL_SIDS": ""}):
+                self.assertEqual(client.post(terminal, headers=headers).status_code, 403)
+            with patch.dict(os.environ, {"YESDESK_WINDOWS_TERMINAL_SIDS": ADMIN}):
+                result = client.post(terminal, headers=headers)
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json()["login"], "operator@example.test")
             identity.return_value["ad_mfa"] = False
             self.assertEqual(client.post(path + "system", headers=headers).status_code, 403)
             identity.return_value.update(role="support", ad_mfa=True)

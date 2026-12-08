@@ -60,9 +60,11 @@ class SshRun {
     required this.onText,
     required this.size,
     this.terminal = true,
+    this.terminalCommand,
   });
 
   final bool terminal;
+  final String? terminalCommand;
   final SshProfile profile;
   final SshHostTrust trust;
   final SshPrompts prompts;
@@ -235,15 +237,18 @@ class SshRun {
         return;
       }
       final initial = size();
+      final pty = SSHPtyConfig(
+        type: 'xterm-256color',
+        width: initial.columns,
+        height: initial.rows,
+        pixelWidth: initial.width,
+        pixelHeight: initial.height,
+      );
+      final command = terminalCommand;
       final shell = await _untilEnded(
-          client.shell(
-              pty: SSHPtyConfig(
-            type: 'xterm-256color',
-            width: initial.columns,
-            height: initial.rows,
-            pixelWidth: initial.width,
-            pixelHeight: initial.height,
-          )),
+          command == null
+              ? client.shell(pty: pty)
+              : client.execute(command, pty: pty),
           _timeout);
       _shell = shell;
       var streamsRemaining = 2;
