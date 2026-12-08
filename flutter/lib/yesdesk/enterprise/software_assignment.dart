@@ -163,6 +163,9 @@ class _SoftwareAssignmentState extends State<SoftwareAssignment> {
                 '${preview['gpo_name']} · ${preview['gpo']}\n${preview['unc']}'),
             Text(
                 '${t('Selected', 'Выбрано')} ${_targets.length} / ${preview['group_count']}'),
+            if (preview['upgrade_from'] case final String previous)
+              Text(
+                  '${t('Previous approved version', 'Предыдущая утверждённая версия')} · $previous'),
             if (preview['exact'] != true)
               Text(t(
                   'Use a dedicated AD group with exactly these computers before confirming.',

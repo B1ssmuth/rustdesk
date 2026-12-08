@@ -95,6 +95,17 @@ class WindowsUsageEvent(Payload):
     observed_at: AwareDatetime
 
 
+class InstallerEvent(Payload):
+    record_id: int = Field(ge=0, le=2**63 - 1)
+    observed_at: AwareDatetime
+    kind: Literal["start", "install", "remove"]
+    package_path: str | None = Field(default=None, max_length=1024)
+    product_name: str | None = Field(default=None, max_length=256)
+    product_version: str | None = Field(default=None, max_length=64)
+    publisher: str | None = Field(default=None, max_length=256)
+    result: int | None = Field(default=None, ge=0, le=2**31 - 1)
+
+
 class WindowsMonitoring(Payload):
     machine_guid: UUID
     cpu_percent: float | None = Field(default=None, ge=0, le=100)
@@ -111,6 +122,7 @@ class WindowsMonitoring(Payload):
     programs_truncated: bool = False
     software_scanned: bool = False
     software_identity_version: Literal[1] | None = None
+    installer_events: list[InstallerEvent] = Field(default_factory=list, max_length=96)
     usage_events: list[WindowsUsageEvent] = Field(default_factory=list, max_length=256)
 
 
@@ -483,7 +495,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
     @app.post("/v2/agents/monitoring")
     def report_monitoring(payload: WindowsMonitoring, db: Db, cred: Credential):
         device_id = windows_agent_device(payload.machine_guid, db, cred)
-        excluded = {"machine_guid", "usage_events", "software_scanned"}
+        excluded = {"machine_guid", "usage_events", "software_scanned", "installer_events"}
         if not payload.software_scanned:
             excluded.update({"programs", "programs_truncated", "client_version", "software_identity_version"})
         metrics = payload.model_dump(mode="json", exclude=excluded)
@@ -499,6 +511,25 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
         if payload.software_scanned and payload.software_identity_version == 1:
             db.execute("DELETE FROM software_inventory_refresh WHERE device_id=%s", (device_id,))
         latest = datetime.now(timezone.utc) + timedelta(minutes=2)
+        if payload.installer_events:
+            earliest = latest - timedelta(hours=5)
+            installer = [
+                (device_id, event.record_id, event.observed_at, event.kind, event.package_path,
+                 event.product_name, event.product_version, event.publisher, event.result)
+                for event in payload.installer_events if earliest <= event.observed_at <= latest
+                and ((event.kind == "start" and event.package_path and event.package_path.startswith("\\\\"))
+                     or (event.kind != "start" and event.product_name and event.product_version
+                         and event.publisher and event.result is not None))
+            ]
+            if installer:
+                with db.cursor() as cursor:
+                    cursor.executemany(
+                        """INSERT INTO software_installer_events(device_id,record_id,observed_at,kind,package_path,
+                               product_name,product_version,publisher,result)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""", installer,
+                    )
+                db.execute("DELETE FROM software_installer_events WHERE device_id=%s "
+                           "AND observed_at < clock_timestamp()-interval '30 days'", (device_id,))
         events = [
             (device_id, event.event_id, event.session_id, event.sid, event.username,
              event.logon_at, event.transport, event.kind, event.observed_at)
@@ -561,7 +592,8 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
             "SELECT 1 FROM software_inventory_refresh WHERE device_id=%s "
             "AND requested_at > clock_timestamp()-interval '15 minutes'", (device_id,),
         ).fetchone()
-        return {"status": "ok", "software_identity_version": 1, "software_refresh_requested": bool(refresh)}
+        return {"status": "ok", "software_identity_version": 1, "software_refresh_requested": bool(refresh),
+                "software_installer_events": True}
 
     @app.post("/v1/agents/heartbeat")
     def heartbeat(payload: Hardware, db: Db, device: Annotated[UUID, Depends(agent)]):

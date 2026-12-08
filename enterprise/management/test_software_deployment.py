@@ -1,9 +1,11 @@
+from datetime import datetime, timezone
 import os
+import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -11,11 +13,11 @@ import psycopg
 from psycopg.rows import dict_row
 
 from app import create_app
-from local_auth import start_local_session
+from local_auth import start_local_session, token_hash
 from migrate import migrate
 from settings import database_url
 from software_deployment import CFB_MAGIC, inspect_package
-from software_gpo import Scope, find_registration
+from software_gpo import Scope, exact_policy_acl, find_registration
 
 
 class PackageInspectionTests(unittest.TestCase):
@@ -52,6 +54,27 @@ class PackageInspectionTests(unittest.TestCase):
             find_registration(policy, product, unc, "install")
 
 
+    def test_security_filter_disallows_a_second_apply_principal(self):
+        def binary_sid(authority, parts):
+            return bytes((1, len(parts))) + authority.to_bytes(6, "big") + struct.pack(f"<{len(parts)}I", *parts)
+
+        def ace(principal):
+            rights = UUID("edacfd8f-ffb3-11d1-b41d-00a0c968f939")
+            return struct.pack("<BBHII", 5, 0, 28 + len(principal), 0x100, 1) + rights.bytes_le + principal
+
+        group = binary_sid(5, [21, 99, 42, 9, 15])
+        read = struct.pack("<BBHI", 0, 0, 8 + len(group), 0x20010) + group
+        auth_users = binary_sid(5, [11])
+        sid = "S-1-5-21-99-42-9-15"
+
+        def descriptor(entries):
+            acl = struct.pack("<BBHHH", 4, 0, 8 + sum(map(len, entries)), len(entries), 0)
+            return struct.pack("<BBHIIII", 1, 0, 0x8004, 0, 0, 0, 20) + acl + b"".join(entries)
+
+        self.assertTrue(exact_policy_acl(descriptor([read, ace(group)]), sid))
+        self.assertFalse(exact_policy_acl(descriptor([read, ace(group), ace(auth_users)]), sid))
+
+
 @unittest.skipUnless(os.environ.get("YESDESK_INTEGRATION") == "1", "Requires disposable PostgreSQL")
 class SoftwareCatalogTests(unittest.TestCase):
     def test_approval_is_independent_and_publishes_one_immutable_msi(self):
@@ -72,7 +95,7 @@ class SoftwareCatalogTests(unittest.TestCase):
                 token = start_local_session(db, username, renewable=False, ad_sid=sid)["token"]
                 headers[username] = {"Authorization": f"Bearer {token}"}
         self.addCleanup(self.cleanup_rows, category, product, [uploader, approver])
-        with TemporaryDirectory() as temporary, TestClient(create_app(None, None, None, {})) as client, \
+        with TemporaryDirectory() as temporary, TestClient(create_app(None, None, None, {}, enrolled_agents=True)) as client, \
                 patch.dict(os.environ, {"YESDESK_SOFTWARE_STORAGE": temporary,
                                         "YESDESK_SOFTWARE_UNC": r"\\files.example.test\packages",
                                         "YESDESK_SOFTWARE_UPLOAD_SIDS": roles[uploader],
@@ -88,7 +111,7 @@ class SoftwareCatalogTests(unittest.TestCase):
                                         json={"category_id": str(category), "name": "Fixture"}).status_code, 200)
             path = f"/v2/software/products/{product}/packages"
             upload = {**up, "Content-Type": "application/octet-stream"}
-            with patch("software_deployment.inspect_package", return_value=(first, second, "Fixture", "", True)):
+            with patch("software_deployment.inspect_package", return_value=(first, second, "Fixture", "Fixture Publisher", True)):
                 params = {"filename": "sample.msi", "version": "2.4.0", "architecture": "x64"}
                 response = client.post(path, headers=upload, params=params, content=b"test-msi")
                 self.assertEqual(response.status_code, 201, response.text)
@@ -154,6 +177,62 @@ class SoftwareCatalogTests(unittest.TestCase):
             self.assertEqual(client.post(path, headers=headers).json()["job"]["state"], "created")
             policy["packages"][0]["revision"] = [b"2"]
             self.assertEqual(client.post(path, headers=headers).json()["job"]["state"], "assigned")
+
+            device = uuid4()
+            token = "A" + uuid4().hex + uuid4().hex[:10]
+            with psycopg.connect(database_url()) as db:
+                db.execute(
+                    """INSERT INTO devices(id,computer_sid,hostname,dns_name,yesdesk_id,agent_hash,
+                                           metadata,windows_enrollment,last_heartbeat)
+                       VALUES (%s,%s,'PC-Test',%s,%s,%s,'{"agent_version":"4.5.1"}',true,now())""",
+                    (device, sid, host, device.hex[:12], token_hash(token)),
+                )
+            self.addCleanup(self.cleanup_device, device)
+            refresh = client.post(f"/v2/software/inventory/{computer}/refresh", headers=headers)
+            self.assertEqual(refresh.status_code, 202, refresh.text)
+            entry = {"name": "Fixture", "version": "2.4.0", "registry_view": "64"}
+            report = {"machine_guid": str(device), "uptime_seconds": 30,
+                      "booted_at": datetime.now(timezone.utc).isoformat(),
+                      "gpus": [], "mac_addresses": [], "disks": [], "software_scanned": True,
+                      "programs": [entry]}
+            agent = {"Authorization": f"Bearer {token}"}
+            monitored = client.post("/v2/agents/monitoring", headers=agent, json=report)
+            self.assertEqual(monitored.status_code, 200, monitored.text)
+            self.assertEqual(client.post(path, headers=headers).json()["targets"][0]["status"], "unconfirmed")
+            observed = datetime.now(timezone.utc).isoformat()
+            report["installer_events"] = [
+                {"record_id": 1, "observed_at": observed, "kind": "start", "package_path": unc},
+            ]
+            self.assertEqual(client.post("/v2/agents/monitoring", headers=agent, json=report).status_code, 200)
+            self.assertEqual(client.post(path, headers=headers).json()["targets"][0]["status"], "installing")
+            event = {"record_id": 2, "observed_at": observed, "kind": "install",
+                     "product_name": "Fixture", "product_version": "2.4.0", "publisher": "Other", "result": 3010}
+            report["installer_events"].append(event)
+            self.assertEqual(client.post("/v2/agents/monitoring", headers=agent, json=report).status_code, 200)
+            self.assertEqual(client.post(path, headers=headers).json()["targets"][0]["status"], "installing")
+            event.update(record_id=3, publisher="Fixture Publisher")
+            self.assertEqual(client.post("/v2/agents/monitoring", headers=agent, json=report).status_code, 200)
+            self.assertEqual(client.post(path, headers=headers).json()["targets"][0]["status"], "restart_required")
+            event.update(record_id=4, result=1603)
+            self.assertEqual(client.post("/v2/agents/monitoring", headers=agent, json=report).status_code, 200)
+            self.assertEqual(client.post(path, headers=headers).json()["targets"][0]["status"], "failed")
+            entry["product_code"] = str(product_code)
+            report["software_identity_version"] = 1
+            self.assertEqual(client.post("/v2/agents/monitoring", headers=agent, json=report).status_code, 200)
+            result = client.post(path, headers=headers)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()["job"]["state"], "completed")
+            report_rows = client.get("/v2/software/inventory", headers=headers,
+                                     params={"computer": str(computer)}).json()["rows"]
+            self.assertEqual(report_rows[0]["computers"], 1)
+            self.assertEqual(report_rows[0]["available"], "2.4.0")
+            with psycopg.connect(database_url()) as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM software_inventory_refresh WHERE device_id=%s",
+                                             (device,)).fetchone())
+
+    def cleanup_device(self, device):
+        with psycopg.connect(database_url()) as db:
+            db.execute("DELETE FROM devices WHERE id=%s", (device,))
 
     def cleanup_job(self, job):
         with psycopg.connect(database_url()) as db:

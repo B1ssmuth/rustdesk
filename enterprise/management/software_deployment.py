@@ -96,12 +96,26 @@ def command(args):
     return data.decode("utf-8", errors="replace")
 
 
+
+def msi_version(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,5}(?:[.][0-9]{1,5}){0,2}", value):
+        return None
+    parts = list(map(int, value.split(".")))
+    parts.extend([0] * (3 - len(parts)))
+    return tuple(parts) if parts[0] <= 255 and parts[1] <= 255 and parts[2] <= 65535 else None
+
 def inspect_package(path, kind, version, architecture):
     with path.open("rb") as stream:
         magic = stream.read(8)
     if kind == "exe":
-        if not magic.startswith(b"MZ"):
-            raise HTTPException(422, "Invalid executable format")
+        with path.open("rb") as stream:
+            header = stream.read(64)
+            if len(header) != 64 or not header.startswith(b"MZ"):
+                raise HTTPException(422, "Invalid executable format")
+            offset = int.from_bytes(header[60:64], "little")
+            stream.seek(offset)
+            if offset < 64 or stream.read(4) != b"PE\x00\x00":
+                raise HTTPException(422, "Invalid executable format")
         return (None, None, None, None, False)
     if magic != CFB_MAGIC:
         raise HTTPException(422, "Invalid MSI format")
@@ -117,7 +131,8 @@ def inspect_package(path, kind, version, architecture):
                         if line.startswith("Template:"))
     except (ValueError, KeyError, StopIteration):
         raise HTTPException(422, "Missing or invalid Windows Installer metadata") from None
-    if not re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){2}", version) or props.get("ProductVersion") != version or {
+    observed_version = msi_version(props.get("ProductVersion"))
+    if observed_version is None or observed_version != msi_version(version) or {
         "intel": "x86", "x64": "x64", "arm64": "arm64",
     }.get(template) != architecture:
         raise HTTPException(422, "MSI version or architecture does not match")

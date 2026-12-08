@@ -52,6 +52,8 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
   final _hotel = TextEditingController();
   final _ou = TextEditingController();
   final _version = TextEditingController();
+  final _host = TextEditingController();
+  String _jobFilter = '';
   int _offset = 0;
 
   String t(String en, String ru) => widget.text(en, ru);
@@ -65,7 +67,7 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
 
   @override
   void dispose() {
-    for (final controller in [_query, _hotel, _ou, _version]) {
+    for (final controller in [_query, _hotel, _ou, _version, _host]) {
       controller.dispose();
     }
     super.dispose();
@@ -130,6 +132,7 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
       final data = await widget.api('/v2/software/jobs', query: {
         'offset': '$_offset',
         'history': '${_tab == 4}',
+        if (_jobFilter.isNotEmpty) 'state': _jobFilter,
         if (widget.computer case final String id) 'computer': id,
       }) as Map;
       if (mounted)
@@ -145,6 +148,7 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
         'hotel': _hotel.text.trim(),
         'ou': _ou.text.trim(),
         'version': _version.text.trim(),
+        'host': _host.text.trim(),
         'updates': '$_updatesOnly',
         if (widget.computer case final String id) ...{
           'computer': id,
@@ -336,13 +340,37 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
     await _showJob(result['id'] as String);
   }
 
-  Future<void> _export(String name, List<Map> rows, List<String> fields) async {
+  Future<void> _export(String name, List<Map> rows, List<String> fields) =>
+      _saveCsv(name, Stream.fromIterable(rows), fields);
+
+  Stream<Map> _inventoryRows(Map<String, String> query) async* {
+    var offset = 0;
+    while (true) {
+      final result = await widget.api('/v2/software/inventory',
+          query: {...query, 'offset': '$offset'}) as Map;
+      final rows = _maps(result['rows']);
+      for (final row in rows) {
+        yield row;
+      }
+      if (result['more'] != true || rows.isEmpty) return;
+      offset += rows.length;
+    }
+  }
+
+  Future<void> _saveCsv(
+      String name, Stream<Map> rows, List<String> fields) async {
+    Directory? temporary;
+    IOSink? output;
     try {
       final path = await FilePicker.platform.saveFile(
           fileName: '$name.csv',
           type: FileType.custom,
           allowedExtensions: ['csv']);
       if (path == null) return;
+      temporary = await File(path).parent.createTemp('.yesdesk-csv-');
+      final staging =
+          File('${temporary.path}${Platform.pathSeparator}report.csv');
+      output = staging.openWrite();
       String cell(Object? value) {
         final content = value?.toString() ?? '';
         final safe = RegExp(r'^\s*[=+\-@]|^[\t\r\n]').hasMatch(content)
@@ -351,14 +379,27 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
         return '"${safe.replaceAll('"', '""')}"';
       }
 
-      final data = [
-        fields.map(cell).join(','),
-        for (final row in rows) fields.map((key) => cell(row[key])).join(','),
-      ];
-      await File(path)
-          .writeAsString('\uFEFF${data.join('\r\n')}\r\n', flush: true);
+      output.write('\uFEFF${fields.map(cell).join(',')}\r\n');
+      await for (final row in rows) {
+        output.write('${fields.map((key) => cell(row[key])).join(',')}\r\n');
+      }
+      await output.flush();
+      await output.close();
+      output = null;
+      await staging.rename(path);
     } catch (error) {
       if (mounted) setState(() => _error = softwareError(error));
+    } finally {
+      try {
+        await output?.close();
+      } on FileSystemException {
+        // Preserve the original export error.
+      }
+      try {
+        if (temporary != null) await temporary.delete(recursive: true);
+      } on FileSystemException {
+        // Windows may still hold the staging file after a failed export.
+      }
     }
   }
 
@@ -369,6 +410,12 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
         'cancelled' => t('Cancelled', 'Отменено'),
         'awaiting_inventory' =>
           t('Awaiting inventory', 'Ожидает инвентаризации'),
+        'awaiting_application' => t('Awaiting application evidence',
+            'Ожидает подтверждения применения'),
+        'installing' =>
+          t('Installation started', 'Начало установки подтверждено'),
+        'restart_required' => t('Restart required', 'Требуется перезагрузка'),
+        'failed' => t('Installer error', 'Ошибка установщика'),
         'installed' => t('Installed', 'Установлено'),
         'removed' => t('Removed', 'Удалено'),
         'offline' => t('Offline', 'Недоступен'),
@@ -427,6 +474,7 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
                           title: Text('${row['hostname']} · ${row['host']}'),
                           subtitle: Text(
                               '${_status(row['status'])} · ${row['installed_version'] ?? '—'}'
+                              '${row['installer_result'] == null ? '' : ' · MSI ${row['installer_result']}'}'
                               ' · ${formatYesDeskTime(row['last_heartbeat'], seconds: true)}'));
                     },
                   )),
@@ -649,27 +697,52 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
                     })),
       ]);
 
-  Widget _jobs() => ListView.builder(
-      itemCount: _rows.length,
-      itemBuilder: (_, index) {
-        final row = _rows[index];
-        return ListTile(
-          title: Text(
-              '${row['name']} · ${row['version']} · ${_status(row['state'])}'),
-          subtitle: Text(
-              'GPO ${row['gpo_id']} · ${row['targets']} · ${row['created_by']}'
-              ' · ${formatYesDeskTime(row['created_at'], seconds: true)}'),
-          onTap: () => _showJob(row['id'] as String),
-        );
-      });
+  Widget _jobs() => Column(children: [
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: DropdownButton<String>(
+            value: _jobFilter,
+            onChanged: _busy
+                ? null
+                : (value) {
+                    setState(() => _jobFilter = value ?? '');
+                    _filter();
+                  },
+            items: [
+              DropdownMenuItem(
+                  value: '', child: Text(t('All statuses', 'Все статусы'))),
+              for (final state in _tab == 4
+                  ? ['completed', 'cancelled']
+                  : ['created', 'assigned'])
+                DropdownMenuItem(value: state, child: Text(_status(state))),
+            ],
+          ),
+        ),
+        Expanded(
+            child: ListView.builder(
+                itemCount: _rows.length,
+                itemBuilder: (_, index) {
+                  final row = _rows[index];
+                  return ListTile(
+                    title: Text(
+                        '${row['name']} · ${row['version']} · ${_status(row['state'])}'),
+                    subtitle: Text(
+                        'GPO ${row['gpo_id']} · ${row['targets']} · ${row['created_by']}'
+                        ' · ${formatYesDeskTime(row['created_at'], seconds: true)}'),
+                    onTap: () => _showJob(row['id'] as String),
+                  );
+                })),
+      ]);
 
   Future<void> _showInventory(Map row) async {
     try {
-      final result = await widget.api('/v2/software/inventory', query: {
+      final query = {
         ..._inventoryQuery,
         'q': '${row['name']}',
-        'details': 'true',
-      }) as Map;
+        'details': 'true'
+      };
+      final result =
+          await widget.api('/v2/software/inventory', query: query) as Map;
       if (!mounted) return;
       final machines = _maps(result['rows']);
       await showDialog<void>(
@@ -692,8 +765,8 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
               )),
           actions: [
             TextButton(
-                onPressed: () => _export(
-                        'yesdesk-software-computers', machines, [
+                onPressed: () => _saveCsv(
+                        'yesdesk-software-computers', _inventoryRows(query), [
                       'hostname',
                       'dns_name',
                       'hotel',
@@ -722,6 +795,8 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
               _search(_hotel, t('Hotel', 'Отель')),
               _search(_ou, 'OU'),
               _search(_version, t('Version', 'Версия')),
+              if (widget.computer == null)
+                _search(_host, t('Computer', 'Компьютер')),
               FilterChip(
                   label: Text(t('Updates only', 'Только обновления')),
                   selected: _updatesOnly,
@@ -736,9 +811,9 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
                   child: Text(t('Apply', 'Применить'))),
               if (_rows.isNotEmpty)
                 TextButton(
-                    onPressed: () => _export(
+                    onPressed: () => _saveCsv(
                         'yesdesk-software',
-                        _rows,
+                        _inventoryRows(_inventoryQuery),
                         widget.computer == null
                             ? [
                                 'name',
@@ -885,6 +960,7 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
                   setState(() {
                     _tab = value;
                     _offset = 0;
+                    _jobFilter = '';
                     _rows = [];
                     _more = false;
                   });

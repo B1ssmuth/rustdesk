@@ -31,6 +31,7 @@ sealed class AgentService : ServiceBase
     private readonly SemaphoreSlim changed = new(0, 1);
     private Task? worker;
     private long nextProgramScan;
+    private InstallerEvents.Cursor? installerCursor;
     private readonly object sessionLock = new();
     private Dictionary<int, Wts.Session> observedSessions = new();
     private readonly Queue<Logoff> recentLogoffs = new();
@@ -180,8 +181,11 @@ sealed class AgentService : ServiceBase
                     var softwareIdentity = body.RootElement.TryGetProperty("software_identity_version", out var capability)
                         && capability.ValueKind == JsonValueKind.Number && capability.TryGetInt32(out var identityVersion)
                         && identityVersion == 1;
+                    var installerEvents = body.RootElement.TryGetProperty("software_installer_events", out var eventSupport)
+                        && eventSupport.ValueKind == JsonValueKind.True;
                     nextMonitoring = Environment.TickCount64 + await ReportMonitoringAsync(
-                        client, config, guid, token, long.Parse(machine[2]), machine[4], softwareIdentity, stop.Token);
+                        client, config, guid, token, long.Parse(machine[2]), machine[4], softwareIdentity,
+                        installerEvents, stop.Token);
                 }
                 if (reportedFailure) WriteStatus("Inventory reporting recovered.");
                 reportedFailure = false;
@@ -214,7 +218,8 @@ sealed class AgentService : ServiceBase
     }
 
     private async Task<int> ReportMonitoringAsync(HttpClient client, Config config, Guid guid,
-        string token, long ramBytes, string manufacturer, bool softwareIdentity, CancellationToken cancel)
+        string token, long ramBytes, string manufacturer, bool softwareIdentity, bool installerEvents,
+        CancellationToken cancel)
     {
         try
         {
@@ -231,10 +236,18 @@ sealed class AgentService : ServiceBase
                 if (payload["programs"] is System.Text.Json.Nodes.JsonArray programs)
                     foreach (var program in programs) program?.AsObject().Remove("product_code");
             }
+            var lastInstallerEvent = installerCursor;
+            if (installerEvents)
+            {
+                var installerBatch = InstallerEvents.Collect(installerCursor);
+                lastInstallerEvent = installerBatch.Last;
+                payload["installer_events"] = JsonSerializer.SerializeToNode(installerBatch.Entries, Json);
+            }
             request.Content = JsonContent.Create(payload, options: Json);
             using var response = await client.SendAsync(request, cancel);
             if (response.IsSuccessStatusCode)
             {
+                installerCursor = lastInstallerEvent;
                 if (scanPrograms) nextProgramScan = Environment.TickCount64 + 600000;
                 var acknowledged = batch.ToHashSet();
                 lock (sessionLock)

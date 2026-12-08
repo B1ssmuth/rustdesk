@@ -18,7 +18,7 @@ from psycopg.errors import UniqueViolation
 from pydantic import BaseModel, ConfigDict, Field
 
 from ad_sync import dn_parts, normalized, read_directory, search, sid_string
-from software_deployment import PREFIX, package_file, package_hash, storage
+from software_deployment import PREFIX, msi_version, package_file, package_hash, storage
 
 MAX_TARGETS = 500
 WORKSTATION = re.compile(r"Windows (?:10|11)(?:\s|$)", re.I)
@@ -106,7 +106,7 @@ def active_link(links, gpo_dn):
 def exact_policy_acl(descriptor, group_sid):
     # MS-DTYP self-relative descriptor, ACL and access ACE structures.
     apply_right = UUID("edacfd8f-ffb3-11d1-b41d-00a0c968f939")
-    owner, group, sacl, dacl = struct.unpack_from("<4I", descriptor, 4)
+    dacl = struct.unpack_from("<I", descriptor, 16)[0]
     if not dacl or not struct.unpack_from("<H", descriptor, 2)[0] & 4:
         return False
     size, entries = struct.unpack_from("<HH", descriptor, dacl + 2)
@@ -304,13 +304,26 @@ def selection_preview(db, payload, verify=False):
     ).fetchone()["exists"]
     if payload.action == "remove" and not managed:
         raise HTTPException(409, "No verified managed installation for removal")
+    upgrade_from = None
+    if payload.action == "upgrade":
+        versions = db.execute(
+            """SELECT version FROM software_packages WHERE product_id=%s AND msi_upgrade_code=%s
+               AND architecture=%s AND approved_at IS NOT NULL""",
+            (row["product_id"], row["msi_upgrade_code"], row["architecture"]),
+        ).fetchall()
+        current = msi_version(row["version"])
+        previous = [entry["version"] for entry in versions
+                    if current and msi_version(entry["version"]) and msi_version(entry["version"]) < current]
+        if not previous:
+            raise HTTPException(409, "No earlier approved MSI in this upgrade family and architecture")
+        upgrade_from = max(previous, key=msi_version)
     evidence = [str(payload.package), payload.action, scope.id, str(scope.gpo), scope.group,
                 unc, policy["version"], revision, [[str(target[0]), target[1]] for target in policy["targets"]]]
     fingerprint = sha256(json.dumps(evidence, ensure_ascii=False).encode()).hexdigest()
     return {"fingerprint": fingerprint, "targets": matches, "group_count": len(targets), "exact": exact,
             "gpo": str(scope.gpo), "gpo_name": policy["name"], "gpo_version": policy["version"],
             "group": scope.group, "scope": scope.id, "unc": unc, "version": row["version"],
-            "revision": revision, "requires_gpmc": revision is None}
+            "revision": revision, "requires_gpmc": revision is None, "upgrade_from": upgrade_from}
 
 
 def install_routes(app, Db, User, require, audit):
@@ -391,11 +404,12 @@ def install_routes(app, Db, User, require, audit):
                   hotel: Annotated[str, Query(max_length=128)] = "",
                   ou: Annotated[str, Query(max_length=200)] = "",
                   version: Annotated[str, Query(max_length=128)] = "",
-                  computer: UUID | None = None, updates: bool = False,
+                  computer: UUID | None = None, host: Annotated[str, Query(max_length=253)] = "",
+                  updates: bool = False,
                   details: bool = False, offset: int = Query(0, ge=0)):
         require(db, user)
         rows = db.execute(INVENTORY_BASE + (INVENTORY_DETAILS if details else INVENTORY_TOTALS),
-                          dict(q=q, hotel=hotel, ou=ou, version=version, computer=computer,
+                          dict(q=q, hotel=hotel, ou=ou, version=version, computer=computer, host=host,
                                updates=updates, offset=offset)).fetchall()
         return {"rows": rows[:100], "more": len(rows) > 100}
 
@@ -494,7 +508,7 @@ def save_job(db, user, audit, payload, fingerprint):
 
 def job_row(db, job, lock=False):
     row = db.execute(
-        """SELECT j.*,k.version,k.msi_product_code,k.msi_upgrade_code,p.name
+        """SELECT j.*,k.version,k.msi_product_code,k.msi_upgrade_code,k.msi_name,k.msi_publisher,p.name
            FROM software_jobs j JOIN software_packages k ON k.id=j.package_id
            JOIN software_products p ON p.id=k.product_id WHERE j.id=%s""" + (" FOR UPDATE OF j" if lock else ""),
         (job,),
@@ -526,7 +540,8 @@ def target_status(db, job):
                   m.metrics->>'software_identity_version' AS identity_version,
                   jsonb_typeof(m.metrics->'programs')='array' AS has_programs,
                   d.metadata->>'agent_version' AS agent_version,
-                  i.version AS installed_version
+                  i.version AS installed_version,attempt.observed_at AS installer_started_at,
+                  outcome.result AS installer_result,outcome.observed_at AS installer_result_at
            FROM software_job_targets t LEFT JOIN ad_workstations a ON a.object_id=t.ad_id
            LEFT JOIN LATERAL (
                 SELECT d.* FROM devices d WHERE d.enabled AND a.computer_sid=d.computer_sid
@@ -536,11 +551,36 @@ def target_status(db, job):
            LEFT JOIN LATERAL (
                 SELECT item->>'version' AS version FROM jsonb_array_elements(
                     COALESCE(NULLIF(m.metrics->'programs','null'::jsonb),'[]'::jsonb)) item
-                WHERE lower(item->>'product_code')=%s LIMIT 1
+                WHERE lower(item->>'product_code')=%(product)s LIMIT 1
            ) i ON true
-           WHERE t.job_id=%s ORDER BY t.hostname,t.ad_id""", (str(job["msi_product_code"]), job["id"]),
+           LEFT JOIN LATERAL (
+                SELECT e.* FROM software_installer_events e WHERE e.device_id=d.id AND e.kind='start'
+                  AND e.observed_at>=%(assigned)s::timestamptz AND lower(e.package_path)=lower(%(unc)s)
+                ORDER BY e.observed_at DESC,e.record_id DESC LIMIT 1
+           ) attempt ON true
+           LEFT JOIN LATERAL (
+                SELECT e.result,e.observed_at FROM software_installer_events e
+                WHERE e.device_id=d.id AND e.kind=%(event_kind)s
+                  AND e.observed_at BETWEEN attempt.observed_at AND attempt.observed_at+interval '45 minutes'
+                  AND (e.observed_at,e.record_id)>(attempt.observed_at,attempt.record_id)
+                  AND lower(e.product_name)=lower(%(name)s) AND lower(e.publisher)=lower(%(publisher)s)
+                  AND CASE WHEN e.product_version ~ '^[0-9]{1,5}([.][0-9]{1,5}){0,2}$'
+                           THEN (string_to_array(e.product_version,'.')::int[] || ARRAY[0,0])[1:3]=%(version)s::int[]
+                           ELSE false END
+                  AND NOT EXISTS (
+                      SELECT 1 FROM software_installer_events other WHERE other.device_id=d.id AND other.kind='start'
+                      AND (other.observed_at,other.record_id)>(attempt.observed_at,attempt.record_id)
+                      AND (other.observed_at,other.record_id)<(e.observed_at,e.record_id))
+                ORDER BY e.observed_at DESC,e.record_id DESC LIMIT 1
+           ) outcome ON true
+           WHERE t.job_id=%(id)s ORDER BY t.hostname,t.ad_id""",
+        dict(id=job["id"], assigned=job["assigned_at"], unc=job["unc_path"], name=job["msi_name"],
+             publisher=job["msi_publisher"], version=list(msi_version(job["version"]) or ()),
+             event_kind="remove" if job["operation"] == "remove" else "install",
+             product=str(job["msi_product_code"])),
     ).fetchall()
     now = datetime.now(timezone.utc)
+    target_version = msi_version(job["version"])
     for target in targets:
         target["status"] = job["state"]
         if job["state"] in {"created", "cancelled"}:
@@ -550,18 +590,27 @@ def target_status(db, job):
             continue
         stamp = target["inventory_at"]
         after = stamp and datetime.fromisoformat(stamp) >= job["assigned_at"]
-        if (after and job["operation"] != "remove" and target["installed_version"] == job["version"]):
+        if (after and job["operation"] != "remove"
+                and target_version is not None and msi_version(target["installed_version"]) == target_version):
             target["status"] = "installed"
         elif (after and job["operation"] == "remove" and target["identity_version"] == "1"
               and target["has_programs"] and target["inventory_truncated"] == "false"
               and target["installed_version"] is None):
             target["status"] = "removed"
+        elif target["installer_result"] in (1641, 3010):
+            target["status"] = "restart_required"
+        elif target["installer_result"] not in (0, None):
+            target["status"] = "failed"
+        elif (target["installer_started_at"] and target["installer_result"] is None
+              and now - target["installer_started_at"] <= timedelta(minutes=45)):
+            target["status"] = "installing"
         elif not target["registered"]:
             target["status"] = "unconfirmed"
         elif not target["last_heartbeat"] or now - target["last_heartbeat"] > timedelta(minutes=2):
             target["status"] = "offline"
         else:
-            target["status"] = "unconfirmed" if after else "awaiting_inventory"
+            target["status"] = ("awaiting_inventory" if target["installer_result"] == 0
+                                else "unconfirmed" if after else "awaiting_application")
     return targets
 
 
@@ -581,15 +630,16 @@ WITH installed AS (
       AND (%(ou)s='' OR %(ou)s=ANY(a.ou_path))
       AND (%(version)s='' OR entry->>'version'=%(version)s)
       AND (%(computer)s::uuid IS NULL OR a.object_id=%(computer)s)
+      AND (%(host)s='' OR strpos(lower(concat_ws(' ',a.hostname,a.dns_name)),lower(%(host)s))>0)
 ), candidates AS (
     SELECT i.*,latest.available,latest.package_id,latest.product_id,
-           CASE WHEN i.version ~ '^[0-9]{1,5}([.][0-9]{1,5}){2}$'
-                THEN string_to_array(i.version,'.')::int[] < latest.version_order
+           CASE WHEN i.version ~ '^[0-9]{1,5}([.][0-9]{1,5}){0,2}$'
+                THEN (string_to_array(i.version,'.')::int[] || ARRAY[0,0])[1:3] < latest.version_order
                 ELSE false END AS newer
     FROM installed i
     LEFT JOIN LATERAL (
         SELECT next.id AS package_id,next.product_id,next.version AS available,
-               string_to_array(next.version,'.')::int[] AS version_order
+               (string_to_array(next.version,'.')::int[] || ARRAY[0,0])[1:3] AS version_order
         FROM software_packages original
         JOIN software_products p ON p.id=original.product_id AND p.archived_at IS NULL
         JOIN software_packages next ON next.product_id=original.product_id
