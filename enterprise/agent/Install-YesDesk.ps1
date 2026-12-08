@@ -14,7 +14,8 @@ param(
     [string] $IdentityFile,
     [uri] $Broker,
     [string] $CertificateIssuer,
-    [ValidateRange(45, 600)][int] $WaitSeconds = 120
+    [ValidateRange(45, 600)][int] $WaitSeconds = 120,
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string] $ExpectedVersion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,14 +50,21 @@ function Get-VerifiedPackage([string] $Path, [string] $Manifest, [guid] $Family)
     }
     $installer = New-Object -ComObject WindowsInstaller.Installer
     $database = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($file.FullName, 0))
-    $query = 'SELECT `Value` FROM `Property` WHERE `Property` = ''UpgradeCode'''
-    $view = $database.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $database, @($query))
-    try {
-        $null = $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
-        $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
-        $upgradeCode = $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1))
-        if ([guid] $upgradeCode -ne $Family) { throw "Unexpected MSI product family for $($file.Name)." }
-    } finally { $null = $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null) }
+    function Read-MsiProperty([string] $Property) {
+        $query = 'SELECT `Value` FROM `Property` WHERE `Property` = ''' + $Property + ''''
+        $view = $database.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $database, @($query))
+        try {
+            $null = $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+            $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
+            $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1))
+        } finally { $null = $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null) }
+    }
+    if ([guid] (Read-MsiProperty 'UpgradeCode') -ne $Family) {
+        throw "Unexpected MSI product family for $($file.Name)."
+    }
+    if ($ExpectedVersion -and (Read-MsiProperty 'ProductVersion') -cne $ExpectedVersion) {
+        throw "Unexpected MSI version for $($file.Name)."
+    }
     $file.FullName
 }
 

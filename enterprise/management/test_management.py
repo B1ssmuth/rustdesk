@@ -114,6 +114,37 @@ class ContractTests(unittest.TestCase):
             self.assertEqual(client.post(path + "system", headers=headers).status_code, 403)
 
 
+    def test_domain_deployment_plan_resolves_targets_and_audits_each_computer(self):
+        app = create_app(None, None, None, {})
+        db = Mock()
+        db.execute.return_value.fetchone.return_value = {"sid": ADMIN}
+        first, second = uuid4(), uuid4()
+        rows = [dict(ad_id=first, host="first.example.test", device_id=None, registered=False),
+                dict(ad_id=second, host="second.example.test", device_id=None, registered=True)]
+        db.execute.return_value.fetchall.return_value = rows
+        app.dependency_overrides[get_db] = lambda: db
+        path = "/v2/workspace/windows/deployment-plan?provider=ksc"
+        headers = {"Authorization": "Bearer fixture"}
+        with TestClient(app) as client, patch("local_auth.current_local", return_value={
+            "username": "operator", "role": "admin", "ad_mfa": True,
+        }), patch.dict(os.environ, {"YESDESK_WINDOWS_DEPLOYMENT_SIDS": ADMIN}):
+            result = client.post(path, headers=headers,
+                                 json={"computers": [str(first), str(second), str(first)]})
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()["version"], "4.5.0")
+            self.assertEqual([row["host"] for row in result.json()["targets"]],
+                             ["first.example.test", "second.example.test"])
+            self.assertEqual(db.execute.call_args.args[1],
+                             ("windows_deployment_plan", str(second), "ksc", "operator"))
+            self.assertEqual(client.post(path, headers=headers, json={"computers": []}).status_code, 422)
+            db.execute.return_value.fetchall.return_value = [rows[0], rows[0]]
+            self.assertEqual(client.post(path, headers=headers,
+                             json={"computers": [str(first), str(second)]}).status_code, 409)
+            with patch.dict(os.environ, {"YESDESK_WINDOWS_DEPLOYMENT_SIDS": ""}):
+                self.assertEqual(client.post(path, headers=headers,
+                                 json={"computers": [str(first)]}).status_code, 403)
+
+
 @unittest.skipUnless(os.environ.get("YESDESK_INTEGRATION") == "1",
                      "Requires a fresh disposable PostgreSQL database")
 class PostgresTests(unittest.TestCase):

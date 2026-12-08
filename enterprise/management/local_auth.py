@@ -39,6 +39,11 @@ ACCESS_WINDOW = 15 * 60
 SESSION_LOCK = 8143025
 
 
+class WindowsDeploymentSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    computers: list[UUID] = Field(min_length=1, max_length=100)
+
+
 class Login(BaseModel):
     model_config = ConfigDict(extra="forbid")
     username: str = Field(pattern=USERNAME)
@@ -766,6 +771,45 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                      user: Annotated[dict, Depends(mutation_admin)]):
         raise HTTPException(410, "Hotels are assigned by Active Directory OU")
 
+    def domain_host(host):
+        return re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+                            r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", host or "")
+
+    @app.post("/v2/workspace/windows/deployment-plan")
+    def windows_deployment_plan(db: Db, user: Annotated[dict, Depends(account)],
+                                selection: WindowsDeploymentSelection,
+                                provider: Literal["gpo", "ksc"]):
+        sid = db.execute("SELECT sid FROM local_ad_identities WHERE username=%s",
+                         (user["username"],)).fetchone()
+        approved = {entry.strip() for entry in
+                    os.environ.get("YESDESK_WINDOWS_DEPLOYMENT_SIDS", "").split(",")}
+        if user["role"] != "admin" or not user.get("ad_mfa") or not sid or sid["sid"] not in approved:
+            raise HTTPException(403, "Deployment planning permission required")
+        identifiers = list(dict.fromkeys(selection.computers))
+        rows = db.execute(
+            """SELECT a.object_id AS ad_id, lower(rtrim(a.dns_name,'.')) AS host,
+                      d.id AS device_id, d.agent_hash IS NOT NULL AS registered, d.last_heartbeat,
+                      d.agent_hash IS NOT NULL AND COALESCE(
+                          d.last_heartbeat > clock_timestamp()-interval '2 minutes', false) AS online,
+                      d.metadata->>'agent_version' AS agent_version,
+                      m.metrics->>'client_version' AS client_version
+               FROM ad_workstations a
+               LEFT JOIN devices d ON d.enabled AND lower(rtrim(d.dns_name,'.'))=lower(rtrim(a.dns_name,'.'))
+               LEFT JOIN windows_monitoring m ON m.device_id=d.id
+               WHERE a.object_id=ANY(%s) AND
+                     (SELECT count(*) FROM ad_workstations b
+                      WHERE lower(rtrim(b.dns_name,'.'))=lower(rtrim(a.dns_name,'.')))=1
+               ORDER BY host""", (identifiers,),
+        ).fetchall()
+        if len(rows) != len(identifiers) or len({row["ad_id"] for row in rows}) != len(identifiers) or any(
+            not domain_host(row["host"]) for row in rows
+        ):
+            raise HTTPException(409, "Domain computer missing or ambiguous")
+        for row in rows:
+            write_audit(db, user["username"], "windows_deployment_plan",
+                        row["device_id"] or row["ad_id"], provider)
+        return {"version": "4.5.0", "provider": provider, "targets": rows}
+
     @app.post("/v2/workspace/ad/{computer_id}/windows/{operation}")
     def authorize_windows(computer_id: UUID,
                           operation: Literal["events_system", "events_application", "events_security",
@@ -811,8 +855,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
             write_audit(db, user["username"], f"windows_{operation}", target, f"denied{detail}")
             db.commit()
             raise HTTPException(403, "Windows administration permission required")
-        if not re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
-                            r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", row["host"] or ""):
+        if not domain_host(row["host"]):
             raise HTTPException(404, "Domain computer unavailable")
         write_audit(db, user["username"], f"windows_{operation}", target, f"authorized{detail}")
         result = {"host": row["host"], "sid": sid}

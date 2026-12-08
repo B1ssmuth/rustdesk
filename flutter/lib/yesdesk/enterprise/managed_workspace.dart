@@ -13,6 +13,7 @@ import '../date_time.dart';
 import 'corporate_session.dart';
 import 'device_monitoring.dart';
 import 'windows_admin.dart';
+import 'windows_deployment.dart';
 import 'windows_events.dart';
 import 'windows_processes.dart';
 import 'windows_services.dart';
@@ -92,6 +93,8 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   bool _treeVisible = true;
   bool _launching = false;
   bool _legacyWorkspace = false;
+  bool _deploymentSelection = false;
+  final _deploymentTargets = <String>{};
   CorporateSession get _session => widget.session ?? corporateSession;
   WorkspaceApi get request => widget.api ?? _session.api;
   String t(String en, String ru) => SshStrings(widget.language).text(en, ru);
@@ -311,7 +314,14 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
       _selected != null && _rowKey(_selected!) == _rowKey(row);
 
   Widget _record(Map<String, dynamic> row) {
+    final adId = row['ad_id'];
     return ListTile(
+      leading: _deploymentSelection && adId is String
+          ? Checkbox(
+              value: _deploymentTargets.contains(adId),
+              onChanged: (value) => _toggleDeploymentTarget(adId),
+            )
+          : null,
       selected: _matchesSelection(row),
       title: Text(_value(row['hostname']),
           maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -334,8 +344,17 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               onPressed: () =>
                   _preferences(row, favorite: row['favorite'] != true))
           : null,
-      onTap: () => _select(row),
+      onTap: _deploymentSelection
+          ? (adId is String ? () => _toggleDeploymentTarget(adId) : null)
+          : () => _select(row),
     );
+  }
+
+  void _toggleDeploymentTarget(String adId) {
+    setState(() {
+      if (_deploymentTargets.remove(adId)) return;
+      if (_deploymentTargets.length < 100) _deploymentTargets.add(adId);
+    });
   }
 
   void _switchCardTab(bool show) => setState(() {
@@ -985,6 +1004,32 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                         checked: _columns.contains(column.key),
                         child: Text(column.value)),
                 ]),
+        if (Platform.isWindows && !_legacyWorkspace)
+          IconButton(
+            tooltip: t('Deployment selection', 'Выбор для развёртывания'),
+            icon: Icon(
+                _deploymentSelection ? Icons.close : Icons.install_desktop),
+            onPressed: () => setState(() {
+              _deploymentSelection = !_deploymentSelection;
+              _deploymentTargets.clear();
+              _selected = null;
+            }),
+          ),
+        if (_deploymentSelection)
+          TextButton(
+            onPressed: _deploymentTargets.isEmpty
+                ? null
+                : () => showDialog<void>(
+                      context: context,
+                      builder: (_) => WindowsDeployment(
+                        computers: _deploymentTargets.toList(),
+                        request: request,
+                        text: t,
+                      ),
+                    ),
+            child: Text('${t('Deployment plan', 'План развёртывания')} '
+                '· ${_deploymentTargets.length}/100'),
+          ),
         if (sync != null)
           Text(
               'AD · ${sync['result'] == 'ok' ? t('Synced', 'Синхронизировано') : t('Sync failed', 'Ошибка синхронизации')} · ${formatYesDeskTime(sync['successful_at'] ?? sync['attempted_at'], seconds: true)}'),
