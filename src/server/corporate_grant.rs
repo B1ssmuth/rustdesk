@@ -1,5 +1,6 @@
 use hbb_common::{
     base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine},
+    log,
     sodiumoxide::crypto::{auth::hmacsha256, hash::sha256, sign},
 };
 use serde::{Deserialize, Serialize};
