@@ -141,61 +141,71 @@ class ManagedDirectoryTests(unittest.TestCase):
             "displayName": ["Иван Иванов".encode("utf-8")],
         }
         directory = Mock()
-        directory.response = []
-        entry = {"raw_attributes": raw, "attributes": {
-            "sAMAccountName": ["Fixture.User"], "displayName": ["Иван Иванов"],
-        }}
+        entry = {"dn": "CN=Fixture,DC=mcm,DC=ru", "raw_attributes": raw}
         with patch.dict(os.environ, AD_SETTINGS), patch.object(
             managed_ad, "read_directory", side_effect=lambda read, **_: read(directory, managed_ad.DOMAIN_DN, []),
-        ), patch.object(managed_ad, "group_dn", return_value="CN=Admins,DC=mcm,DC=ru"), patch.object(
-            managed_ad, "unique", return_value=entry,
+        ), patch.object(managed_ad, "entitlement_entries", return_value=[entry]), patch.object(
+            managed_ad, "security_roles", return_value={"workstations"},
         ):
             self.assertEqual(managed_ad.operator_lookup("(sAMAccountName=fixture.user)"),
-                             (OPERATOR_SID, "Иван Иванов", "fixture.user"))
+                             ((OPERATOR_SID, "Иван Иванов", "fixture.user"), {"workstations"}))
             raw["displayName"] = []
             self.assertEqual(managed_ad.operator_lookup("(sAMAccountName=fixture.user)"),
-                             (OPERATOR_SID, "fixture.user", "fixture.user"))
+                             ((OPERATOR_SID, "fixture.user", "fixture.user"), {"workstations"}))
             raw["sAMAccountName"] = [b"fixture.user", b"other"]
             with self.assertRaises(managed_ad.DirectoryUnavailable):
                 managed_ad.operator_lookup("(sAMAccountName=fixture.user)")
 
-    def test_operator_lookup_retries_after_directory_outage(self):
-        managed_ad.cached_operator_allowed.cache_clear()
-        self.addCleanup(managed_ad.cached_operator_allowed.cache_clear)
+    def test_operator_roles_retries_without_caching_allow_or_deny(self):
         with patch.dict(os.environ, AD_SETTINGS), patch.object(
-            managed_ad, "read_directory", side_effect=[OSError("LDAPS offline"), None],
-        ) as directory, patch("managed_ad.time.monotonic", return_value=100):
+            managed_ad, "read_directory", side_effect=[
+                OSError("LDAPS offline"), (None, {"workstations"}), None, (None, {"deployment"}),
+            ],
+        ) as directory:
             with self.assertRaisesRegex(managed_ad.DirectoryUnavailable, "^OSError$"):
-                managed_ad.operator_allowed(OPERATOR_SID)
-            self.assertFalse(managed_ad.operator_allowed(OPERATOR_SID))
-            self.assertFalse(managed_ad.operator_allowed(OPERATOR_SID))
-            self.assertEqual(directory.call_count, 2)
+                managed_ad.operator_roles(OPERATOR_SID)
+            self.assertEqual(managed_ad.operator_roles(OPERATOR_SID), {"workstations"})
+            self.assertEqual(managed_ad.operator_roles(OPERATOR_SID), set())
+            self.assertEqual(managed_ad.operator_roles(OPERATOR_SID), {"deployment"})
+            self.assertEqual(directory.call_count, 4)
 
-    def test_operator_filter_requires_nested_security_group_and_enabled_user(self):
-        class Directory:
-            server = object()
-            response = []
+    def test_operator_roles_resolve_security_groups_and_computed_membership_by_sid(self):
+        def binary(sid):
+            return bytes.fromhex(managed_ad.sid_filter(sid).replace(chr(92), ""))
 
-            def search(self, base, query, **_kwargs):
-                if "objectCategory=group" in query:
-                    self_response = dict(type="searchResEntry", dn="CN=YESDesk IT (test),DC=mcm,DC=ru")
-                    self.response = [self_response]
-                    self_test.assertEqual(base, managed_ad.DOMAIN_DN)
-                    self_test.assertIn("sAMAccountName=YESDesk-IT-Admins", query)
-                    self_test.assertIn("groupType:1.2.840.113556.1.4.803:=2147483648", query)
-                else:
-                    self_test.assertIn("(sAMAccountName=fixture)", query)
-                    self_test.assertIn(managed_ad.ENABLED, query)
-                    self_test.assertIn(
-                        r"(memberOf:1.2.840.113556.1.4.1941:=CN=YESDesk IT \28test\29,DC=mcm,DC=ru)", query,
-                    )
-                    self.response = []  # AD finds no matching group member.
+        group_sid = binary("S-1-5-21-99-98-97-200")
+        other_sid = binary("S-1-5-21-99-98-97-201")
+        dn = "CN=Fixture,DC=mcm,DC=ru"
+        directory = Mock(result={"result": 0})
+        membership = [other_sid, group_sid]
 
-        self_test = self
-        with patch.dict(os.environ, AD_SETTINGS), patch.object(
-            managed_ad, "read_directory", side_effect=lambda read, **_: read(Directory(), AD_SETTINGS["YESDESK_AD_BASE"], []),
+        def search(base, query, *, attributes, **options):
+            if "objectCategory=group" in query:
+                self.assertEqual(base, managed_ad.DOMAIN_DN)
+                self.assertIn(r"(sAMAccountName=deployment\28test\29)", query)
+                self.assertIn("groupType:1.2.840.113556.1.4.803:=2147483648", query)
+                raw = {"sAMAccountName": [b"Deployment(Test)"], "objectSid": [group_sid]}
+            elif attributes == ["tokenGroups"]:
+                self.assertEqual(base, dn)
+                self.assertEqual(options["search_scope"], managed_ad.BASE)
+                self.assertIn(managed_ad.ENABLED, query)
+                self.assertIn(f"(objectSid={managed_ad.sid_filter(OPERATOR_SID)})", query)
+                raw = {"tokenGroups": membership}
+            else:
+                self.assertIn(managed_ad.ENABLED, query)
+                raw = {"objectSid": [binary(OPERATOR_SID)], "sAMAccountName": [b"fixture"]}
+            directory.response = [dict(type="searchResEntry", dn=dn, raw_attributes=raw)]
+
+        directory.search.side_effect = search
+        with patch.dict(os.environ, {**AD_SETTINGS, "YESDESK_AD_DEPLOYMENT_GROUP": "Deployment(Test)"}), patch.object(
+            managed_ad, "read_directory", side_effect=lambda read, **_: read(directory, managed_ad.DOMAIN_DN, []),
         ):
-            self.assertIsNone(managed_ad.authenticate_operator("fixture@mcm.ru", "password"))
+            self.assertEqual(managed_ad.operator_roles(OPERATOR_SID), {"deployment"})
+            membership.remove(group_sid)
+            self.assertEqual(managed_ad.operator_roles(OPERATOR_SID), set())
+            membership.clear()
+            with self.assertRaises(managed_ad.DirectoryUnavailable):
+                managed_ad.operator_roles(OPERATOR_SID)
 
     def test_domain_rollout_requires_domain_root_without_workstation_ou(self):
         with patch.dict(os.environ, AD_SETTINGS, clear=True):
@@ -298,7 +308,7 @@ class ManagedAccessTests(unittest.TestCase):
         with patch.dict(os.environ, AD_SETTINGS), patch.object(
             managed_ad, "authenticate_operator",
             side_effect=lambda name, pw: (OPERATOR_SID, "Domain fixture", "fixture") if name == "fixture" and pw == "pw" else None,
-        ), patch.object(managed_ad, "operator_allowed", return_value=True) as member, patch.object(
+        ), patch.object(managed_ad, "operator_roles", return_value={"workstations", "audit"}) as member, patch.object(
             managed_ad, "computer_scope", return_value=(ad_id, True),
         ) as computer, patch("managed_enrollment.authenticate") as kerberos:
             cli = TestClient(create_app(None, None, None, {}, enrolled_agents=True,
@@ -554,11 +564,19 @@ class ManagedAccessTests(unittest.TestCase):
             computer.return_value = (ad_id, True)
             kerberos.return_value = ("MANAGED-PC$", payload.model_copy(update={"request_id": uuid4()}))
             self.assertTrue(cli.post(PATH, json=envelope).json()["managed_access"])
-            member.return_value = False
+            member.return_value = {"audit"}
+            self.assertEqual(cli.get("/v2/workspace", headers=auth).status_code, 403)
+            self.assertEqual(cli.get("/v2/audit", headers=auth).status_code, 200)
+            self.assertEqual(cli.post(grants + "/status", json=status).status_code, 403)
+            self.assertEqual(cli.get("/v2/auth/me", headers=auth).json()["permissions"], ["audit"])
+            member.return_value = set()
             self.assertEqual(cli.post(grants + "/status", json=status).status_code, 403)
             self.assertEqual(cli.get("/v2/auth/me", headers=auth).status_code, 401)
-            member.return_value = True
+            member.return_value = {"workstations"}
             self.assertEqual(cli.get("/v2/auth/me", headers=auth).status_code, 401)
+            self.assertEqual(cli.post("/v2/auth/refresh", headers={
+                "Authorization": "Bearer " + operator["refresh_token"],
+            }).status_code, 401)
             with psycopg.connect(database_url()) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM local_device_grants").fetchone(), (0,))
                 self.assertEqual(db.execute("SELECT count(*) FROM corporate_access_policy").fetchone(), (0,))

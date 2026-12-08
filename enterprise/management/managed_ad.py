@@ -1,21 +1,29 @@
 """Live, certificate-validated Active Directory checks for the managed rollout."""
-from functools import lru_cache
 import os
 import re
-import time
 from uuid import UUID
 
-from ldap3 import Connection
+from ldap3 import BASE, Connection
 from ldap3.core.exceptions import LDAPException
 from ldap3.utils.conv import escape_filter_chars
 
 from ad_sync import dn_parts, normalized, organizational_path, read_directory, sid_string
 
 
-ADMIN_GROUP = "YESDesk-IT-Admins"
+OPERATOR_GROUPS = {
+    "workstations": ("YESDESK_AD_WORKSTATION_GROUP", "YESDesk-IT-Admins"),
+    "deployment": ("YESDESK_AD_DEPLOYMENT_GROUP", "YESDesk-Deployment-Admins"),
+    "package_approval": ("YESDESK_AD_PACKAGE_APPROVER_GROUP", "YESDesk-Package-Approvers"),
+    "servers": ("YESDESK_AD_SERVER_GROUP", "YESDesk-Server-Admins"),
+    "vmware": ("YESDESK_AD_VMWARE_GROUP", "YESDesk-VMware-Admins"),
+    "certificates": ("YESDESK_AD_CERTIFICATE_GROUP", "YESDesk-Certificate-Admins"),
+    "audit": ("YESDESK_AD_AUDITOR_GROUP", "YESDesk-Auditors"),
+    "windows_terminal": ("YESDESK_AD_WINDOWS_TERMINAL_GROUP", ""),
+    "windows_security": ("YESDESK_AD_WINDOWS_SECURITY_GROUP", ""),
+}
+ACTIVE_ROLES = {"workstations", "deployment", "package_approval", "audit"}
 DOMAIN = "mcm.ru"
 DOMAIN_DN = "DC=mcm,DC=ru"
-IN_CHAIN = "1.2.840.113556.1.4.1941"
 ENABLED = "(!(userAccountControl:1.2.840.113556.1.4.803:=2))"
 ACCOUNT_DISABLED = 0x0002
 INTERDOMAIN_TRUST_ACCOUNT = 0x0800
@@ -58,12 +66,65 @@ def unique(client, base, query, attributes):
     return entries[0] if len(entries) == 1 else None
 
 
-def group_dn(client, base, name):
-    group = unique(client, base,
-                   "(&(objectCategory=group)"
-                   "(groupType:1.2.840.113556.1.4.803:=2147483648)"
-                   f"(sAMAccountName={escape_filter_chars(name)}))", ["objectGUID"])
-    return escape_filter_chars(group["dn"]) if group else None
+def entitlement_entries(client, base, query, attributes, *, scope=None, limit):
+    options = {} if scope is None else {"search_scope": scope}
+    client.search(base, query, attributes=attributes, size_limit=limit, time_limit=3, **options)
+    if (client.result or {}).get("result") != 0:
+        raise ValueError("Incomplete operator authorization search")
+    return [entry for entry in client.response if entry["type"] == "searchResEntry"]
+
+
+def single_value(raw, attribute):
+    values = raw[attribute]
+    if len(values) != 1:
+        raise ValueError(f"Invalid AD {attribute}")
+    return values[0]
+
+
+def security_roles(client, base, dn, object_sid):
+    groups = {}
+    for role, (variable, default) in OPERATOR_GROUPS.items():
+        name = os.getenv(variable, default).strip().casefold()
+        if name:
+            groups.setdefault(name, set()).add(role)
+    if not groups:
+        return set()
+
+    names = "".join(f"(sAMAccountName={escape_filter_chars(name)})" for name in groups)
+    entries = entitlement_entries(
+        client, base, f"(&(objectCategory=group)(groupType:1.2.840.113556.1.4.803:=2147483648)(|{names}))",
+        ["sAMAccountName", "objectSid"], limit=len(groups) + 1,
+    )
+    group_roles = {}
+    seen = set()
+    for entry in entries:
+        raw = entry["raw_attributes"]
+        name = single_value(raw, "sAMAccountName").decode("utf-8").casefold()
+        sid = sid_string(single_value(raw, "objectSid"))
+        if name in seen or name not in groups or sid in group_roles:
+            raise ValueError("Ambiguous AD security group")
+        seen.add(name)
+        group_roles[sid] = groups[name]
+    if not group_roles:
+        return set()
+
+    # tokenGroups is computed by AD for a BASE lookup and includes transitive
+    # security membership. Recheck the account binding and enabled state there.
+    accounts = entitlement_entries(
+        client, dn, f"(&(objectCategory=person)(objectClass=user){ENABLED}(objectSid={sid_filter(object_sid)}))",
+        ["tokenGroups"], scope=BASE, limit=1,
+    )
+    if not accounts:
+        return set()
+    raw = accounts[0]["raw_attributes"]
+    if not raw.get("tokenGroups") or any(key.lower().startswith("tokengroups;") for key in raw):
+        raise ValueError("Incomplete AD tokenGroups")
+    roles = set()
+    for raw_sid in raw["tokenGroups"]:
+        roles.update(group_roles.get(sid_string(raw_sid), ()))
+    if "workstations" not in roles:
+        roles.difference_update({"windows_terminal", "windows_security"})
+    return roles
 
 
 def sid_filter(sid):
@@ -78,13 +139,17 @@ def operator_lookup(identity_filter, password=None):
         return None
 
     def lookup(client, base, _rules):
-        group = group_dn(client, DOMAIN_DN, ADMIN_GROUP)
-        if not group:
+        entries = entitlement_entries(
+            client, base, f"(&(objectCategory=person)(objectClass=user){ENABLED}{identity_filter})",
+            ["objectSid", "displayName", "sAMAccountName"], limit=2,
+        )
+        if len(entries) != 1:
             return None
-        entry = unique(client, DOMAIN_DN, "(&(objectCategory=person)(objectClass=user)"
-                       f"{ENABLED}{identity_filter}(memberOf:{IN_CHAIN}:={group}))",
-                       ["objectSid", "displayName", "sAMAccountName"])
-        if not entry:
+        entry = entries[0]
+        raw = entry["raw_attributes"]
+        sid = sid_string(single_value(raw, "objectSid"))
+        roles = security_roles(client, base, entry["dn"], sid)
+        if not roles & ACTIVE_ROLES:
             return None
         if password is not None:
             if not password:
@@ -101,7 +166,6 @@ def operator_lookup(identity_filter, password=None):
                     account.socket.close()
         # LDAP without schema metadata may expose even single-valued attributes
         # as lists. Read the raw values, not their Python list representation.
-        raw = entry["raw_attributes"]
         logins = raw.get("sAMAccountName", [])
         names = raw.get("displayName", [])
         if len(logins) != 1 or len(names) > 1:
@@ -110,7 +174,7 @@ def operator_lookup(identity_filter, password=None):
         if not login:
             raise ValueError("Empty operator login")
         display_name = names[0].decode("utf-8").strip() if names else ""
-        return (sid_string(raw["objectSid"][0]), (display_name or login)[:128], login)
+        return (sid, (display_name or login)[:128], login), roles
 
     try:
         return read_directory(lookup, timeout=1)
@@ -124,18 +188,21 @@ def authenticate_operator(login, password):
     if not login or "@" in login or "\\" in login:
         return None
     try:
-        return operator_lookup(f"(sAMAccountName={escape_filter_chars(login)})", password)
+        result = operator_lookup(f"(sAMAccountName={escape_filter_chars(login)})", password)
+        return result[0] if result else None
     except DirectoryUnavailable:
         return None
 
 
-@lru_cache(maxsize=2048)
-def cached_operator_allowed(sid, time_bucket):
-    return operator_lookup(f"(objectSid={sid_filter(sid)})") is not None
-
-
-def operator_allowed(sid):
-    return rollout() != "off" and cached_operator_allowed(sid, int(time.monotonic()) // 5)
+def operator_roles(sid):
+    if not sid:
+        return set()
+    try:
+        identity_filter = f"(objectSid={sid_filter(sid)})"
+    except (ValueError, TypeError, OverflowError) as error:
+        raise DirectoryUnavailable("Invalid operator SID") from error
+    result = operator_lookup(identity_filter)
+    return result[1] if result else set()
 
 
 def is_workstation(raw, parent):

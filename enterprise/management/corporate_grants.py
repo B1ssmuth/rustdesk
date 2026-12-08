@@ -19,7 +19,7 @@ import psycopg
 import managed_ad
 
 from local_auth import (
-    SESSION_LOCK, USERNAME, current_local, local_session_hash, revoke_managed_sessions, token_hash, write_audit,
+    SESSION_LOCK, USERNAME, current_local, has_ad_permission, local_session_hash, revoke_managed_sessions, token_hash, write_audit,
 )
 
 
@@ -124,7 +124,7 @@ def session_entitlement(db, username, device_id, session_hash, agent_hash, mode,
                JOIN local_ad_mfa_sessions m ON m.token_hash=s.token_hash AND m.sid=i.sid
                JOIN devices d ON d.id=%(device)s
                WHERE a.username=%(username)s AND s.token_hash=%(session)s
-                 AND a.enabled AND a.role='admin' AND s.expires_at>clock_timestamp()
+                 AND a.enabled AND s.expires_at>clock_timestamp()
                  AND d.enabled AND d.windows_enrollment AND d.agent_hash=%(agent)s
                  AND d.last_heartbeat>clock_timestamp()-interval '2 minutes'
                FOR SHARE OF a,s,d""",
@@ -143,11 +143,11 @@ def session_entitlement(db, username, device_id, session_hash, agent_hash, mode,
              AND d.enabled AND d.windows_enrollment AND d.agent_hash=%(agent)s
              AND d.last_heartbeat>clock_timestamp()-interval '2 minutes'
              AND CASE WHEN %(mode)s='consent' THEN COALESCE(p.attended,true) AND
-                     CASE WHEN %(ad_only)s THEN a.role='admin' AND %(verified_ad)s AND EXISTS (
-                       SELECT 1 FROM managed_ad_accounts ma JOIN local_ad_identities i USING(username)
-                       JOIN local_ad_mfa_sessions m ON m.sid=i.sid
-                       WHERE i.username=a.username AND m.token_hash=s.token_hash AND i.login IS NOT NULL
-                     ) ELSE a.role IN ('admin','support') END
+                     CASE WHEN EXISTS (SELECT 1 FROM managed_ad_accounts ma WHERE ma.username=a.username)
+                          THEN %(verified_ad)s AND EXISTS (
+                              SELECT 1 FROM local_ad_identities i JOIN local_ad_mfa_sessions m ON m.sid=i.sid
+                              WHERE i.username=a.username AND m.token_hash=s.token_hash AND i.login IS NOT NULL
+                          ) ELSE NOT %(ad_only)s AND a.role IN ('admin','support') END
                  ELSE a.role='admin' AND p.unattended_until>clock_timestamp() AND EXISTS (
                    SELECT 1 FROM local_ad_mfa_sessions m JOIN local_ad_identities i ON i.sid=m.sid
                    WHERE m.token_hash=s.token_hash AND i.username=a.username
@@ -198,7 +198,8 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
             deny_endpoint_proof(db, operator, action, device_id, error)
         session_hash = local_session_hash(cred.credentials)
         rights = session_entitlement(db, operator, device_id, session_hash, enrolled["agent_hash"], proof.mode,
-                                     verified_ad=user.get("managed_ad", False), public_key=bytes(enrolled["public_key"]))
+                                     verified_ad=has_ad_permission(user, "workstations"),
+                                     public_key=bytes(enrolled["public_key"]))
         if not rights:
             deny(db, operator, action, device_id, "entitlement_denied")
         now = int(time.time())
@@ -266,30 +267,32 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         digest = token_hash(proof.grant)
         verified_ad = False
         managed_unattended = proof.mode == "unattended" and managed_ad.rollout() != "off"
-        if managed_ad.ad_only() or managed_unattended:
+        anchor = db.execute(
+            """SELECT i.sid FROM corporate_session_grants g
+               JOIN managed_ad_accounts a USING(username)
+               JOIN local_ad_identities i USING(username)
+               JOIN local_ad_mfa_sessions m ON m.token_hash=g.session_hash AND m.sid=i.sid
+               WHERE g.id=%s AND g.token_hash=%s AND g.revoked_at IS NULL AND i.login IS NOT NULL""", (grant_id, digest),
+        ).fetchone()
+        if anchor or managed_ad.ad_only() or managed_unattended:
             if managed_unattended and claims.get("managed") is not True:
                 deny(db, claims["sub"], action, grant_id, "managed_grant_required")
             enrolled = endpoint_key(db, device_id, lock=False)
             error = endpoint_proof_error(enrolled, purpose, device_id, proof, digest, claims)
             if error:
                 deny_endpoint_proof(db, claims["sub"], action, grant_id, error)
-            anchor = db.execute(
-                """SELECT i.sid FROM corporate_session_grants g
-                   JOIN managed_ad_accounts a USING(username) JOIN local_ad_identities i USING(username)
-                   JOIN local_ad_mfa_sessions m ON m.token_hash=g.session_hash AND m.sid=i.sid
-                   WHERE g.id=%s AND g.token_hash=%s AND g.revoked_at IS NULL
-                     AND (NOT %s OR i.login IS NOT NULL)""", (grant_id, digest, managed_ad.ad_only()),
-            ).fetchone()
             if not anchor:
                 deny(db, claims["sub"], action, grant_id, "entitlement_revoked")
             try:
-                verified_ad = managed_ad.operator_allowed(anchor["sid"])
+                permissions = managed_ad.operator_roles(anchor["sid"])
             except managed_ad.DirectoryUnavailable as error:
                 logger.warning("%s target=%s outcome=directory_unavailable reason=%s",
                                action, grant_id, error)
                 deny(db, claims["sub"], action, grant_id, "directory_unavailable", 503)
-            if not verified_ad:
+            if not permissions:
                 revoke_managed_sessions(db, claims["sub"])
+            verified_ad = "workstations" in permissions
+            if not verified_ad:
                 deny(db, claims["sub"], action, grant_id, "entitlement_revoked")
         db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
         row = db.execute("SELECT * FROM corporate_session_grants WHERE id=%s FOR UPDATE", (grant_id,)).fetchone()

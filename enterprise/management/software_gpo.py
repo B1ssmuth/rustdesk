@@ -329,13 +329,13 @@ def selection_preview(db, payload, verify=False):
 def install_routes(app, Db, User, require, audit):
     @app.get(PREFIX + "/scopes")
     def scopes(db: Db, user: User):
-        require(db, user)
+        require(db, user, "deploy")
         _, items = configuration()
         return [s.model_dump() for s in items]
 
     @app.get(PREFIX + "/scopes/{scope_id}")
     def scope_status(scope_id: str, db: Db, user: User):
-        require(db, user)
+        require(db, user, "deploy")
         domain, items = configuration()
         scope = next((item for item in items if item.id == scope_id), None)
         if not scope:
@@ -358,7 +358,7 @@ def install_routes(app, Db, User, require, audit):
     @app.get(PREFIX + "/jobs")
     def jobs(db: Db, user: User, state: Literal["created", "assigned", "completed", "cancelled"] | None = None,
              history: bool | None = None, computer: UUID | None = None, offset: int = Query(0, ge=0)):
-        require(db, user)
+        require(db, user, "deploy")
         rows = db.execute(
             """SELECT j.*,p.name,k.version,k.architecture,
                       (SELECT count(*) FROM software_job_targets t WHERE t.job_id=j.id) AS targets
@@ -407,7 +407,7 @@ def install_routes(app, Db, User, require, audit):
                   computer: UUID | None = None, host: Annotated[str, Query(max_length=253)] = "",
                   updates: bool = False,
                   details: bool = False, offset: int = Query(0, ge=0)):
-        require(db, user)
+        require(db, user, "deploy")
         rows = db.execute(INVENTORY_BASE + (INVENTORY_DETAILS if details else INVENTORY_TOTALS),
                           dict(q=q, hotel=hotel, ou=ou, version=version, computer=computer, host=host,
                                updates=updates, offset=offset)).fetchall()
@@ -415,7 +415,7 @@ def install_routes(app, Db, User, require, audit):
 
     @app.get(PREFIX + "/jobs/{job}")
     def details(job: UUID, db: Db, user: User):
-        require(db, user)
+        require(db, user, "deploy")
         record = job_row(db, job)
         return {"job": record, "targets": target_status(db, record)}
 

@@ -8,9 +8,15 @@ import '../date_time.dart';
 import 'windows_admin.dart';
 
 class WindowsEvents extends StatefulWidget {
-  const WindowsEvents({super.key, required this.admin, required this.text});
+  const WindowsEvents({
+    super.key,
+    required this.admin,
+    required this.text,
+    required this.canReadSecurity,
+  });
 
   final WindowsAdmin admin;
+  final bool canReadSecurity;
   final String Function(String, String) text;
 
   @override
@@ -200,7 +206,11 @@ class _WindowsEventsState extends State<WindowsEvents> {
               DropdownButton<String>(
                 value: _channel,
                 items: [
-                  for (final channel in ['System', 'Application', 'Security'])
+                  for (final channel in [
+                    'System',
+                    'Application',
+                    if (widget.canReadSecurity) 'Security',
+                  ])
                     DropdownMenuItem(value: channel, child: Text(channel)),
                 ],
                 onChanged: _busy

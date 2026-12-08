@@ -31,7 +31,7 @@ Map<String, dynamic> session(String access, {int accessSeconds = 300}) {
   final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
   return {
     'token': access,
-    'profile': {
+    'profile': <String, dynamic>{
       'username': 'operator',
       'role': 'admin',
       'managed_ad': true,
@@ -160,6 +160,45 @@ void main() {
       older.signIn('operator', 'domain password', '123456'),
       throwsA(isA<CorporateApiError>()),
     );
+  });
+
+  test('a renewed session can lose directory access and retain approval',
+      () async {
+    final domain = client((uri, _, bearer, __) async {
+      switch (uri.path) {
+        case '/pilot/v2/auth/ad/session':
+          final result = session('initial-access', accessSeconds: 30);
+          (result['profile'] as Map)['permissions'] = [
+            'deployment',
+            'workstations'
+          ];
+          return {...result, 'refresh_token': 'refresh'};
+        case '/pilot/v2/auth/refresh':
+          expect(bearer, 'refresh');
+          final result = session('renewed-access');
+          final profile = result['profile'] as Map<String, dynamic>;
+          profile['role'] = 'user';
+          profile['permissions'] = ['audit', 'package_approval'];
+          return result;
+        case '/pilot/v2/software/settings':
+          expect(bearer, 'renewed-access');
+          return {
+            'permissions': ['approve']
+          };
+        default:
+          fail('Unexpected path: ${uri.path}');
+      }
+    });
+    await domain.signIn('operator', 'domain password', '123456');
+    expect(domain.canReadDirectory, isTrue);
+    expect(domain.canManageSoftware, isTrue);
+    expect(domain.canApprovePackages, isFalse);
+    await domain.api('/v2/software/settings');
+    expect(domain.canReadDirectory, isFalse);
+    expect(domain.canManageSoftware, isFalse);
+    expect(domain.canApprovePackages, isTrue);
+    expect(domain.canReadAudit, isTrue);
+    expect(domain.hasAdMfa, isTrue);
   });
 
   test('AD authenticator setup grants a session only after confirmation',

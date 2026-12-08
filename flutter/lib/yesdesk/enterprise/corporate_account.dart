@@ -5,6 +5,7 @@ import '../date_time.dart';
 import '../theme.dart';
 
 import 'corporate_session.dart';
+import 'software_workspace.dart';
 
 class CorporateAccount extends StatefulWidget {
   const CorporateAccount({super.key, this.session});
@@ -216,7 +217,6 @@ class _CorporateAccountState extends State<CorporateAccount> {
               Text('${profile['display_name']}',
                   style: Theme.of(context).textTheme.titleMedium),
               Text('${profile['login'] ?? profile['username']}'),
-              Text(t('Administrator', 'Администратор')),
               Text('${t('Session expires', 'Сеанс действителен до')} '
                   '${formatYesDeskTime(profile['session_expires_at'] ?? profile['expires_at'], seconds: true)}'),
               if (session.persistenceFailed)
@@ -278,13 +278,51 @@ class WorkspaceAccount extends StatelessWidget {
                 icon: const Icon(Icons.login),
                 label: Text(t('Sign in to IT', 'Войти в IT')));
           }
-          final role = t('Administrator', 'Администратор');
           return PopupMenuButton<String>(
             tooltip: t('Account menu', 'Меню аккаунта'),
             onSelected: (action) async {
               if (action == 'audit') {
                 showDialog<void>(
-                    context: context, builder: (_) => _CorporateAudit(ru: ru));
+                    context: context,
+                    builder: (dialog) => ListenableBuilder(
+                          listenable: corporateSession,
+                          builder: (_, __) => corporateSession.canReadAudit
+                              ? _CorporateAudit(ru: ru)
+                              : AlertDialog(
+                                  content: Text(t('Audit log unavailable.',
+                                      'Журнал аудита недоступен.')),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () => Navigator.pop(dialog),
+                                      child: Text(t('Close', 'Закрыть')),
+                                    ),
+                                  ],
+                                ),
+                        ));
+              } else if (action == 'software') {
+                showDialog<void>(
+                  context: context,
+                  builder: (dialog) => Dialog.fullscreen(
+                    child: ListenableBuilder(
+                      listenable: corporateSession,
+                      builder: (_, __) => corporateSession.canUseSoftware
+                          ? SoftwareWorkspace(
+                              key: ValueKey(
+                                  corporateSession.softwarePermissions),
+                              api: corporateSession.api,
+                              session: corporateSession,
+                              text: t,
+                              close: () => Navigator.pop(dialog),
+                            )
+                          : Center(
+                              child: TextButton(
+                                onPressed: () => Navigator.pop(dialog),
+                                child: Text(t('Close', 'Закрыть')),
+                              ),
+                            ),
+                    ),
+                  ),
+                );
               } else if (action == 'signout') {
                 try {
                   await corporateSession.signOut();
@@ -306,14 +344,20 @@ class WorkspaceAccount extends StatelessWidget {
                   child: Text(t('Account settings', 'Настройки аккаунта'))),
               PopupMenuItem(
                   value: 'signout', child: Text(t('Sign out', 'Выйти'))),
-              PopupMenuItem(
-                  value: 'audit', child: Text(t('Audit log', 'Журнал аудита'))),
+              if (corporateSession.canUseSoftware)
+                PopupMenuItem(
+                    value: 'software',
+                    child: Text(t('Software deployment', 'Развёртывание ПО'))),
+              if (corporateSession.canReadAudit)
+                PopupMenuItem(
+                    value: 'audit',
+                    child: Text(t('Audit log', 'Журнал аудита'))),
             ],
             child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 210),
                 child: Padding(
                     padding: const EdgeInsets.all(8),
-                    child: Text('${profile['display_name']} · $role',
+                    child: Text('${profile['display_name']}',
                         maxLines: 1, overflow: TextOverflow.ellipsis))),
           );
         });

@@ -79,9 +79,21 @@ class CorporateSession extends ChangeNotifier {
   }
 
   String get _vaultKey => 'Session ${_base!}';
-  bool get isAdmin => profile?['role'] == 'admin';
+  bool hasPermission(String permission) {
+    final current = profile;
+    final permissions = current?['permissions'];
+    if (permissions is List) return permissions.contains(permission);
+    return permission == 'workstations' && current?['role'] == 'admin';
+  }
+
+  bool get isAdmin => hasPermission('workstations');
   bool get canReadDirectory => isAdmin;
-  bool get hasAdMfa => isAdmin && profile?['ad_mfa'] == true;
+  bool get hasAdMfa => profile?['ad_mfa'] == true;
+  bool get canReadAudit => hasPermission('audit');
+  bool get canManageSoftware => hasPermission('deployment');
+  bool get canApprovePackages => hasPermission('package_approval');
+  bool get canUseSoftware => canManageSoftware || canApprovePackages;
+  Object get softwarePermissions => (canManageSoftware, canApprovePackages);
 
   String? get _validAccess {
     if (_accessExpiry?.isAfter(DateTime.now()) != true) return null;
@@ -167,18 +179,18 @@ class CorporateSession extends ChangeNotifier {
 
   void _applySession(Map<String, dynamic> result) {
     final profile = result['profile'] as Map<String, dynamic>;
-    if (!_isCorporateAdmin(profile)) throw const CorporateApiError(401);
+    if (!_isManagedSession(profile)) throw const CorporateApiError(401);
     _token = result['token'] as String;
     _setProfile(profile);
   }
 
-  bool _isCorporateAdmin(Map<String, dynamic> profile) =>
-      profile['role'] == 'admin' &&
+  bool _isManagedSession(Map<String, dynamic> profile) =>
       profile['ad_mfa'] == true &&
-      profile['managed_ad'] == true;
+      profile['managed_ad'] == true &&
+      (profile['permissions'] is List || profile['role'] == 'admin');
 
   void _setProfile(Map<String, dynamic> profile) {
-    if (!_isCorporateAdmin(profile)) throw const CorporateApiError(401);
+    if (!_isManagedSession(profile)) throw const CorporateApiError(401);
     final accessExpiry = _deadline(profile['expires_at'] as int);
     final sessionExpiry = _deadline(
         (profile['session_expires_at'] ?? profile['expires_at']) as int);
@@ -198,6 +210,16 @@ class CorporateSession extends ChangeNotifier {
         unawaited(_renew());
       }
     });
+    final permissions = profile['permissions'];
+    final previous = _profile?['permissions'];
+    if (permissions is List) {
+      profile = {
+        ...profile,
+        'permissions': previous is List && listEquals(previous, permissions)
+            ? previous
+            : List.unmodifiable(permissions),
+      };
+    }
     if (!mapEquals(_profile, profile)) {
       _profile = Map.unmodifiable(profile);
       notifyListeners();
@@ -230,9 +252,12 @@ class CorporateSession extends ChangeNotifier {
             as Map<String, dynamic>;
         if (generation == _generation && token == _token) _setProfile(profile);
       } on CorporateApiError catch (error) {
-        if (error.statusCode != 401 ||
-            generation != _generation ||
-            token != _token) return;
+        if (generation != _generation || token != _token) return;
+        if (error.statusCode == 503) {
+          _hideProfile();
+          return;
+        }
+        if (error.statusCode != 401) return;
         if (_refreshToken == null) {
           _endSession();
         } else {
@@ -258,8 +283,12 @@ class CorporateSession extends ChangeNotifier {
               as Map<String, dynamic>;
       if (generation == _generation) _applySession(result);
     } on CorporateApiError catch (error) {
-      if ((error.statusCode == 401 || error.statusCode == 404) &&
-          generation == _generation) _endSession();
+      if (generation != _generation) return;
+      if (error.statusCode == 401 || error.statusCode == 404) {
+        _endSession();
+      } else if (error.statusCode == 503) {
+        _hideProfile();
+      }
     } catch (_) {
       // A temporarily unreachable API must not erase the saved refresh token.
     } finally {

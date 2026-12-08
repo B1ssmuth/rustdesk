@@ -85,22 +85,25 @@ class SoftwareCatalogTests(unittest.TestCase):
         uploader = f"up-{first.hex}"
         approver = f"ap-{second.hex}"
         roles = {uploader: "S-1-5-21-99-42-9-15", approver: "S-1-5-21-99-42-9-16"}
-        with psycopg.connect(database_url(), row_factory=dict_row) as db:
+        memberships = {
+            roles[uploader]: {"deployment", "package_approval"},
+            roles[approver]: {"package_approval"},
+        }
+        authorization = patch("managed_ad.operator_roles", side_effect=memberships.__getitem__)
+        with authorization, psycopg.connect(database_url(), row_factory=dict_row) as db:
             headers = {}
             for username, sid in roles.items():
                 db.execute("INSERT INTO local_accounts(username,display_name,role,password_hash) "
                            "VALUES (%s,%s,'admin','fixture')", (username, username))
                 db.execute("INSERT INTO local_ad_identities(username,sid,login) VALUES (%s,%s,%s)",
                            (username, sid, username))
+                db.execute("INSERT INTO managed_ad_accounts VALUES (%s)", (username,))
                 token = start_local_session(db, username, renewable=False, ad_sid=sid)["token"]
                 headers[username] = {"Authorization": f"Bearer {token}"}
         self.addCleanup(self.cleanup_rows, category, product, [uploader, approver])
         with TemporaryDirectory() as temporary, TestClient(create_app(None, None, None, {}, enrolled_agents=True)) as client, \
-                patch.dict(os.environ, {"YESDESK_SOFTWARE_STORAGE": temporary,
-                                        "YESDESK_SOFTWARE_UNC": r"\\files.example.test\packages",
-                                        "YESDESK_SOFTWARE_UPLOAD_SIDS": roles[uploader],
-                                        "YESDESK_SOFTWARE_APPROVE_SIDS": ",".join(roles.values()),
-                                        "YESDESK_SOFTWARE_DEPLOY_SIDS": roles[approver]}):
+                authorization, patch.dict(os.environ, {"YESDESK_SOFTWARE_STORAGE": temporary,
+                                                       "YESDESK_SOFTWARE_UNC": r"\\files.example.test\packages"}):
             root = Path(temporary)
             (root / "private").mkdir()
             (root / "published").mkdir()
@@ -111,14 +114,32 @@ class SoftwareCatalogTests(unittest.TestCase):
                                         json={"category_id": str(category), "name": "Fixture"}).status_code, 200)
             path = f"/v2/software/products/{product}/packages"
             upload = {**up, "Content-Type": "application/octet-stream"}
-            with patch("software_deployment.inspect_package", return_value=(first, second, "Fixture", "Fixture Publisher", True)):
-                params = {"filename": "sample.msi", "version": "2.4.0", "architecture": "x64"}
+            params = {"filename": "sample.msi", "version": "2.4.0", "architecture": "x64"}
+            metadata = (first, second, "Fixture", "Fixture Publisher", True)
+
+            def revoke_while_uploading(*_):
+                memberships[roles[uploader]].remove("deployment")
+                return metadata
+
+            with patch("software_deployment.inspect_package", side_effect=revoke_while_uploading):
+                self.assertEqual(client.post(path, headers=upload, params=params, content=b"test-msi").status_code, 403)
+                self.assertEqual(list((root / "private").iterdir()), [])
+            memberships[roles[uploader]].add("deployment")
+            with patch("software_deployment.inspect_package", return_value=metadata):
                 response = client.post(path, headers=upload, params=params, content=b"test-msi")
                 self.assertEqual(response.status_code, 201, response.text)
                 self.assertEqual(client.post(path, headers=upload, params=params, content=b"test-msi").status_code, 409)
             package = response.json()
             approval = f"/v2/software/packages/{package['id']}/approve"
             self.assertEqual(client.post(approval, headers=up).status_code, 409)
+            self.assertEqual(client.get("/v2/workspace", headers=ap).status_code, 403)
+            self.assertEqual(client.get("/v2/software/jobs", headers=ap).status_code, 403)
+            self.assertEqual(client.get("/v2/software/settings", headers=ap).json()["permissions"], ["approve"])
+            memberships[roles[approver]] = {"audit"}
+            self.assertEqual(client.post(approval, headers=ap).status_code, 403)
+            self.assertEqual(client.get("/v2/audit", headers=ap).status_code, 200)
+            memberships[roles[approver]] = {"package_approval"}
+            self.assertEqual(client.get("/v2/audit", headers=ap).status_code, 403)
             with patch("software_deployment.verify_signature"):
                 approved = client.post(approval, headers=ap)
             self.assertEqual(approved.status_code, 200, approved.text)
@@ -127,6 +148,9 @@ class SoftwareCatalogTests(unittest.TestCase):
             catalog = client.get("/v2/software/catalog", headers=up, params={"category": str(category)}).json()
             self.assertEqual(catalog["packages"][0]["msi_upgrade_code"], str(second))
             self.assertIsNotNone(catalog["packages"][0]["approved_at"])
+            memberships[roles[uploader]] = {"package_approval"}
+            self.assertEqual(client.post(path, headers=upload, params=params, content=b"test-msi").status_code, 403)
+            memberships[roles[approver]].add("deployment")
             self.verify_assignment(client, ap, package["id"], approved.json()["unc"], first)
 
     def verify_assignment(self, client, headers, package_id, unc, product_code):

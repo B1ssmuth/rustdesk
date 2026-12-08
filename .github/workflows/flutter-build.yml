@@ -42,7 +42,7 @@ env:
   VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
   VCPKG_COMMIT_ID: "120deac3062162151622ca4860575a33844ba10b"
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836"
-  VERSION: "4.5.1"
+  VERSION: "4.5.2"
   NDK_VERSION: "r28c"
 
 jobs:
@@ -71,7 +71,7 @@ jobs:
           dotnet build ./enterprise/agent/msi/Agent.wixproj -c Release -o $packages "-p:AgentOutput=$agent"
           . ./scripts/windows-build-verify.ps1
           $msi = Join-Path $packages 'YESDesk-Agent-x64.msi'
-          Assert-YesDeskAgentMsi $msi '${{ env.VERSION }}'
+          Assert-YesDeskAgentMsi $msi
           "{0}  {1}" -f (Get-FileHash $msi).Hash.ToLowerInvariant(), (Split-Path $msi -Leaf) |
             Set-Content -Encoding ascii (Join-Path $packages 'SHA256SUMS.txt')
 

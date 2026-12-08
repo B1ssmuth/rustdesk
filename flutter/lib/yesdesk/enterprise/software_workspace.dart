@@ -33,7 +33,12 @@ class SoftwareWorkspace extends StatefulWidget {
 }
 
 class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
-  late int _tab = widget.initialTab;
+  late final _tabs = [
+    0,
+    1,
+    if (widget.session.canManageSoftware) ...[2, 3, 4, 5]
+  ];
+  late int _tab = _tabs.contains(widget.initialTab) ? widget.initialTab : 0;
   List<String> _permissions = [];
   List<Map> _scopes = [];
   List<Map> _categories = [];
@@ -95,7 +100,9 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
   Future<void> _fetch() async {
     if (_settings == null || _tab == 5) {
       final settings = await widget.api('/v2/software/settings') as Map;
-      final scopes = await widget.api('/v2/software/scopes') as List;
+      final scopes = widget.session.canManageSoftware
+          ? await widget.api('/v2/software/scopes') as List
+          : const <Map>[];
       if (!mounted) return;
       setState(() {
         _settings = settings;
@@ -935,14 +942,14 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
 
   @override
   Widget build(BuildContext context) => DefaultTabController(
-        initialIndex: widget.initialTab,
-        length: 6,
+        initialIndex: _tabs.indexOf(_tab),
+        length: _tabs.length,
         child: Column(children: [
           Row(children: [
             IconButton(
                 onPressed: widget.close,
                 icon: const Icon(Icons.arrow_back),
-                tooltip: t('Back to directory', 'Назад в каталог AD')),
+                tooltip: t('Close', 'Закрыть')),
             Expanded(
                 child: Text(t('Software deployment', 'Развёртывание ПО'),
                     style: Theme.of(context).textTheme.titleLarge)),
@@ -955,7 +962,8 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
               ignoring: _busy,
               child: TabBar(
                 isScrollable: true,
-                onTap: (value) async {
+                onTap: (index) async {
+                  final value = _tabs[index];
                   if (_tab == value) return;
                   setState(() {
                     _tab = value;
@@ -967,15 +975,16 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
                   if (!_busy) await _reload();
                 },
                 tabs: [
-                  for (final label in [
-                    t('Catalog', 'Каталог'),
-                    t('Packages', 'Пакеты'),
-                    t('Deployments', 'Развёртывания'),
-                    t('Updates', 'Обновления'),
-                    t('History', 'История'),
-                    t('Settings', 'Настройки'),
-                  ])
-                    Tab(text: label),
+                  for (final tab in _tabs)
+                    Tab(
+                        text: switch (tab) {
+                      0 => t('Catalog', 'Каталог'),
+                      1 => t('Packages', 'Пакеты'),
+                      2 => t('Deployments', 'Развёртывания'),
+                      3 => t('Updates', 'Обновления'),
+                      4 => t('History', 'История'),
+                      _ => t('Settings', 'Настройки'),
+                    }),
                 ],
               )),
           if (_busy) const LinearProgressIndicator(),

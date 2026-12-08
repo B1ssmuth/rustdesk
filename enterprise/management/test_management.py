@@ -57,7 +57,7 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn("/v2/devices/{device_id}/session-grants", contract)
 
 
-    def test_windows_event_permissions_use_distinct_security_allowlist(self):
+    def test_windows_event_permissions_distinguish_security_and_terminal(self):
         app = create_app(None, None, None, {})
         db = Mock()
         device_id = uuid4()
@@ -68,11 +68,9 @@ class ContractTests(unittest.TestCase):
         app.dependency_overrides[get_db] = lambda: db
         path = f"/v2/workspace/ad/{ad_id}/windows/events_"
         headers = {"Authorization": "Bearer fixture"}
-        with TestClient(app) as client, patch.dict(os.environ, {
-            "YESDESK_WINDOWS_ADMIN_SIDS": ADMIN, "YESDESK_WINDOWS_SECURITY_SIDS": "",
-        }), patch("local_auth.current_local", return_value={
+        with TestClient(app) as client, patch("local_auth.current_local", return_value={
             "username": "operator", "login": "operator@example.test",
-            "role": "admin", "ad_mfa": True,
+            "role": "admin", "ad_mfa": True, "managed_ad": True, "permissions": ["workstations"],
         }) as identity:
             allowed = client.post(path + "system", headers=headers)
             self.assertEqual(allowed.json(), {"host": "workstation.example.test", "sid": ADMIN})
@@ -81,8 +79,8 @@ class ContractTests(unittest.TestCase):
             db.commit.assert_called()
             self.assertEqual(db.execute.call_args.args[1],
                              ("windows_events_security", str(device_id), "denied", "operator"))
-            with patch.dict(os.environ, {"YESDESK_WINDOWS_SECURITY_SIDS": ADMIN}):
-                self.assertEqual(client.post(path + "security", headers=headers).status_code, 200)
+            identity.return_value["permissions"].append("windows_security")
+            self.assertEqual(client.post(path + "security", headers=headers).status_code, 200)
             process = f"/v2/workspace/ad/{ad_id}/windows/process_stop"
             self.assertEqual(client.post(process, headers=headers).status_code, 422)
             self.assertEqual(client.post(process, headers=headers, params={"pid": 42}).status_code, 200)
@@ -102,15 +100,14 @@ class ContractTests(unittest.TestCase):
                 self.assertEqual(db.execute.call_args.args[1], ("windows_service_mode", str(device_id),
                                  "authorized:service=ExampleAgent:mode=Manual", "operator"))
             terminal = f"/v2/workspace/ad/{ad_id}/windows/terminal_cmd"
-            with patch.dict(os.environ, {"YESDESK_WINDOWS_TERMINAL_SIDS": ""}):
-                self.assertEqual(client.post(terminal, headers=headers).status_code, 403)
-            with patch.dict(os.environ, {"YESDESK_WINDOWS_TERMINAL_SIDS": ADMIN}):
-                result = client.post(terminal, headers=headers)
-                self.assertEqual(result.status_code, 200)
-                self.assertEqual(result.json()["login"], "operator@example.test")
+            self.assertEqual(client.post(terminal, headers=headers).status_code, 403)
+            identity.return_value["permissions"].append("windows_terminal")
+            result = client.post(terminal, headers=headers)
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()["login"], "operator@example.test")
             identity.return_value["ad_mfa"] = False
             self.assertEqual(client.post(path + "system", headers=headers).status_code, 403)
-            identity.return_value.update(role="support", ad_mfa=True)
+            identity.return_value.update(role="user", ad_mfa=True, permissions=["audit"])
             self.assertEqual(client.post(path + "system", headers=headers).status_code, 403)
 
 
@@ -126,8 +123,9 @@ class ContractTests(unittest.TestCase):
         path = "/v2/workspace/windows/deployment-plan?provider=ksc"
         headers = {"Authorization": "Bearer fixture"}
         with TestClient(app) as client, patch("local_auth.current_local", return_value={
-            "username": "operator", "role": "admin", "ad_mfa": True,
-        }), patch.dict(os.environ, {"YESDESK_WINDOWS_DEPLOYMENT_SIDS": ADMIN}):
+            "username": "operator", "role": "user", "ad_mfa": True, "managed_ad": True,
+            "permissions": ["deployment"],
+        }) as identity:
             result = client.post(path, headers=headers,
                                  json={"computers": [str(first), str(second), str(first)]})
             self.assertEqual(result.status_code, 200, result.text)
@@ -140,9 +138,9 @@ class ContractTests(unittest.TestCase):
             db.execute.return_value.fetchall.return_value = [rows[0], rows[0]]
             self.assertEqual(client.post(path, headers=headers,
                              json={"computers": [str(first), str(second)]}).status_code, 409)
-            with patch.dict(os.environ, {"YESDESK_WINDOWS_DEPLOYMENT_SIDS": ""}):
-                self.assertEqual(client.post(path, headers=headers,
-                                 json={"computers": [str(first)]}).status_code, 403)
+            identity.return_value["permissions"] = ["workstations"]
+            self.assertEqual(client.post(path, headers=headers,
+                             json={"computers": [str(first)]}).status_code, 403)
 
 
 @unittest.skipUnless(os.environ.get("YESDESK_INTEGRATION") == "1",
@@ -857,12 +855,16 @@ class PostgresTests(unittest.TestCase):
         ad_id, additional, duplicate = uuid4(), uuid4(), uuid4()
         username = "win-operator"
         sid = "S-1-5-21-12-13-14-999"
-        with psycopg.connect(database_url(), row_factory=dict_row) as db:
+        permissions = {"workstations", "deployment"}
+        with patch("managed_ad.operator_roles", return_value=permissions), psycopg.connect(
+            database_url(), row_factory=dict_row,
+        ) as db:
             db.execute("DELETE FROM local_accounts WHERE username=%s", (username,))
             db.execute("INSERT INTO local_accounts(username,display_name,role,password_hash) "
                        "VALUES (%s,'Windows Operator','admin','fixture')", (username,))
             db.execute("INSERT INTO local_ad_identities(username,sid,login) VALUES (%s,%s,%s)",
                        (username, sid, username))
+            db.execute("INSERT INTO managed_ad_accounts VALUES (%s)", (username,))
             token = start_local_session(db, username, renewable=False, ad_sid=sid)["token"]
             with db.cursor() as cursor:
                 cursor.executemany(
@@ -880,14 +882,14 @@ class PostgresTests(unittest.TestCase):
         authorization = f"/v2/workspace/ad/{ad_id}/windows/events_system"
         deployment = "/v2/workspace/windows/deployment-plan?provider=gpo"
         selection = {"computers": [str(ad_id), str(additional)]}
-        with patch.dict(os.environ, {"YESDESK_WINDOWS_ADMIN_SIDS": sid,
-                                     "YESDESK_WINDOWS_DEPLOYMENT_SIDS": sid}):
+        with patch("managed_ad.operator_roles", return_value=permissions):
             self.assertEqual(client.post(authorization, headers=headers).json(),
                              {"host": "workstation.example.test", "sid": sid})
             status = f"/v2/workspace/ad/{ad_id}/windows/deployment_status"
             self.assertEqual(client.post(status, headers=headers).status_code, 200)
-            with patch.dict(os.environ, {"YESDESK_WINDOWS_DEPLOYMENT_SIDS": ""}):
-                self.assertEqual(client.post(status, headers=headers).status_code, 403)
+            permissions.remove("deployment")
+            self.assertEqual(client.post(status, headers=headers).status_code, 403)
+            permissions.add("deployment")
             stop = f"/v2/workspace/ad/{ad_id}/windows/process_stop?pid=42"
             allowed = client.post(stop, headers=headers)
             self.assertEqual(allowed.status_code, 200, allowed.text)

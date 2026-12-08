@@ -165,7 +165,19 @@ def write_audit(db, username, action, target, outcome, *, receipt=False):
         return cursor.fetchone()["id"]
 
 
-def current_local(db, token, *, check_ad=True):
+def ad_permissions(sid):
+    try:
+        return managed_ad.operator_roles(sid)
+    except managed_ad.DirectoryUnavailable as error:
+        raise HTTPException(503, "Directory authorization unavailable") from error
+
+
+def has_ad_permission(user, permission):
+    return (user.get("managed_ad") and user.get("ad_mfa")
+            and permission in user.get("permissions", ()))
+
+
+def current_local(db, token):
     access = ACCESS_TOKEN.fullmatch(token)
     legacy = token.startswith("ls_") and len(token) == 46
     if not access and not legacy:
@@ -190,20 +202,18 @@ def current_local(db, token, *, check_ad=True):
         raise HTTPException(401, "Invalid session")
     directory_sid = user.pop("directory_sid")
     managed = user.pop("managed")
-    if managed_ad.ad_only() and not (managed and directory_sid and user["login"] and user["role"] == "admin"):
+    if managed_ad.ad_only() and not (managed and directory_sid and user["login"]):
         raise HTTPException(401, "Active Directory sign-in required")
     if managed:
         if not user["ad_mfa"]:
             raise HTTPException(401, "Invalid session")
-        if check_ad:
-            try:
-                allowed = managed_ad.operator_allowed(directory_sid)
-            except managed_ad.DirectoryUnavailable as error:
-                raise HTTPException(503, "Directory authorization unavailable") from error
-            if not allowed:
-                revoke_managed_sessions(db, user["username"])
-                raise HTTPException(401, "Invalid session")
+        permissions = ad_permissions(directory_sid)
+        if not permissions:
+            revoke_managed_sessions(db, user["username"])
+            raise HTTPException(401, "Invalid session")
         user["managed_ad"] = True
+        user["permissions"] = sorted(permissions)
+        user["role"] = "admin" if "workstations" in permissions else "user"
     if legacy:
         del user["session_expires_at"]
     if not user["ad_mfa"]:
@@ -220,11 +230,11 @@ def local_session_hash(access_token):
 def revoke_managed_sessions(db, username):
     deleted = db.execute("DELETE FROM local_sessions WHERE username=%s", (username,)).rowcount
     if deleted:
-        write_audit(db, username, "ad_session_revoked", username, "directory_authorization_unavailable")
+        write_audit(db, username, "ad_session_revoked", username, "directory_entitlement_revoked")
     db.commit()
 
 
-def issue_access(db, username, refresh_token, *, check_ad=True):
+def issue_access(db, username, refresh_token):
     session_hash = token_hash(refresh_token)
     anchor = db.execute(
         """SELECT expires_at, floor(extract(epoch FROM clock_timestamp()))::bigint AS now
@@ -247,7 +257,7 @@ def issue_access(db, username, refresh_token, *, check_ad=True):
            ON CONFLICT (token_hash) DO NOTHING""",
         (token_hash(access_token), username, min(expires, anchor["expires_at"])),
     )
-    return {"token": access_token, "profile": current_local(db, access_token, check_ad=check_ad)}
+    return {"token": access_token, "profile": current_local(db, access_token)}
 
 
 def start_local_session(db, username, renewable, ad_sid=None):
@@ -268,7 +278,7 @@ def start_local_session(db, username, renewable, ad_sid=None):
         db.execute("INSERT INTO local_ad_mfa_sessions VALUES (%s,%s)", (token_hash(token), ad_sid))
     write_audit(db, username, "login", username, "ad_mfa" if ad_sid else "allowed")
     if renewable:
-        return {**issue_access(db, username, token, check_ad=not bool(ad_sid)), "refresh_token": token}
+        return {**issue_access(db, username, token), "refresh_token": token}
     return {"token": token, "profile": current_local(db, token)}
 
 
@@ -297,8 +307,13 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
     def account(db: Db, cred: Cred):
         return current_local(db, cred.credentials)
 
-    require_software = software_deployment.install_routes(app, Db, account, write_audit)
+    require_software = software_deployment.install_routes(app, Db, Cred, account, write_audit)
     software_gpo.install_routes(app, Db, Annotated[dict, Depends(account)], require_software, write_audit)
+
+    def auditor(user: Annotated[dict, Depends(account)]):
+        if not has_ad_permission(user, "audit") and (user.get("managed_ad") or user["role"] != "admin"):
+            raise HTTPException(403, "Audit permission required")
+        return user
 
     def admin(user: Annotated[dict, Depends(account)]):
         if user["role"] != "admin":
@@ -389,7 +404,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                 username = "ad-" + token_hash(sid)[:48]
                 row = db.execute(
                     """INSERT INTO local_accounts(username,display_name,role,password_hash,totp_secret,totp_step)
-                       VALUES (%s,%s,'admin',%s,%s,%s) ON CONFLICT DO NOTHING RETURNING username""",
+                       VALUES (%s,%s,'user',%s,%s,%s) ON CONFLICT DO NOTHING RETURNING username""",
                     (username, display_name, DUMMY_HASH, key().encrypt(secret), step),
                 ).fetchone()
                 if not row:
@@ -405,7 +420,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
             confirmed = False
         db.execute("UPDATE local_ad_identities SET login=%s WHERE username=%s", (login, username))
         db.execute(
-            "UPDATE local_accounts SET display_name=%s,role='admin',enabled=true WHERE username=%s",
+            "UPDATE local_accounts SET display_name=%s,role='user',enabled=true WHERE username=%s",
             (display_name, username),
         )
         if confirmed:
@@ -462,7 +477,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                WHERE a.enabled AND a.username=(
                    SELECT username FROM local_sessions
                    WHERE token_hash=%s AND expires_at > clock_timestamp()
-               ) FOR SHARE""", (token_hash(token),),
+               ) FOR UPDATE""", (token_hash(token),),
         ).fetchone()
         if not account:
             raise HTTPException(401, "Invalid session")
@@ -607,7 +622,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         return {"id": device_id}
 
     @app.get("/v2/audit")
-    def audit_history(db: Db, user: Annotated[dict, Depends(admin)],
+    def audit_history(db: Db, user: Annotated[dict, Depends(auditor)],
                       offset: Annotated[int, Query(ge=0)] = 0):
         return db.execute(
             """SELECT actor,actor_display_name,action,target,outcome,recorded_at
@@ -786,11 +801,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
     def windows_deployment_plan(db: Db, user: Annotated[dict, Depends(account)],
                                 selection: WindowsDeploymentSelection,
                                 provider: Literal["gpo", "ksc"]):
-        sid = db.execute("SELECT sid FROM local_ad_identities WHERE username=%s",
-                         (user["username"],)).fetchone()
-        approved = {entry.strip() for entry in
-                    os.environ.get("YESDESK_WINDOWS_DEPLOYMENT_SIDS", "").split(",")}
-        if user["role"] != "admin" or not user.get("ad_mfa") or not sid or sid["sid"] not in approved:
+        if not has_ad_permission(user, "deployment"):
             raise HTTPException(403, "Deployment planning permission required")
         identifiers = list(dict.fromkeys(selection.computers))
         rows = db.execute(
@@ -852,16 +863,11 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         target = (row["device_id"] or computer_id) if row else computer_id
         sid = row["sid"] if row else None
 
-        def listed(variable):
-            return sid in {entry.strip() for entry in os.environ.get(variable, "").split(",")}
-
-        permission = ("YESDESK_WINDOWS_DEPLOYMENT_SIDS" if operation == "deployment_status"
-                      else "YESDESK_WINDOWS_ADMIN_SIDS")
-        if (user["role"] != "admin" or not user.get("ad_mfa") or not sid
-                or not listed(permission)
+        permission = "deployment" if operation == "deployment_status" else "workstations"
+        if (not sid or not has_ad_permission(user, permission)
                 or (service_change and service.lower() not in service_names)
-                or (operation.startswith("terminal_") and not listed("YESDESK_WINDOWS_TERMINAL_SIDS"))
-                or (operation == "events_security" and not listed("YESDESK_WINDOWS_SECURITY_SIDS"))):
+                or (operation.startswith("terminal_") and not has_ad_permission(user, "windows_terminal"))
+                or (operation == "events_security" and not has_ad_permission(user, "windows_security"))):
             write_audit(db, user["username"], f"windows_{operation}", target, f"denied{detail}")
             db.commit()
             raise HTTPException(403, "Windows administration permission required")
@@ -881,8 +887,8 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
     @app.post("/v2/workspace/windows/audit/{receipt}")
     def record_windows_result(receipt: int, result: Literal["completed", "unconfirmed"],
                               db: Db, user: Annotated[dict, Depends(account)]):
-        if not user.get("ad_mfa"):
-            raise HTTPException(403, "AD MFA session required")
+        if not has_ad_permission(user, "workstations"):
+            raise HTTPException(403, "Windows administration permission required")
         if not 0 < receipt < 2**63:
             raise HTTPException(404, "Windows request unavailable")
         original = db.execute(
@@ -929,7 +935,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         return row
 
     @app.get("/v2/devices/{device_id}/audit")
-    def device_audit(device_id: UUID, db: Db, user: Annotated[dict, Depends(admin)],
+    def device_audit(device_id: UUID, db: Db, user: Annotated[dict, Depends(auditor)],
                      offset: Annotated[int, Query(ge=0)] = 0):
         return db.execute(
             """SELECT actor, actor_display_name, action, outcome, recorded_at
@@ -1141,10 +1147,10 @@ def cli():
             matches = db.execute(
                 """SELECT i.username,i.sid FROM local_ad_identities i
                    JOIN managed_ad_accounts m USING(username) JOIN local_accounts a USING(username)
-                   WHERE i.login=%s AND a.enabled AND a.role='admin'""", (args.username,),
+                   WHERE i.login=%s AND a.enabled""", (args.username,),
             ).fetchall()
-            if len(matches) != 1 or not managed_ad.operator_allowed(matches[0]["sid"]):
-                parser.error("An unambiguous enabled administrator in Active Directory is required")
+            if len(matches) != 1 or not managed_ad.operator_roles(matches[0]["sid"]):
+                parser.error("An unambiguous enabled operator in Active Directory is required")
             username = matches[0]["username"]
             db.execute("UPDATE local_accounts SET totp_secret=NULL,totp_step=-1,"
                        "mfa_reset_requested_at=clock_timestamp() WHERE username=%s", (username,))
@@ -1154,13 +1160,26 @@ def cli():
     if args.operation in ("grant-device", "revoke-device"):
         if not args.device_id:
             parser.error("--device-id is required")
-        with psycopg.connect(database_url()) as db:
+        with psycopg.connect(database_url(), row_factory=dict_row) as db:
             db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
             if args.operation == "grant-device":
+                operator = db.execute(
+                    """SELECT a.role, i.sid, m.username IS NOT NULL AS managed
+                       FROM local_accounts a LEFT JOIN local_ad_identities i USING(username)
+                       LEFT JOIN managed_ad_accounts m USING(username)
+                       WHERE a.username=%s AND a.enabled FOR SHARE OF a""", (args.username,),
+                ).fetchone()
+                if not operator:
+                    parser.error("Enabled operator and registered device required")
+                if operator["managed"]:
+                    if "workstations" not in managed_ad.operator_roles(operator["sid"]):
+                        parser.error("Workstation administration permission required")
+                elif managed_ad.ad_only() or operator["role"] not in ("admin", "support"):
+                    parser.error("Enabled operator and registered device required")
                 row = db.execute(
                     """INSERT INTO local_device_grants
                        SELECT a.username,d.id FROM local_accounts a CROSS JOIN devices d
-                       WHERE a.username=%s AND a.enabled AND a.role IN ('admin','support')
+                       WHERE a.username=%s AND a.enabled
                          AND d.id=%s AND d.enabled
                        ON CONFLICT (username,device_id) DO UPDATE SET device_id=excluded.device_id
                        RETURNING device_id""", (args.username, args.device_id),

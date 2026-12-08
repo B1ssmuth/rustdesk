@@ -21,11 +21,6 @@ MAX_PACKAGE = 512 * 1024 * 1024
 CFB_MAGIC = bytes.fromhex("d0cf11e0a1b11ae1")
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 Architecture = Literal["x86", "x64", "arm64"]
-ROLE_ENV = {
-    "upload": "YESDESK_SOFTWARE_UPLOAD_SIDS",
-    "approve": "YESDESK_SOFTWARE_APPROVE_SIDS",
-    "deploy": "YESDESK_SOFTWARE_DEPLOY_SIDS",
-}
 UNC = re.compile(r"\\\\[a-zA-Z0-9.-]+\\[a-zA-Z0-9_.-]+(?:\\[a-zA-Z0-9_.-]+)*")
 
 
@@ -43,15 +38,19 @@ class Product(BaseModel):
 
 
 def rights(db, user):
-    if user["role"] != "admin" or not user.get("ad_mfa"):
+    if not user.get("managed_ad") or not user.get("ad_mfa"):
+        return None, []
+    permissions = user["permissions"]
+    roles = []
+    if "deployment" in permissions:
+        roles.extend(("upload", "deploy"))
+    if "package_approval" in permissions:
+        roles.append("approve")
+    if not roles:
         return None, []
     row = db.execute("SELECT sid FROM local_ad_identities WHERE username=%s",
                      (user["username"],)).fetchone()
-    if not row:
-        return None, []
-    sid = row["sid"]
-    return sid, [role for role, variable in ROLE_ENV.items()
-                 if sid in {entry.strip() for entry in os.environ.get(variable, "").split(",")}]
+    return (row["sid"], roles) if row else (None, [])
 
 
 def storage():
@@ -154,7 +153,7 @@ def verify_signature(path):
     command(["osslsigncode", "verify", "-CAfile", ca, "-TSA-CAfile", ca, "-in", str(path)])
 
 
-def install_routes(app, Db, account, audit):
+def install_routes(app, Db, Cred, account, audit):
     User = Annotated[dict, Depends(account)]
 
     def require(db, user, role=None):
@@ -245,12 +244,12 @@ def install_routes(app, Db, account, audit):
         return {"id": product}
 
     @app.post(PREFIX + "/products/{product}/packages", status_code=201)
-    async def upload_package(product: UUID, request: Request, db: Db, user: User,
+    async def upload_package(product: UUID, request: Request, db: Db, user: User, cred: Cred,
                              filename: Annotated[str, Query(min_length=5, max_length=255)],
                              version: Annotated[str, Query(pattern=r"^[0-9A-Za-z][0-9A-Za-z.+_-]{0,62}$")],
                              architecture: Architecture,
                              supported_os: Annotated[str, Query(max_length=256)] = ""):
-        sid, _ = await run_in_threadpool(require, db, user, "upload")
+        await run_in_threadpool(require, db, user, "upload")
         kind = filename.rpartition(".")[2].lower()
         if kind not in {"msi", "exe"} or re.search(r"[/\\\x00-\x1f]", filename):
             raise HTTPException(422, "Choose an MSI or EXE file")
@@ -271,6 +270,10 @@ def install_routes(app, Db, account, audit):
                 await run_in_threadpool(scratch.write, data)
             await run_in_threadpool(scratch.flush)
             metadata = await run_in_threadpool(inspect_package, Path(scratch.name), kind, version, architecture)
+            # The request may have streamed for minutes. Check the same session
+            # again before making the package visible.
+            user = await run_in_threadpool(account, db, cred)
+            sid, _ = await run_in_threadpool(require, db, user, "upload")
             return await run_in_threadpool(
                 register_package, db, audit, user, sid, root, Path(scratch.name), digest.hexdigest(),
                 product, version, architecture, supported_os, filename, kind, size, metadata,

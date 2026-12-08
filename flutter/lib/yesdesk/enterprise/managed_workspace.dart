@@ -380,9 +380,16 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     final windows = Platform.isWindows && adId is String
         ? WindowsAdmin(adId, request)
         : null;
+    final audit = _session.canReadAudit;
+    final terminal =
+        windows != null && _session.hasPermission('windows_terminal');
+    final security = _session.hasPermission('windows_security');
     return DefaultTabController(
-        key: ValueKey(_rowKey(row)),
-        length: windows == null ? 5 : 9,
+        key: ValueKey((_rowKey(row), audit, terminal)),
+        length: 4 +
+            (audit ? 1 : 0) +
+            (windows == null ? 0 : 3) +
+            (terminal ? 1 : 0),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -413,12 +420,12 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               Tab(text: t('Usage history', 'История использования')),
               Tab(text: t('Monitoring', 'Мониторинг')),
               Tab(text: t('Programs', 'Программы')),
-              Tab(text: t('Action history', 'История действий')),
+              if (audit) Tab(text: t('Action history', 'История действий')),
               if (windows != null)
                 Tab(text: t('Windows events', 'Журналы Windows')),
               if (windows != null) Tab(text: t('Processes', 'Процессы')),
               if (windows != null) Tab(text: t('Services', 'Службы')),
-              if (windows != null) Tab(text: t('Terminal', 'Терминал')),
+              if (terminal) Tab(text: t('Terminal', 'Терминал')),
             ]),
             Expanded(
                 child: TabBarView(children: [
@@ -489,7 +496,9 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               ]),
               _deviceInventory(deviceId, programs: false),
               Column(children: [
-                if (adId is String && Platform.isWindows && _session.hasAdMfa)
+                if (adId is String &&
+                    Platform.isWindows &&
+                    _session.canManageSoftware)
                   Wrap(spacing: 8, children: [
                     TextButton(
                         onPressed: () => _openSoftware(0, adId),
@@ -511,18 +520,23 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                   ]),
                 Expanded(child: _deviceInventory(deviceId, programs: true)),
               ]),
-              if (deviceId != null)
+              if (audit && deviceId != null)
                 _DeviceAudit(
                     key: ValueKey(deviceId),
                     text: t,
                     load: () => request('/v2/devices/$deviceId/audit'))
-              else
+              else if (audit)
                 Center(
                     child: Text(t('No device audit', 'Нет аудита устройства'))),
-              if (windows != null) WindowsEvents(admin: windows, text: t),
+              if (windows != null)
+                WindowsEvents(
+                    key: ValueKey(security),
+                    admin: windows,
+                    text: t,
+                    canReadSecurity: security),
               if (windows != null) WindowsProcesses(admin: windows, text: t),
               if (windows != null) WindowsServices(admin: windows, text: t),
-              if (windows != null)
+              if (windows != null && terminal)
                 WindowsTerminal(
                     admin: windows, labels: SshStrings(widget.language)),
             ])),
@@ -950,12 +964,13 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
 
   @override
   Widget build(BuildContext context) {
-    if (_softwareTab case final int tab) {
+    if (_session.canUseSoftware && _softwareTab != null) {
       return SoftwareWorkspace(
+        key: ValueKey(_session.softwarePermissions),
         api: request,
         session: _session,
         text: t,
-        initialTab: tab,
+        initialTab: _softwareTab!,
         computer: _softwareComputer,
         close: () => setState(() => _softwareTab = null),
       );
@@ -1046,7 +1061,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                         checked: _columns.contains(column.key),
                         child: Text(column.value)),
                 ]),
-        if (Platform.isWindows && !_legacyWorkspace && _session.hasAdMfa)
+        if (Platform.isWindows && !_legacyWorkspace && _session.canUseSoftware)
           TextButton.icon(
             onPressed: () => _openSoftware(0),
             icon: const Icon(Icons.install_desktop),
