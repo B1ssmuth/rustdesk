@@ -28,6 +28,35 @@ class WindowsAdmin {
             'service': service,
           if (arguments['mode'] case final String mode) 'mode': mode,
         }) as Map;
+    final receipt = auth['receipt'] as int?;
+    Map<String, dynamic> response;
+    try {
+      response = await _run(systemRoot, auth, operation, asset, arguments);
+    } catch (_) {
+      if (receipt != null) await _report(receipt, 'unconfirmed');
+      rethrow;
+    }
+    if (receipt != null) {
+      final result = response['stopped'] == true || response['changed'] == true
+          ? 'completed'
+          : 'unconfirmed';
+      response['result_audited'] = await _report(receipt, result);
+    }
+    return response;
+  }
+
+  Future<bool> _report(int receipt, String result) async {
+    try {
+      await request('/v2/workspace/windows/audit/$receipt',
+          method: 'POST', query: {'result': result});
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<Map<String, dynamic>> _run(String systemRoot, Map auth,
+      String operation, String asset, Map<String, dynamic> arguments) async {
     final host = _encoded(auth['host'] as String);
     final sid = _encoded(auth['sid'] as String);
     final input = _encoded(jsonEncode({...arguments, 'operation': operation}));

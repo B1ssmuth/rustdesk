@@ -48,4 +48,34 @@ $install = @{
 foreach ($key in @('RelayServer', 'TransportPublicKey', 'Broker', 'CertificateIssuer')) {
     if ($PSBoundParameters.ContainsKey($key)) { $install[$key] = $PSBoundParameters[$key] }
 }
-& (Join-Path $PSScriptRoot 'Install-YesDesk.ps1') @install
+$statusPath = 'HKLM:\SOFTWARE\YES Apart\YES Desk\Deployment'
+function Set-DeploymentStatus([string] $State) {
+    $report = @{
+        host = $hostName
+        provider = $Provider
+        version = $job.version
+        state = $State
+        observed_at = [DateTimeOffset]::UtcNow.ToString('o')
+    }
+    if (!(Test-Path -LiteralPath $statusPath)) { New-Item -Path $statusPath -Force | Out-Null }
+    Set-ItemProperty -LiteralPath $statusPath -Name 'Status' -Value (
+        ConvertTo-Json -InputObject $report -Compress)
+}
+
+$mutex = [Threading.Mutex]::new($false, 'Global\YESDesk.DeploymentPlan')
+$owned = $false
+try {
+    try { $owned = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
+    if (!$owned) { throw 'A YES Desk deployment plan is already running on this computer.' }
+    Set-DeploymentStatus 'installing'
+    try {
+        & (Join-Path $PSScriptRoot 'Install-YesDesk.ps1') @install
+    } catch {
+        Set-DeploymentStatus 'failed'
+        throw
+    }
+    Set-DeploymentStatus 'inventory_accepted'
+} finally {
+    if ($owned) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
+}

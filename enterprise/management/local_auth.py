@@ -148,17 +148,19 @@ def consume_totp(db, user, code):
     return False
 
 
-def write_audit(db, username, action, target, outcome):
-    db.execute(
+def write_audit(db, username, action, target, outcome, *, receipt=False):
+    cursor = db.execute(
         """INSERT INTO audit(actor,action,target,outcome,actor_display_name,actor_sid)
            SELECT CASE WHEN i.login IS NULL THEN 'local:' || input.username ELSE 'ad:' || i.login END,
                   %s,%s,%s,CASE WHEN i.login IS NOT NULL THEN a.display_name END,
                   CASE WHEN i.login IS NOT NULL THEN i.sid END
            FROM (VALUES (%s::text)) input(username)
            LEFT JOIN local_accounts a USING(username)
-           LEFT JOIN local_ad_identities i USING(username)""",
+           LEFT JOIN local_ad_identities i USING(username)""" + (" RETURNING id" if receipt else ""),
         (action, str(target), outcome, username),
     )
+    if receipt:
+        return cursor.fetchone()["id"]
 
 
 def current_local(db, token, *, check_ad=True):
@@ -815,7 +817,8 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                           operation: Literal["events_system", "events_application", "events_security",
                                              "process_list", "process_stop", "service_list",
                                              "service_start", "service_stop", "service_restart",
-                                             "service_mode", "terminal_powershell", "terminal_cmd"],
+                                             "service_mode", "terminal_powershell", "terminal_cmd",
+                                             "deployment_status"],
                           db: Db, user: Annotated[dict, Depends(account)],
                           pid: Annotated[int | None, Query(ge=1, le=2147483647)] = None,
                           service: Annotated[str | None, Query(pattern=r"^[a-zA-Z0-9_.\- ]{1,128}$")] = None,
@@ -847,8 +850,10 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         def listed(variable):
             return sid in {entry.strip() for entry in os.environ.get(variable, "").split(",")}
 
+        permission = ("YESDESK_WINDOWS_DEPLOYMENT_SIDS" if operation == "deployment_status"
+                      else "YESDESK_WINDOWS_ADMIN_SIDS")
         if (user["role"] != "admin" or not user.get("ad_mfa") or not sid
-                or not listed("YESDESK_WINDOWS_ADMIN_SIDS")
+                or not listed(permission)
                 or (service_change and service.lower() not in service_names)
                 or (operation.startswith("terminal_") and not listed("YESDESK_WINDOWS_TERMINAL_SIDS"))
                 or (operation == "events_security" and not listed("YESDESK_WINDOWS_SECURITY_SIDS"))):
@@ -857,13 +862,47 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
             raise HTTPException(403, "Windows administration permission required")
         if not domain_host(row["host"]):
             raise HTTPException(404, "Domain computer unavailable")
-        write_audit(db, user["username"], f"windows_{operation}", target, f"authorized{detail}")
+        receipt = write_audit(db, user["username"], f"windows_{operation}", target,
+                              f"authorized{detail}", receipt=pid is not None or service_change)
         result = {"host": row["host"], "sid": sid}
+        if receipt is not None:
+            result["receipt"] = receipt
         if operation == "service_list":
             result["services"] = sorted(service_names)
         if operation.startswith("terminal_"):
             result["login"] = user["login"]
         return result
+
+    @app.post("/v2/workspace/windows/audit/{receipt}")
+    def record_windows_result(receipt: int, result: Literal["completed", "unconfirmed"],
+                              db: Db, user: Annotated[dict, Depends(account)]):
+        if not user.get("ad_mfa"):
+            raise HTTPException(403, "AD MFA session required")
+        if not 0 < receipt < 2**63:
+            raise HTTPException(404, "Windows request unavailable")
+        original = db.execute(
+            """SELECT a.action,a.target,a.outcome FROM audit a JOIN local_ad_identities i
+                 ON a.actor_sid=i.sid
+               WHERE a.id=%s AND i.username=%s
+                 AND a.recorded_at > clock_timestamp()-interval '10 minutes'
+                 AND a.action IN ('windows_process_stop','windows_service_start','windows_service_stop',
+                                  'windows_service_restart','windows_service_mode')
+                 AND a.outcome LIKE 'authorized:%%'
+               FOR UPDATE OF a""",
+            (receipt, user["username"]),
+        ).fetchone()
+        if original is None:
+            raise HTTPException(404, "Windows request unavailable")
+        action = original["action"] + "_result"
+        prefix = f"receipt={receipt}:"
+        exists = db.execute(
+            "SELECT 1 FROM audit WHERE target=%s AND action=%s AND starts_with(outcome,%s) LIMIT 1",
+            (original["target"], action, prefix),
+        ).fetchone()
+        if exists is None:
+            detail = original["outcome"].removeprefix("authorized:")
+            write_audit(db, user["username"], action, original["target"], f"{prefix}{result}:{detail}")
+        return {"recorded": True}
 
     @app.get("/v2/devices/{device_id}/monitoring")
     def monitoring(device_id: UUID, db: Db, user: Annotated[dict, Depends(admin)],

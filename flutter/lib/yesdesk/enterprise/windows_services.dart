@@ -41,6 +41,11 @@ class _WindowsServicesState extends State<WindowsServices> {
           throw StateError(t('Windows did not confirm the change.',
               'Windows не подтвердила изменение.'));
         }
+        if (mounted && response['result_audited'] == false) {
+          setState(() => _error = t(
+              'Service changed. The result could not be written to the audit log.',
+              'Служба изменена. Не удалось записать результат в аудит.'));
+        }
       }
       if (!mounted) return;
       final response = await widget.admin.run('service_list', _asset);

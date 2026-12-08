@@ -105,12 +105,14 @@ class _WindowsEventsState extends State<WindowsEvents> {
       final result = await _read({'record': row['record']});
       if (!mounted) return;
       final rows = (result['rows'] as List).cast<Map>();
-      if (rows.isEmpty) {
+      final event = rows.singleOrNull;
+      if (event == null ||
+          ['time', 'source', 'eventId']
+              .any((field) => event[field] != row[field])) {
         setState(() => _error = t(
             'The event is no longer available.', 'Событие больше недоступно.'));
         return;
       }
-      final event = rows.single;
       await showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(

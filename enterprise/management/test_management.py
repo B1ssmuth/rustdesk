@@ -63,7 +63,7 @@ class ContractTests(unittest.TestCase):
         device_id = uuid4()
         ad_id = uuid4()
         db.execute.return_value.fetchone.return_value = dict(
-            host="workstation.example.test", device_id=device_id, sid=ADMIN,
+            host="workstation.example.test", device_id=device_id, sid=ADMIN, id=1,
         )
         app.dependency_overrides[get_db] = lambda: db
         path = f"/v2/workspace/ad/{ad_id}/windows/events_"
@@ -851,6 +851,75 @@ class PostgresTests(unittest.TestCase):
             apply_directory(db, self.snapshot)
         self.assertEqual(redeem(demoted).status_code, 403)
 
+
+    def test_windows_admin_and_deployment_resolve_real_directory_rows(self):
+        client = TestClient(create_app(None, None, None, {}))
+        ad_id, additional, duplicate = uuid4(), uuid4(), uuid4()
+        username = "win-operator"
+        sid = "S-1-5-21-12-13-14-999"
+        with psycopg.connect(database_url(), row_factory=dict_row) as db:
+            db.execute("DELETE FROM local_accounts WHERE username=%s", (username,))
+            db.execute("INSERT INTO local_accounts(username,display_name,role,password_hash) "
+                       "VALUES (%s,'Windows Operator','admin','fixture')", (username,))
+            db.execute("INSERT INTO local_ad_identities(username,sid,login) VALUES (%s,%s,%s)",
+                       (username, sid, username))
+            token = start_local_session(db, username, renewable=False, ad_sid=sid)["token"]
+            with db.cursor() as cursor:
+                cursor.executemany(
+                    "INSERT INTO ad_workstations(object_id,dns_name,hostname,ou_path) VALUES (%s,%s,%s,%s)",
+                    [(ad_id, "WORKSTATION.EXAMPLE.TEST.", "WORKSTATION", ["Lab"]),
+                     (additional, "new.example.test", "NEW", ["Lab"])],
+                )
+            db.execute("UPDATE devices SET agent_hash=%s,last_heartbeat=now(),"
+                       "metadata=jsonb_build_object('agent_version','4.5.0') WHERE id=%s",
+                       ("f"*64, self.device))
+            db.execute("INSERT INTO windows_monitoring(device_id,received_at,metrics) VALUES "
+                       "(%s,now(),jsonb_build_object('client_version','4.5.0'))", (self.device,))
+        self.addCleanup(self._remove_windows_test_rows, [ad_id, additional, duplicate], username)
+        headers = {"Authorization": f"Bearer {token}"}
+        authorization = f"/v2/workspace/ad/{ad_id}/windows/events_system"
+        deployment = "/v2/workspace/windows/deployment-plan?provider=gpo"
+        selection = {"computers": [str(ad_id), str(additional)]}
+        with patch.dict(os.environ, {"YESDESK_WINDOWS_ADMIN_SIDS": sid,
+                                     "YESDESK_WINDOWS_DEPLOYMENT_SIDS": sid}):
+            self.assertEqual(client.post(authorization, headers=headers).json(),
+                             {"host": "workstation.example.test", "sid": sid})
+            status = f"/v2/workspace/ad/{ad_id}/windows/deployment_status"
+            self.assertEqual(client.post(status, headers=headers).status_code, 200)
+            with patch.dict(os.environ, {"YESDESK_WINDOWS_DEPLOYMENT_SIDS": ""}):
+                self.assertEqual(client.post(status, headers=headers).status_code, 403)
+            stop = f"/v2/workspace/ad/{ad_id}/windows/process_stop?pid=42"
+            allowed = client.post(stop, headers=headers)
+            self.assertEqual(allowed.status_code, 200, allowed.text)
+            receipt = allowed.json()["receipt"]
+            result_url = f"/v2/workspace/windows/audit/{receipt}"
+            self.assertEqual(client.post(result_url, params={"result": "completed"},
+                                         headers=headers).status_code, 200)
+            self.assertEqual(client.post(result_url, params={"result": "unconfirmed"},
+                                         headers=headers).status_code, 200)
+            with psycopg.connect(database_url()) as db:
+                rows = db.execute("SELECT outcome FROM audit WHERE target=%s "
+                                  "AND action='windows_process_stop_result'", (self.device,)).fetchall()
+                self.assertEqual(rows, [(f"receipt={receipt}:completed:pid=42",)])
+            result = client.post(deployment, json=selection, headers=headers)
+            self.assertEqual(result.status_code, 200, result.text)
+            new, existing = result.json()["targets"]
+            self.assertEqual(new["ad_id"], str(additional))
+            self.assertFalse(new["registered"])
+            self.assertEqual(existing["device_id"], self.device)
+            self.assertTrue(existing["registered"])
+            self.assertTrue(existing["online"])
+            self.assertEqual((existing["client_version"], existing["agent_version"]), ("4.5.0", "4.5.0"))
+            with psycopg.connect(database_url()) as db:
+                db.execute("INSERT INTO ad_workstations(object_id,dns_name,hostname,ou_path) "
+                           "VALUES (%s,'workstation.example.test','DUPLICATE',%s)",
+                           (duplicate, ["Lab"]))
+            self.assertEqual(client.post(deployment, json=selection, headers=headers).status_code, 409)
+
+    def _remove_windows_test_rows(self, identifiers, username):
+        with psycopg.connect(database_url()) as db:
+            db.execute("DELETE FROM ad_workstations WHERE object_id=ANY(%s)", (identifiers,))
+            db.execute("DELETE FROM local_accounts WHERE username=%s", (username,))
 
     def test_workspace_sources_and_certificate_bootstrap(self):
         client = TestClient(create_app(None, None, None, {}, enrolled_agents=True))

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 
 import '../date_time.dart';
 import 'managed_workspace.dart' show WorkspaceApi;
+import 'windows_admin.dart';
 
 class WindowsDeployment extends StatefulWidget {
   const WindowsDeployment({
@@ -77,6 +78,51 @@ class _WindowsDeploymentState extends State<WindowsDeployment> {
     }
   }
 
+  Future<void> _status(Map row, Map plan) async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final result = await WindowsAdmin(row['ad_id'] as String, widget.request)
+          .run('deployment_status', 'yesdesk-windows-deployment.ps1');
+      if (!mounted) return;
+      final report = result['report'] as Map?;
+      final matches = report != null &&
+          report['host'] == row['host'] &&
+          report['version'] == plan['version'] &&
+          report['provider'] == plan['provider'];
+      final state = matches ? report['state'] : null;
+      final label = switch (state) {
+        'installing' => t('Installation started', 'Установка запущена'),
+        'inventory_accepted' => t('Installation complete, inventory accepted',
+            'Установка завершена, инвентаризация принята'),
+        'failed' => t('Installation failed', 'Ошибка установки'),
+        _ => t('No target report for this package and provider',
+            'На ПК нет отчёта для этой версии и поставщика'),
+      };
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text('${row['host']}'),
+          content: Text(matches
+              ? '$label\n${formatYesDeskTime(report['observed_at'], seconds: true)}'
+              : label),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(t('Close', 'Закрыть')),
+            ),
+          ],
+        ),
+      );
+    } catch (error) {
+      if (mounted) setState(() => _error = error.toString());
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final plan = _plan;
@@ -129,6 +175,7 @@ class _WindowsDeploymentState extends State<WindowsDeployment> {
                   'Client ${row['client_version'] ?? '—'} · Agent ${row['agent_version'] ?? '—'}'
                   ' · ${formatYesDeskTime(row['last_heartbeat'], seconds: true)}',
                 ),
+                onTap: _busy ? null : () => _status(row, plan!),
                 trailing: upToDate
                     ? Tooltip(
                         message: t('Target versions reported',

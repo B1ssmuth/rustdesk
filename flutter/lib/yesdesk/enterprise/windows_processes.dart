@@ -95,6 +95,11 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
       }
       if (mounted) {
         setState(() {
+          if (result['result_audited'] == false) {
+            _error = t(
+                'Process ended. The result could not be written to the audit log.',
+                'Процесс завершён. Не удалось записать результат в аудит.');
+          }
           _rows.removeWhere((row) =>
               row['pid'] == process['pid'] &&
               row['started'] == process['started']);

@@ -25,6 +25,7 @@ class _Session {
     String? password,
     bool wrongPassphrase = false,
     Future<bool> Function(Future<void>)? verify,
+    String? terminalCommand,
   }) {
     run = SshRun(
       profile: SshProfile(
@@ -64,6 +65,7 @@ class _Session {
       },
       onText: output.write,
       size: () => size,
+      terminalCommand: terminalCommand,
     );
   }
 
@@ -154,6 +156,21 @@ void main() {
       expect(session.authenticationRequests, 0);
       expect(await repository.lookup(session.run.profile.endpoint), isNull);
     });
+
+    test('exec starts an interactive command with a UTF-8 PTY', () async {
+      final session = _Session(
+        repository,
+        SshAuth.privateKey,
+        terminalCommand:
+            r"""printf 'Ж-EXEC\n'; stty size; IFS= read -r line; printf 'input=%s\n' "$line"; sleep 1""",
+      );
+      await session.start();
+      expect(session.run.active, isTrue);
+      await session.waitFor('Ж-EXEC');
+      await session.waitFor('24 80');
+      session.run.write('Ввод\n');
+      await session.waitFor('input=Ввод');
+    }, skip: _handshakeOnly ? 'Requires authenticated OpenSSH' : null);
 
     test('rejects a wrong private-key passphrase', () async {
       final session =
