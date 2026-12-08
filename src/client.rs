@@ -1762,6 +1762,8 @@ struct ConnToken {
 }
 
 pub(crate) const CORPORATE_SESSION_SWITCH: &str = "yesdesk_corporate_session_switch";
+pub(crate) const CORPORATE_SWITCH_PENDING: &str = "yesdesk_corporate_switch_pending";
+pub(crate) const CORPORATE_HANDSHAKE_INTERRUPTED: &str = "yesdesk_corporate_handshake_interrupted";
 
 #[derive(Clone)]
 pub(crate) struct CorporateConnection {
@@ -1800,10 +1802,13 @@ impl CorporateConnection {
             allow_session_switch: self.allow_session_switch,
             ..Default::default()
         });
-        timeout(CONNECT_TIMEOUT, conn.send(&request)).await??;
+        timeout(CONNECT_TIMEOUT, conn.send(&request)).await?
+            .map_err(|_| hbb_common::anyhow::anyhow!(CORPORATE_HANDSHAKE_INTERRUPTED))?;
         let challenge = timeout(READ_TIMEOUT, async {
             for _ in 0..32 {
-                let bytes = conn.next().await.ok_or_else(|| hbb_common::anyhow::anyhow!("Corporate endpoint disconnected"))??;
+                let bytes = conn.next().await
+                    .and_then(Result::ok)
+                    .ok_or_else(|| hbb_common::anyhow::anyhow!(CORPORATE_HANDSHAKE_INTERRUPTED))?;
                 match Message::parse_from_bytes(&bytes)?.union {
                     Some(message::Union::CorporateChallenge(challenge)) => return Ok(challenge),
                     Some(message::Union::LoginResponse(response)) => {
@@ -1821,18 +1826,18 @@ impl CorporateConnection {
         }).await??;
         if challenge.device_id != self.device.to_string() || challenge.endpoint_key.as_ref() != self.endpoint_key
             || challenge.issue_proof.len() > 1024 {
-            bail!("Corporate challenge endpoint mismatch");
+            bail!("yesdesk_corporate_grant_mismatch");
         }
         let proof: Proof = serde_json::from_str(&challenge.issue_proof)?;
         let connection = uuid::Uuid::from_slice(&binding[..16])?;
         if proof.operator != self.operator || proof.mode != self.mode
             || proof.connection_id != connection.to_string() || proof.handshake != hex::encode(binding)
         {
-            bail!("Corporate challenge context mismatch");
+            bail!("yesdesk_corporate_grant_mismatch");
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
         if proof.timestamp > now || now - proof.timestamp >= 30 {
-            bail!("Corporate challenge expired");
+            bail!("yesdesk_corporate_clock_skew");
         }
         let mut bytes = format!("YES Desk endpoint proof v1\nissue\n{}\n{}\n{}\n{}\n{}\n{}\n",
             self.device, proof.operator, proof.mode, proof.connection_id, proof.handshake, proof.timestamp);
@@ -1861,12 +1866,12 @@ impl CorporateConnection {
                 false
             };
             if !matches || !matches!(transport, "0" | "1") {
-                bail!("Corporate challenge Windows session mismatch");
+                bail!("yesdesk_windows_session_unavailable");
             }
             bytes.push('\n');
             bytes.push_str(session);
         } else if !self.windows_session.is_empty() || challenge.session_switch_required {
-            bail!("Corporate challenge Windows session missing");
+            bail!("yesdesk_windows_session_unavailable");
         }
         let signature = sign::Signature::from_bytes(&hex::decode(&proof.signature)?)
             .map_err(|_| hbb_common::anyhow::anyhow!("Invalid corporate proof signature"))?;
@@ -1876,14 +1881,14 @@ impl CorporateConnection {
         if let Some(session) = &proof.windows_session {
             let mut bound = self.bound_windows_session.lock().unwrap();
             if bound.as_ref().is_some_and(|previous| previous != session) {
-                bail!("Corporate Windows session changed");
+                bail!("yesdesk_windows_session_unavailable");
             }
             *bound = Some(session.clone());
         }
         let mut url = self.api.clone();
         url.path_segments_mut().map_err(|_| hbb_common::anyhow::anyhow!("Invalid Management URL"))?
             .pop_if_empty().extend(["v2", "devices", challenge.device_id.as_str(), "session-grants"]);
-        let client = reqwest::Client::builder().https_only(true).no_proxy()
+        let client = reqwest::Client::builder().use_native_tls().https_only(true).no_proxy()
             .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build()?;
         let response = client.post(url).bearer_auth(&self.operator_access)
             .header(reqwest::header::CONTENT_TYPE, "application/json").body(challenge.issue_proof).send().await
@@ -1891,7 +1896,8 @@ impl CorporateConnection {
         match response.status().as_u16() {
             201 => {}
             401 => bail!("yesdesk_corporate_reopen"),
-            403 | 409 => bail!("Management denied the corporate grant"),
+            403 => bail!("yesdesk_corporate_authorization_revoked"),
+            409 => bail!("yesdesk_corporate_grant_conflict"),
             _ => bail!("yesdesk_corporate_management_unavailable"),
         }
         let mut response = response;
@@ -1914,7 +1920,9 @@ impl CorporateConnection {
             client_version: crate::VERSION.to_owned(),
             ..Default::default()
         });
-        timeout(CONNECT_TIMEOUT, conn.send(&message)).await??;
+        timeout(CONNECT_TIMEOUT, conn.send(&message)).await?
+            .map_err(|_| hbb_common::anyhow::anyhow!("yesdesk_corporate_grant_delivery"))?;
+        log::debug!("Sent corporate access request on transport {connection}");
         if challenge.session_switch_required {
             if !self.allow_session_switch {
                 bail!("yesdesk_corporate_access_unavailable");

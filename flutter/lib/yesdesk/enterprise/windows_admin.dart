@@ -1,23 +1,35 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
+import 'corporate_session.dart';
 import 'managed_workspace.dart' show WorkspaceApi;
 
-/// Runs bundled operations using the operator's Windows identity and WinRM.
+typedef WindowsCredential = ({String login, String password});
+
+/// Runs bundled operations under the operator's identity on the remote host.
 class WindowsAdmin {
-  const WindowsAdmin(this.computerId, this.request);
+  const WindowsAdmin(this.computerId, this.request,
+      {this.credentialHost, this.promptCredential});
 
   final String computerId;
   final WorkspaceApi request;
+  final Future<WindowsCredential?> Function()? promptCredential;
+  final String? credentialHost;
 
   Future<Map<String, dynamic>> run(String operation, String asset,
       [Map<String, dynamic> arguments = const {}]) async {
     final systemRoot = Platform.environment['SystemRoot'];
     if (!Platform.isWindows || systemRoot == null) {
-      throw UnsupportedError('Windows administration requires Windows.');
+      throw const WindowsAdminFailure('platform');
+    }
+    final credential = await promptCredential?.call();
+    if (promptCredential != null && credential == null) {
+      throw const WindowsAdminFailure('cancelled');
     }
     final auth = await request(
         '/v2/workspace/ad/$computerId/windows/$operation',
@@ -31,7 +43,13 @@ class WindowsAdmin {
     final receipt = auth['receipt'] as int?;
     Map<String, dynamic> response;
     try {
-      response = await _run(systemRoot, auth, operation, asset, arguments);
+      if (credential != null &&
+          (auth['host'] as String).toLowerCase() !=
+              credentialHost?.toLowerCase().replaceFirst(RegExp(r'\.$'), '')) {
+        throw const WindowsAdminFailure('host_changed');
+      }
+      response =
+          await _run(systemRoot, auth, operation, asset, arguments, credential);
     } catch (_) {
       if (receipt != null) await _report(receipt, 'unconfirmed');
       rethrow;
@@ -55,30 +73,84 @@ class WindowsAdmin {
     }
   }
 
-  Future<Map<String, dynamic>> _run(String systemRoot, Map auth,
-      String operation, String asset, Map<String, dynamic> arguments) async {
+  Future<Map<String, dynamic>> _run(
+      String systemRoot,
+      Map auth,
+      String operation,
+      String asset,
+      Map<String, dynamic> arguments,
+      WindowsCredential? credential) async {
     final host = _encoded(auth['host'] as String);
     final sid = _encoded(auth['sid'] as String);
     final input = _encoded(jsonEncode({...arguments, 'operation': operation}));
     final script = await rootBundle.loadString('assets/$asset');
+    final authMode = credential == null ? 'kerberos' : 'https';
     final command = '''
 \$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new(\$false)
 function Decode([string] \$value) {
     [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\$value))
 }
-if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne (Decode '$sid')) {
-    throw 'Windows sign-in must match the YES Desk operator.'
+\$parameters = @{
+    ComputerName = (Decode '$host')
+    SessionOption = (New-PSSessionOption -OpenTimeout 5000 -OperationTimeout 20000)
+    Authentication = 'Kerberos'
 }
-\$options = New-PSSessionOption -OpenTimeout 5000 -OperationTimeout 20000
-Invoke-Command -ComputerName (Decode '$host') -Authentication Kerberos -SessionOption \$options -ArgumentList (Decode '$sid'), (Decode '$input') -ScriptBlock {
-    param([string] \$operatorSid, [string] \$payload)
-    if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne \$operatorSid) {
-        throw 'WinRM must execute as the YES Desk operator.'
+if ('$authMode' -eq 'https') {
+    [Console]::InputEncoding = [Text.UTF8Encoding]::new(\$false)
+    \$secret = ConvertFrom-Json -InputObject ([Console]::ReadLine())
+    \$password = ConvertTo-SecureString -String \$secret.password -AsPlainText -Force
+    \$parameters.Credential = [pscredential]::new(\$secret.login, \$password)
+    \$secret = \$null
+    \$parameters.UseSSL = \$true
+    \$parameters.Authentication = 'Negotiate'
+}
+try {
+    \$remote = New-PSSession @parameters
+} catch {
+    if (\$null -ne \$password) { \$password.Dispose() }
+    \$failure = if (\$_.CategoryInfo.Category -in 'AuthenticationError', 'PermissionDenied') {
+        'winrm_authentication'
+    } else {
+        'winrm_connect'
     }
-    & {
+    @{ error = \$failure } | ConvertTo-Json -Compress
+    exit 0
+} finally {
+    \$parameters.Remove('Credential')
+}
+try {
+    \$result = Invoke-Command -Session \$remote -ArgumentList (Decode '$sid'), (Decode '$input') -ScriptBlock {
+        param([string] \$operatorSid, [string] \$payload)
+        if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne \$operatorSid) {
+            return @{ error = 'windows_identity' } | ConvertTo-Json -Compress
+        }
+        try {
+            & {
 $script
-    } \$payload
+            } \$payload
+        } catch {
+            \$category = if (\$_.CategoryInfo.Category -eq 'PermissionDenied' -or
+                \$_.Exception -is [UnauthorizedAccessException] -or
+                (\$_.Exception -is [ComponentModel.Win32Exception] -and \$_.Exception.NativeErrorCode -eq 5)) {
+                'windows_permission'
+            } else {
+                switch (\$_.Exception.Message) {
+                    'The selected process has exited or changed. Refresh the list.' { 'process_changed' }
+                    'Windows or YES Desk process is protected.' { 'process_protected' }
+                    'Critical process or protection status unavailable.' { 'process_protected' }
+                    default { 'operation_failed' }
+                }
+            }
+            @{ error = \$category } | ConvertTo-Json -Compress
+        }
+    }
+    [Console]::WriteLine(\$result)
+} catch {
+    @{ error = 'operation_failed' } | ConvertTo-Json -Compress
+} finally {
+    Remove-PSSession -Session \$remote -ErrorAction SilentlyContinue
+    if (\$null -ne \$password) { \$password.Dispose() }
 }
 ''';
     final executable = p.windows.join(
@@ -88,23 +160,40 @@ $script
       '-NoLogo',
       '-NoProfile',
       '-NonInteractive',
+      '-OutputFormat',
+      'Text',
       '-EncodedCommand',
       encoded,
     ]);
     final output = process.stdout.transform(utf8.decoder).join();
-    final errors = process.stderr.transform(utf8.decoder).join();
-    final result = await Future.wait<Object>([process.exitCode, output, errors])
-        .timeout(const Duration(seconds: 30), onTimeout: () {
+    // Discard raw PowerShell diagnostics, including CLIXML.
+    final errors = process.stderr.drain<void>().then((_) => null);
+    try {
+      if (credential != null) {
+        process.stdin.encoding = utf8;
+        process.stdin.writeln(jsonEncode(
+            {'login': credential.login, 'password': credential.password}));
+      }
+      await process.stdin.close().timeout(const Duration(seconds: 5));
+      final result =
+          await Future.wait<Object?>([process.exitCode, output, errors])
+              .timeout(const Duration(seconds: 30));
+      if (result[0] != 0) throw const WindowsAdminFailure('operation_failed');
+      final response = jsonDecode(result[1] as String) as Map<String, dynamic>;
+      if (response['error'] case final String code) {
+        throw WindowsAdminFailure(code);
+      }
+      return {
+        ...response,
+        if (operation == 'service_list') 'allowed': auth['services'],
+      };
+    } on TimeoutException {
+      throw const WindowsAdminFailure('timeout');
+    } on FormatException {
+      throw const WindowsAdminFailure('invalid_response');
+    } finally {
       process.kill();
-      throw const ProcessException('powershell.exe', [], 'WinRM timed out');
-    });
-    if (result[0] != 0) {
-      throw ProcessException('powershell.exe', [], result[2] as String);
     }
-    return {
-      ...jsonDecode(result[1] as String) as Map<String, dynamic>,
-      if (operation == 'service_list') 'allowed': auth['services'],
-    };
   }
 
   Future<({String host, String sid, String login})> terminalAccess(
@@ -124,4 +213,134 @@ $script
       ]);
 
   static String _encoded(String value) => base64Encode(utf8.encode(value));
+}
+
+class WindowsAdminFailure implements Exception {
+  const WindowsAdminFailure(this.code);
+  final String code;
+}
+
+String? windowsAdminError(Object error, String Function(String, String) text) {
+  if (error is CorporateApiError) {
+    return switch (error.statusCode) {
+      401 => text('Sign in to YES Desk again.', 'Войдите в YES Desk заново.'),
+      403 => text('Management denied this operation.',
+          'Management запретил операцию. Проверьте права в AD и настройки операции.'),
+      404 => text('The computer is unavailable.', 'Компьютер недоступен.'),
+      503 => text('Directory authorization is unavailable.',
+          'Не удалось проверить полномочия в AD.'),
+      _ => text('Management could not authorize this request.',
+          'Management не смог разрешить запрос.'),
+    };
+  }
+  if (error is WindowsAdminFailure) {
+    return switch (error.code) {
+      'cancelled' => null,
+      'platform' => text('Windows is required.', 'Требуется Windows.'),
+      'winrm_connect' => text(
+          'WinRM sign-in failed. Check connectivity, credentials and the HTTPS certificate.',
+          'Вход через WinRM не выполнен. Проверьте сеть, учётные данные и сертификат HTTPS.'),
+      'winrm_authentication' => text(
+          'WinRM denied the Windows sign-in. Check the account and remoting rights.',
+          'WinRM отклонил вход. Проверьте учётную запись и права удалённого входа.'),
+      'host_changed' => text(
+          'The target address changed. Refresh the directory.',
+          'Адрес целевой машины изменился. Обновите каталог.'),
+      'windows_identity' => text('Windows authenticated a different account.',
+          'Windows приняла учётную запись с другим SID. Укажите доменную учётную запись оператора YES Desk.'),
+      'windows_permission' => text('Windows denied the operation.',
+          'Windows запретила операцию. Проверьте права на целевой машине.'),
+      'process_changed' => text('The process has changed. Refresh the list.',
+          'Процесс завершился или сменился. Обновите список.'),
+      'process_protected' =>
+        text('The process is protected.', 'Процесс защищён от завершения.'),
+      'timeout' => text('WinRM did not respond in time.',
+          'WinRM не ответил вовремя. Проверьте состояние операции перед повтором.'),
+      'invalid_response' => text('WinRM returned an invalid response.',
+          'WinRM вернул некорректный ответ.'),
+      _ => text('Windows did not complete the operation.',
+          'Windows не подтвердила выполнение операции.'),
+    };
+  }
+  if (error is StateError &&
+      ['Corporate sign-in required', 'Corporate session ended']
+          .contains(error.message)) {
+    return text('Sign in to YES Desk again.', 'Войдите в YES Desk заново.');
+  }
+  if (error is StateError) return error.message.toString();
+  return text('The operation failed.', 'Не удалось выполнить операцию.');
+}
+
+class WindowsCredentialDialog extends StatefulWidget {
+  const WindowsCredentialDialog(
+      {super.key, required this.host, required this.login, required this.text});
+
+  final String host;
+  final String login;
+  final String Function(String, String) text;
+
+  @override
+  State<WindowsCredentialDialog> createState() =>
+      _WindowsCredentialDialogState();
+}
+
+class _WindowsCredentialDialogState extends State<WindowsCredentialDialog> {
+  late final _login = TextEditingController(
+      text: widget.login.isEmpty ? '' : widget.login + '@mcm.ru');
+  final _password = TextEditingController();
+
+  @override
+  void dispose() {
+    _password.clear();
+    _password.dispose();
+    _login.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final login = _login.text.trim();
+    if (login.isNotEmpty && _password.text.isNotEmpty) {
+      final result = (login: login, password: _password.text);
+      _password.clear();
+      Navigator.pop(context, result);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        title: Text(widget.text('Windows sign-in', 'Вход в Windows')),
+        content: SizedBox(
+          width: 360,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Text(widget.host),
+            TextField(
+              controller: _login,
+              autocorrect: false,
+              decoration: InputDecoration(
+                  labelText:
+                      widget.text('Domain account', 'Доменная учётная запись')),
+            ),
+            TextField(
+              autofocus: true,
+              controller: _password,
+              obscureText: true,
+              autocorrect: false,
+              enableSuggestions: false,
+              decoration: InputDecoration(
+                  labelText: widget.text('Windows password', 'Пароль Windows')),
+              onSubmitted: (_) => _submit(),
+            ),
+          ]),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(widget.text('Cancel', 'Отмена')),
+          ),
+          FilledButton(
+            onPressed: _submit,
+            child: Text(widget.text('Sign in', 'Войти')),
+          ),
+        ],
+      );
 }

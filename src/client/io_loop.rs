@@ -192,10 +192,20 @@ impl<T: InvokeUiSession> Remote<T> {
                 .as_mut()
                 .is_some_and(|session| std::mem::replace(&mut session.allow_session_switch, false));
             if retry {
-                // The service starts the new capture process on the selected session.
-                // A fresh transport obtains its own grant under the same authorization.
-                hbb_common::sleep(1.5).await;
-                result = connect().await;
+                // A fresh transport obtains a new grant for the same selected
+                // Windows identity. The previous grant was already consumed.
+                for delay in [1.5, 1.0, 1.0] {
+                    hbb_common::sleep(delay).await;
+                    result = connect().await;
+                    if !result.as_ref().is_err_and(|error| {
+                        matches!(
+                            error.to_string().as_str(),
+                            super::CORPORATE_SWITCH_PENDING | super::CORPORATE_HANDSHAKE_INTERRUPTED
+                        )
+                    }) {
+                        break;
+                    }
+                }
             }
         }
         match result {
@@ -281,7 +291,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                         break;
                                                     }
                                                     _ => {
-                                                        self.handler.msgbox("error", "Connection Error", "Corporate admission denied", "");
+                                                        self.handler.msgbox("error", "Connection Error", "yesdesk_corporate_access_unavailable", "");
                                                         break;
                                                     }
                                                 },
@@ -308,7 +318,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                     log::info!("Corporate session transport closed");
                                     self.corporate_transport_interrupted();
                                 } else if corporate {
-                                    self.handler.msgbox("error", "Connection Error", "Corporate endpoint disconnected before admission", "");
+                                    self.handler.msgbox("error", "Connection Error", "yesdesk_corporate_handshake_interrupted", "");
                                 } else if self.handler.is_restarting_remote_device() {
                                     log::info!("Restart remote device");
                                     self.handler.msgbox("restarting", "Restarting remote device", "remote_restarting_tip", "");
@@ -337,7 +347,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         _ = time::sleep_until(admission_deadline), if corporate_pending => {
-                            self.handler.msgbox("error", "Connection Error", "Corporate admission timed out", "");
+                            self.handler.msgbox("error", "Connection Error", "yesdesk_corporate_admission_timeout", "");
                             break;
                         }
                         _msg = rx_clip_client.recv() => {

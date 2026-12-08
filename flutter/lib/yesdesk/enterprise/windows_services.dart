@@ -47,7 +47,8 @@ class _WindowsServicesState extends State<WindowsServices> {
               'Служба изменена. Не удалось записать результат в аудит.'));
         }
       }
-      if (!mounted) return;
+      if (!mounted || (args != null && widget.admin.promptCredential != null))
+        return;
       final response = await widget.admin.run('service_list', _asset);
       if (!mounted) return;
       setState(() {
@@ -59,7 +60,7 @@ class _WindowsServicesState extends State<WindowsServices> {
         _allowed = (response['allowed'] as List).cast<String>().toSet();
       });
     } catch (error) {
-      if (mounted) setState(() => _error = error.toString());
+      if (mounted) setState(() => _error = windowsAdminError(error, t));
     } finally {
       if (mounted) setState(() => _busy = false);
     }

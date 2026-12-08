@@ -1,4 +1,4 @@
-# YES Desk 4.5.2
+# YES Desk 4.5.3
 
 YES Desk — рабочее место ИТ-поддержки для Windows x64 на базе RustDesk. В приложении доступны подключения по ID, корпоративный каталог компьютеров, SSH-терминал, файловый браузер SFTP и запуск Windows RDP.
 
@@ -7,6 +7,7 @@ YES Desk — рабочее место ИТ-поддержки для Windows x6
 ## Установка и сопровождение
 
 - [Сборки Windows x64 и образ Management](https://github.com/B1ssmuth/rustdesk/actions/workflows/flutter-ci.yml)
+- [Локальная сборка и приёмка 4.5.3](docs/YESDESK-4.5.3-DEPLOYMENT.md)
 - [Группы AD и обновление Management 4.5.2](docs/YESDESK-4.5.2-DEPLOYMENT.md)
 - [Развёртывание 4.4.1, резервное копирование и откат](docs/YESDESK-4.4.1-DEPLOYMENT.md)
 - [Инвентаризация и очистка сервера](docs/YESDESK-SERVER-CLEANUP.md)

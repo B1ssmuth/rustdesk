@@ -12,6 +12,7 @@ const ISSUER: &str = "yesdesk-management";
 const AUDIENCE: &str = "yesdesk-corporate-endpoint";
 const TOKEN_TYPE: &str = "yesdesk-session-grant+jwt";
 const MAX_LIFETIME: u64 = 30;
+const MAX_CLOCK_SKEW: u64 = 5;
 
 #[derive(Clone)]
 pub(super) struct Transport {
@@ -130,10 +131,13 @@ fn check_grant(
         || !Uuid::parse_str(&claims.jti)
             .is_ok_and(|id| !id.is_nil() && id.to_string() == claims.jti)
         || !valid_operator(&claims.sub)
-        || claims.iat > now
-        || claims.exp <= now
-        || claims.exp.saturating_sub(claims.iat) > MAX_LIFETIME
     {
+        return Err(InvalidGrant);
+    }
+    if claims.iat > now.saturating_add(MAX_CLOCK_SKEW) {
+        return Err(GrantClockSkew);
+    }
+    if claims.exp <= now || claims.exp <= claims.iat || claims.exp - claims.iat > MAX_LIFETIME {
         return Err(InvalidGrant);
     }
     let endpoint_key = hex::encode(transport.endpoint_key);
@@ -321,8 +325,13 @@ pub(super) fn challenge(
     let switch_required = windows_session.is_some_and(|session| !session.is_current());
     #[cfg(not(windows))]
     let switch_required = false;
-    if switch_required && (!request.allow_session_switch || request.windows_session.is_empty()) {
-        return Err(EndpointAdmissionUnavailable);
+    #[cfg(windows)]
+    if switch_required && !request.allow_session_switch {
+        return Err(if request.windows_session.is_empty() {
+            EndpointAdmissionUnavailable
+        } else {
+            SessionSwitchPending
+        });
     }
     #[cfg(windows)]
     let signed_session = if request.windows_session.is_empty() {
@@ -423,7 +432,10 @@ pub(super) async fn redeem(
             .build()
             .map_err(|_| EndpointRedemptionUnavailable)?,
     };
-    let operator_name = active.operator_name(transport).await?;
+    let operator_name = active.operator_name(transport).await.map_err(|denial| {
+        log::warn!("Corporate grant {} failed at identity: {:?}", claims.jti, denial);
+        denial
+    })?;
     #[cfg(windows)]
     let console = if claims.mode == Mode::Consent {
         let remaining = claims
@@ -462,7 +474,10 @@ pub(super) async fn redeem(
     {
         return Err(LocalConsentUnavailable);
     }
-    active.check(transport, "redeem").await?;
+    active.check(transport, "redeem").await.map_err(|denial| {
+        log::warn!("Corporate grant {} failed at redeem: {:?}", claims.jti, denial);
+        denial
+    })?;
     let (trust, _) = load_endpoint()?;
     check_grant(grant, transport, &trust, epoch()?)?;
     #[cfg(windows)]
@@ -501,6 +516,18 @@ pub(super) struct ActiveGrant {
     client: reqwest::Client,
 }
 
+fn log_endpoint_http_failure(purpose: &str, error: &reqwest::Error) -> CorporateDenial {
+    let reason = if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect_or_tls"
+    } else {
+        "http_transport"
+    };
+    log::warn!("Corporate Management request failed: stage={purpose} reason={reason}");
+    CorporateDenial::EndpointRedemptionUnavailable
+}
+
 impl ActiveGrant {
     pub(super) async fn check(
         &self,
@@ -512,7 +539,7 @@ impl ActiveGrant {
         let response = request
             .send()
             .await
-            .map_err(|_| EndpointRedemptionUnavailable)?;
+            .map_err(|error| log_endpoint_http_failure(purpose, &error))?;
         redemption_status(response.status())
     }
 
@@ -528,7 +555,7 @@ impl ActiveGrant {
             .request(transport, "identity")?
             .send()
             .await
-            .map_err(|_| EndpointRedemptionUnavailable)?;
+            .map_err(|error| log_endpoint_http_failure("identity", &error))?;
         match response.status().as_u16() {
             200 => {
                 let identity: Identity = response
@@ -691,6 +718,14 @@ mod tests {
         assert_eq!(
             check_grant(&grant, &transport, &trust, 120).map(drop),
             Err(CorporateDenial::InvalidGrant)
+        );
+        assert_eq!(
+            check_grant(&grant, &transport, &trust, 96).map(drop),
+            Ok(())
+        );
+        assert_eq!(
+            check_grant(&grant, &transport, &trust, 94).map(drop),
+            Err(CorporateDenial::GrantClockSkew)
         );
         let corrupted = format!(
             "{}.{}",

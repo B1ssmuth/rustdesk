@@ -524,6 +524,9 @@ impl Connection {
         let addr = hbb_common::try_into_v4(addr);
         #[cfg(windows)]
         if CORPORATE_SWITCHING.load(Ordering::Acquire) {
+            if conn.corporate_channel_binding.is_some() {
+                conn.send_login_error("yesdesk_corporate_switch_pending").await;
+            }
             conn.closed = true;
             return;
         }
@@ -2433,7 +2436,20 @@ impl Connection {
             }
             log::warn!("Corporate access rejected on connection {}: {:?}", self.inner.id(), denial);
             let error = match denial {
-                CorporateDenial::UnboundTransport => "yesdesk_corporate_transport_required",
+                CorporateDenial::UnboundTransport | CorporateDenial::WrongChannel
+                    => "yesdesk_corporate_transport_required",
+                CorporateDenial::UnsupportedVersion => "yesdesk_corporate_protocol_mismatch",
+                CorporateDenial::EndpointVerificationUnavailable => "yesdesk_corporate_endpoint_unconfigured",
+                CorporateDenial::InvalidGrant => "yesdesk_corporate_grant_invalid",
+                CorporateDenial::GrantClockSkew => "yesdesk_corporate_clock_skew",
+                CorporateDenial::GrantContextMismatch => "yesdesk_corporate_grant_mismatch",
+                CorporateDenial::LocalPolicyDenied => "yesdesk_corporate_endpoint_policy",
+                CorporateDenial::EndpointSecondFactor => "yesdesk_corporate_endpoint_second_factor",
+                CorporateDenial::LocalConsentUnavailable => "yesdesk_corporate_consent_unavailable",
+                CorporateDenial::EndpointRedemptionDenied => "yesdesk_corporate_authorization_revoked",
+                CorporateDenial::EndpointRedemptionUnavailable => "yesdesk_corporate_management_unavailable",
+                #[cfg(windows)]
+                CorporateDenial::SessionSwitchPending => "yesdesk_corporate_switch_pending",
                 #[cfg(windows)]
                 CorporateDenial::ActiveRemoteDesktop => "yesdesk_corporate_rdp_in_use",
                 #[cfg(windows)]
@@ -3533,11 +3549,16 @@ impl Connection {
                     return Some(GrantContextMismatch);
                 };
                 if self.require_2fa.is_some() {
-                    return Some(LocalPolicyDenied);
+                    return Some(EndpointSecondFactor);
                 }
+                log::debug!("Received corporate access request on connection {}", self.inner.id());
                 let decision = tokio::select! {
                     biased;
-                    _ = self.stream.next() => return Some(GrantContextMismatch),
+                    incoming = self.stream.next() => {
+                        log::warn!("Corporate connection {} changed before admission (closed: {})",
+                                   self.inner.id(), incoming.is_none());
+                        return Some(GrantContextMismatch);
+                    },
                     decision = corporate_grant::redeem(&request.grant, transport, attempt) => decision,
                 };
                 match decision {
@@ -5265,8 +5286,10 @@ pub(super) enum CorporateDenial {
     WrongChannel,
     EndpointVerificationUnavailable,
     InvalidGrant,
+    GrantClockSkew,
     GrantContextMismatch,
     LocalPolicyDenied,
+    EndpointSecondFactor,
     LocalConsentUnavailable,
     EndpointRedemptionDenied,
     EndpointRedemptionUnavailable,
@@ -5277,6 +5300,8 @@ pub(super) enum CorporateDenial {
     WindowsSessionUnavailable,
     #[cfg(windows)]
     SessionBusy,
+    #[cfg(windows)]
+    SessionSwitchPending,
     #[cfg(windows)]
     SessionSwitch,
 }

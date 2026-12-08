@@ -5,6 +5,7 @@ import '../date_time.dart';
 import '../theme.dart';
 
 import 'corporate_session.dart';
+import 'corporate_audit_labels.dart';
 import 'software_workspace.dart';
 
 class CorporateAccount extends StatefulWidget {
@@ -420,7 +421,7 @@ class _CorporateAuditState extends State<_CorporateAudit> {
                                 ].join(' · ')),
                                 subtitle: Text(
                                   '${formatYesDeskTime(event['recorded_at'], seconds: true)}\n'
-                                  '${event['action']} · ${event['outcome']}\n${event['target']}',
+                                  '${corporateAuditLabel(event as Map, t)}\n${event['target']}',
                                 ),
                               ),
                           ],

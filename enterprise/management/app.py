@@ -224,7 +224,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
         raise ValueError("Configure three distinct AD group DNs")
     if not 60 <= directory_max_age <= 3600:
         raise ValueError("Directory snapshot lifetime must be between 60 and 3600 seconds")
-    app = FastAPI(title="YES Desk Management", version="4.5.2")
+    app = FastAPI(title="YES Desk Management", version="4.5.3")
     jwks = jwt.PyJWKClient(jwks_url, timeout=5, lifespan=120) if issuer else None
     bearer = HTTPBearer()
     Db = Annotated[psycopg.Connection, Depends(get_db)]

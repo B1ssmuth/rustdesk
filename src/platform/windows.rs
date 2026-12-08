@@ -680,10 +680,15 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         }
     };
     let mut stored_usid = None;
-    let mut corporate_pin = None::<(u32, Instant)>;
+    let mut corporate_pin = None::<(CorporateWindowsSession, Instant)>;
     loop {
-        if let Some((id, since)) = corporate_pin {
-            if since.elapsed() >= Duration::from_secs(30) {
+        if let Some((target, since)) = corporate_pin {
+            if CorporateWindowsSession::find(target.id) != Some(target) {
+                corporate_pin = None;
+                if stored_usid == Some(target.id) {
+                    stored_usid = None;
+                }
+            } else if since.elapsed() >= Duration::from_secs(30) {
                 if let Ok(mut pipe) = ipc::connect(1000, "").await {
                     if pipe
                         .send(&ipc::Data::ControlledSessionCount(0))
@@ -695,7 +700,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                         )
                     {
                         corporate_pin = None;
-                        if stored_usid == Some(id) {
+                        if stored_usid == Some(target.id) {
                             stored_usid = None;
                         }
                     }
@@ -706,7 +711,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
             .iter()
             .map(|e| e.sid)
             .collect();
-        if !sids.contains(&session_id) || !is_share_rdp() {
+        if corporate_pin.is_none() && (!sids.contains(&session_id) || !is_share_rdp()) {
             let current_active_session = unsafe { get_current_session(share_rdp()) };
             if current_active_session != u32::MAX && session_id != current_active_session {
                 corporate_pin = None;
@@ -734,7 +739,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                                     h_process = process;
                                     session_id = target.id;
                                     stored_usid = Some(session_id);
-                                    corporate_pin = Some((session_id, Instant::now()));
+                                    corporate_pin = Some((target, Instant::now()));
                                     log::info!("Corporate capture switched to Windows session {session_id}");
                                 }
                             }

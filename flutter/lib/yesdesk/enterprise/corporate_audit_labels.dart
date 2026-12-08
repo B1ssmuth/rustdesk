@@ -1,0 +1,144 @@
+/// Keeps the audit codes intact on the server and translates them for display.
+String corporateAuditLabel(Map entry, String Function(String, String) text) {
+  final action = entry['action']?.toString() ?? '';
+  final outcome = entry['outcome']?.toString() ?? '';
+  final resultAction = action.endsWith('_result')
+      ? action.substring(0, action.length - 7)
+      : action;
+  final verb = _actions[resultAction];
+  final prefix = outcome.startsWith('receipt=')
+      ? outcome.split(':').skip(1).join(':')
+      : outcome;
+  final colon = prefix.indexOf(':');
+  final status = colon == -1 ? prefix : prefix.substring(0, colon);
+  final result = _outcomes[status];
+  final label = verb == null
+      ? text(action, 'Событие аудита ($action)')
+      : text(verb.$1, verb.$2);
+  final state = result == null
+      ? text(outcome, 'Статус ($outcome)')
+      : text(result.$1, result.$2);
+  final context =
+      result != null && colon >= 0 ? prefix.substring(colon + 1).trim() : '';
+  return [label, state, if (context.isNotEmpty) context].join(' · ');
+}
+
+const _actions = {
+  'login': ('Sign-in', 'Вход'),
+  'ad_login': ('AD sign-in', 'Вход через AD'),
+  'logout': ('Sign-out', 'Выход'),
+  'ad_totp_setup': ('TOTP setup', 'Настройка TOTP'),
+  'ad_session_revoked': ('Session revocation', 'Отзыв сеанса'),
+  'session_grant_issue': ('Grant issuance', 'Выдача допуска'),
+  'session_grant_identity': (
+    'Operator identification',
+    'Проверка личности оператора'
+  ),
+  'session_grant_redeem': ('Grant redemption', 'Применение допуска'),
+  'session_grant_status': ('Grant validation', 'Проверка допуска'),
+  'session_grant_revoke': ('Grant revocation', 'Отзыв допуска'),
+  'connection_consent': ('Attended connection', 'Подключение с подтверждением'),
+  'connection_unattended': (
+    'Unattended connection',
+    'Подключение без подтверждения'
+  ),
+  'windows_events_system': ('System log', 'Журнал системы'),
+  'windows_events_application': ('Application log', 'Журнал приложений'),
+  'windows_events_security': ('Security log', 'Журнал безопасности'),
+  'windows_process_list': ('Process list', 'Список процессов'),
+  'windows_process_stop': ('Process termination', 'Завершение процесса'),
+  'windows_service_list': ('Service list', 'Список служб'),
+  'windows_service_start': ('Service start', 'Запуск службы'),
+  'windows_service_stop': ('Service stop', 'Остановка службы'),
+  'windows_service_restart': ('Service restart', 'Перезапуск службы'),
+  'windows_service_mode': (
+    'Service startup mode',
+    'Изменение типа запуска службы'
+  ),
+  'windows_terminal_powershell': ('PowerShell', 'PowerShell'),
+  'windows_terminal_cmd': ('CMD', 'CMD'),
+  'windows_deployment_plan': ('Deployment plan', 'План развёртывания'),
+  'windows_deployment_status': ('Deployment status', 'Статус развёртывания'),
+  'read_device_history': ('Usage history', 'История использования'),
+  'read_device_monitoring': ('Monitoring', 'Мониторинг'),
+  'read_device_programs': ('Installed programs', 'Установленные программы'),
+  'revoke_agent': ('Agent revocation', 'Отзыв регистрации агента'),
+  'set_corporate_policy': (
+    'Corporate access policy',
+    'Политика корпоративного доступа'
+  ),
+  'register_transport': ('Transport registration', 'Регистрация транспорта'),
+  'software_access': ('Software access', 'Доступ к ПО'),
+  'software_package_approve': ('Package approval', 'Утверждение пакета'),
+  'software_package_upload': ('Package upload', 'Загрузка пакета'),
+  'software_category_save': ('Save category', 'Сохранение категории'),
+  'software_product_save': ('Save product', 'Сохранение программы'),
+  'software_product_archive': ('Archive product', 'Архивирование программы'),
+  'software_inventory_refresh': (
+    'Request software inventory',
+    'Запрос инвентаризации ПО'
+  ),
+  'software_job_gpo_verified': ('Verify GPO', 'Проверка GPO'),
+  'software_job_create': ('Create deployment', 'Создание задания'),
+  'software_job_complete': ('Complete deployment', 'Выполнение задания'),
+  'software_job_cancel': ('Cancel deployment', 'Отмена задания'),
+  'software_job_retry': ('Retry deployment', 'Повтор задания'),
+};
+
+const _outcomes = {
+  'ad_mfa': ('AD + TOTP confirmed', 'Вход AD + TOTP подтверждён'),
+  'allowed': ('Allowed', 'Разрешено'),
+  'authorized': ('Authorized', 'Авторизовано'),
+  'completed': ('Completed', 'Выполнено'),
+  'unconfirmed': ('Unconfirmed', 'Результат не подтверждён'),
+  'confirmed': ('Confirmed', 'Подтверждено'),
+  'started': ('Started', 'Начато'),
+  'issued': ('Issued', 'Выдан'),
+  'consumed': ('Redeemed', 'Применён'),
+  'revoked': ('Revoked', 'Отозван'),
+  'denied': ('Denied', 'Отказано'),
+  'expired': ('Expired', 'Истёк срок действия'),
+  'role_denied': ('Permission denied', 'Недостаточно полномочий'),
+  'launch_allowed': ('Connection allowed', 'Подключение разрешено'),
+  'directory_unavailable': ('Directory unavailable', 'AD недоступна'),
+  'directory_entitlement_revoked': (
+    'AD authorization revoked',
+    'Полномочия AD отозваны'
+  ),
+  'entitlement_revoked': ('Authorization revoked', 'Полномочия отозваны'),
+  'entitlement_denied': ('Authorization denied', 'Полномочия не подтверждены'),
+  'operator_session_denied': (
+    'Invalid operator session',
+    'Сеанс оператора недействителен'
+  ),
+  'endpoint_proof_denied': (
+    'Endpoint verification failed',
+    'Проверка целевой машины не пройдена'
+  ),
+  'context_mismatch': (
+    'Grant context changed',
+    'Параметры подключения изменились'
+  ),
+  'grant_unavailable': ('Grant unavailable', 'Допуск недоступен'),
+  'invalid_signature_or_format': (
+    'Invalid grant signature or format',
+    'Подпись или формат допуска недействительны'
+  ),
+  'managed_grant_required': (
+    'Managed grant required',
+    'Требуется управляемый допуск'
+  ),
+  'connection_already_issued': ('Grant already issued', 'Допуск уже выдан'),
+  'unattended_disabled': (
+    'Unattended disabled',
+    'Доступ без подтверждения отключён'
+  ),
+  'queued': ('Queued', 'В очереди'),
+  'approved': ('Approved', 'Утверждено'),
+  'verified': ('Verified', 'Проверено'),
+  'requires_msi': ('MSI required', 'Требуется MSI'),
+  'saved': ('Saved', 'Сохранено'),
+  'archived': ('Archived', 'Архивировано'),
+  'cancelled': ('Cancelled', 'Отменено'),
+  'inventory_verified': ('Inventory verified', 'Инвентаризация подтверждена'),
+};

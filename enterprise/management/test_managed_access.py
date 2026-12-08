@@ -412,6 +412,24 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertEqual(cli.get(path + "/history", headers=auth, params={"transport": "console"}).json(), [])
             self.assertIn("read_device_programs",
                           [entry["action"] for entry in cli.get(path + "/audit", headers=auth).json()])
+            # Reconnecting to the same Windows logon starts a separate interval.
+            resumed = [
+                dict(usage, event_id=str(uuid4()), kind=kind, observed_at=when.isoformat())
+                for kind, when in (
+                    ("rdp_connect", now - timedelta(seconds=90)),
+                    ("lock", now - timedelta(seconds=60)),
+                    ("unlock", now - timedelta(seconds=45)),
+                    ("rdp_disconnect", now - timedelta(seconds=15)),
+                )
+            ]
+            self.assertEqual(cli.post(submission, headers=agent, json={
+                **report, "cpu_percent": 60, "usage_events": [*events, *resumed],
+            }).status_code, 200)
+            result = cli.get(path + "/history", headers=auth, params={"transport": "rdp"})
+            intervals = [(datetime.fromisoformat(event["ended_at"]) -
+                          datetime.fromisoformat(event["started_at"])).total_seconds()
+                         for event in result.json() if event["started_at"] is not None]
+            self.assertEqual(intervals, [30, 30, 180])
             with psycopg.connect(database_url()) as db:
                 db.execute("UPDATE windows_monitoring SET received_at=now()-interval '3 minutes' WHERE device_id=%s",
                            (payload.machine_guid,))
@@ -453,7 +471,7 @@ class ManagedAccessTests(unittest.TestCase):
 
             nonce, token, claims = issue_grant()
             # Session binding survives issuance through redemption and status checks.
-            session = "8:134000000000000000:1"
+            session = "1:134000000000000000:1"
             switched_nonce, switched_token, switched_claims = issue_grant(session)
             self.assertEqual(switched_claims["windows_session"], session)
             for incorrect in (None, "9:134000000000000000:1"):
@@ -465,6 +483,14 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertEqual(response.status_code, 204, response.text)
             self.assertEqual(cli.post(grants + "/status", json=proof(
                 "status", switched_nonce, switched_token, windows_session=session)).status_code, 204)
+
+            console_session = "3:0:0"
+            console_nonce, console_grant, console_claims = issue_grant(console_session)
+            self.assertEqual(console_claims["windows_session"], console_session)
+            self.assertEqual(cli.post(grants + "/identity", json=proof(
+                "identity", console_nonce, console_grant, windows_session=console_session)).status_code, 200)
+            self.assertEqual(cli.post(grants + "/redeem", json=proof(
+                "redeem", console_nonce, console_grant, windows_session=console_session)).status_code, 204)
 
             unverified = cli.post(grants + "/identity", json=proof("redeem", nonce, token))
             self.assertEqual(unverified.status_code, 403)

@@ -18,6 +18,7 @@ void main() {
     final launched = <(String, String, String, String)>[];
     var allow = false;
     var includeRdp = false;
+    var includeConsoleUser = true;
     final session = CorporateSession(
       managementUrl: 'https://management.example.test',
       request: (_, __, ___, ____) async => {
@@ -71,16 +72,17 @@ void main() {
                   'yesdesk_id': id,
                   'endpoint_key': endpoint,
                   'windows_sessions': [
-                    {
-                      'session_id': 1,
-                      'logon_us': 1321038820000000,
-                      'username': 'Local user',
-                      'transport': 'console',
-                      'state': 'active',
-                    },
+                    if (includeConsoleUser)
+                      {
+                        'session_id': 3,
+                        'logon_us': 1321038820000000,
+                        'username': 'Local user',
+                        'transport': 'console',
+                        'state': 'active',
+                      },
                     if (includeRdp)
                       {
-                        'session_id': 7,
+                        'session_id': 1,
                         'logon_us': 1321038830000000,
                         'username': 'Remote user',
                         'transport': 'rdp',
@@ -110,7 +112,7 @@ void main() {
     allow = true;
     await tester.tap(connect);
     await tester.pumpAndSettle();
-    expect(launched, [(id, device, endpoint, '1:1321038820000000:0')]);
+    expect(launched, [(id, device, endpoint, '3:1321038820000000:0')]);
     includeRdp = true;
     await tester.tap(connect);
     await tester.pumpAndSettle();
@@ -120,7 +122,16 @@ void main() {
     expect(launched, hasLength(1));
     await tester.tap(find.text('RDP · Remote user'));
     await tester.pumpAndSettle();
-    expect(launched.last, (id, device, endpoint, '7:1321038830000000:1'));
+    expect(launched.last, (id, device, endpoint, '1:1321038830000000:1'));
+    includeConsoleUser = false;
+    await tester.tap(connect);
+    await tester.pumpAndSettle();
+    expect(find.text('Console'), findsOneWidget);
+    expect(find.text('Sign-in screen'), findsOneWidget);
+    expect(find.text('RDP · Remote user'), findsOneWidget);
+    await tester.tap(find.text('Console'));
+    await tester.pumpAndSettle();
+    expect(launched.last, (id, device, endpoint, 'console'));
     await tester.tap(find.text('Connect by ID'));
     await tester.pumpAndSettle();
     expect(ordinary, [id]);

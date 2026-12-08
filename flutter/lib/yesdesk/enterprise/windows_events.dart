@@ -96,7 +96,7 @@ class _WindowsEventsState extends State<WindowsEvents> {
         _loaded = true;
       });
     } catch (error) {
-      if (mounted) setState(() => _error = error.toString());
+      if (mounted) setState(() => _error = windowsAdminError(error, t));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -146,7 +146,7 @@ class _WindowsEventsState extends State<WindowsEvents> {
         ),
       );
     } catch (error) {
-      if (mounted) setState(() => _error = error.toString());
+      if (mounted) setState(() => _error = windowsAdminError(error, t));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -171,7 +171,7 @@ class _WindowsEventsState extends State<WindowsEvents> {
         flush: true,
       );
     } catch (error) {
-      if (mounted) setState(() => _error = error.toString());
+      if (mounted) setState(() => _error = windowsAdminError(error, t));
     }
   }
 

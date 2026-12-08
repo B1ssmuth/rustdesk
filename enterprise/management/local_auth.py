@@ -954,38 +954,45 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
             raise HTTPException(422, "Invalid history date range")
         write_audit(db, user["username"], "read_device_history", device_id, "allowed")
         return db.execute(
-            """SELECT * FROM (
+            """WITH live_sessions AS (
+                 SELECT w.*, w.current AND COALESCE(d.windows_inventory_known,false)
+                         AND d.agent_hash IS NOT NULL
+                         AND COALESCE(d.last_heartbeat > now()-interval '2 minutes',false) AS live
+                 FROM windows_sessions w JOIN devices d ON d.id=w.device_id
+                 WHERE d.id=%(device)s AND d.enabled
+               ), usage_events AS (
+                 SELECT e.*,
+                        lag(e.kind) OVER session_order AS previous_kind,
+                        lead(e.observed_at) OVER session_order AS next_event_at
+                 FROM windows_usage_events e JOIN devices d ON d.id=e.device_id
+                 WHERE d.id=%(device)s AND d.enabled
+                 WINDOW session_order AS (
+                     PARTITION BY e.session_id,e.user_sid,e.logon_at
+                     ORDER BY e.observed_at,e.received_at,e.event_id
+                 )
+               ), usage AS (
+                 SELECT e.*, CASE WHEN e.kind IN ('rdp_connect','local_logon')
+                                       OR (e.kind='unlock' AND e.previous_kind='lock')
+                                  THEN e.observed_at END AS started_at
+                 FROM usage_events e
+               )
+               SELECT * FROM (
                  SELECT w.user_sid AS employee_sid,w.username,COALESCE(u.display_name,w.username) AS display_name,
                         CASE WHEN w.ended_at IS NOT NULL OR w.absent_at IS NOT NULL THEN 'ended'
-                             WHEN NOT w.current OR NOT COALESCE(d.windows_inventory_known,false)
-                                  OR d.agent_hash IS NULL OR d.last_heartbeat IS NULL
-                                  OR d.last_heartbeat <= now()-interval '2 minutes' THEN 'unknown'
-                             ELSE w.state END AS kind,
+                             WHEN NOT w.live THEN 'unknown' ELSE w.state END AS kind,
                         w.transport,w.logon_at AS observed_at,w.last_seen AS received_at,
-                        w.logon_at AS started_at,w.ended_at,
-                        w.current AND COALESCE(d.windows_inventory_known,false)
-                          AND d.agent_hash IS NOT NULL
-                          AND COALESCE(d.last_heartbeat > now()-interval '2 minutes',false) AS current
-                 FROM windows_sessions w JOIN devices d ON d.id=w.device_id
-                 LEFT JOIN ad_catalog_users u ON u.sid=w.user_sid
-                 WHERE d.id=%(device)s AND d.enabled
+                        NULL::timestamptz AS started_at,w.ended_at,w.live AS current
+                 FROM live_sessions w LEFT JOIN ad_catalog_users u ON u.sid=w.user_sid
                  UNION ALL
                  SELECT e.user_sid,e.username,COALESCE(u.display_name,e.username),e.kind,e.transport,
-                        e.observed_at,e.received_at,
-                        CASE WHEN e.kind IN ('rdp_connect','lock') THEN e.observed_at END,
-                        CASE WHEN closing.kind NOT IN ('rdp_connect','lock') THEN closing.observed_at END,false
-                 FROM windows_usage_events e JOIN devices d ON d.id=e.device_id
-                 LEFT JOIN ad_catalog_users u ON u.sid=e.user_sid
-                 LEFT JOIN LATERAL (
-                     SELECT c.observed_at,c.kind FROM windows_usage_events c
-                     WHERE c.device_id=e.device_id AND c.session_id=e.session_id
-                       AND c.user_sid=e.user_sid AND c.logon_at=e.logon_at
-                       AND c.observed_at>e.observed_at
-                       AND ((e.kind='rdp_connect' AND c.kind IN ('rdp_disconnect','logoff','rdp_connect'))
-                            OR (e.kind='lock' AND c.kind IN ('unlock','logoff','lock')))
-                     ORDER BY c.observed_at,c.event_id LIMIT 1
-                 ) closing ON e.kind IN ('rdp_connect','lock')
-                 WHERE d.id=%(device)s AND d.enabled
+                        e.observed_at,e.received_at,e.started_at,
+                        CASE WHEN e.started_at IS NOT NULL
+                             THEN LEAST(e.next_event_at,w.ended_at) END,
+                        e.started_at IS NOT NULL AND e.next_event_at IS NULL
+                          AND COALESCE(w.live AND w.state='active' AND w.ended_at IS NULL,false)
+                 FROM usage e LEFT JOIN ad_catalog_users u ON u.sid=e.user_sid
+                 LEFT JOIN live_sessions w ON w.session_id=e.session_id AND w.user_sid=e.user_sid
+                   AND w.logon_at=e.logon_at
                  UNION ALL
                  SELECT s.employee_sid,e.username,e.display_name,s.kind,s.transport,s.observed_at,s.received_at,
                         NULL,NULL,false

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 
 import '../ssh/controllers/ssh_tab.dart';
@@ -56,7 +58,7 @@ class _WindowsTerminalState extends State<WindowsTerminal>
       );
       if (!mounted || login == null) return;
       if (!RegExp(r'^S-1-[0-9]+(?:-[0-9]+)+$').hasMatch(access.sid)) {
-        throw const FormatException('Invalid operator SID');
+        throw const WindowsAdminFailure('windows_identity');
       }
       final name = cmd ? 'CMD' : 'PowerShell';
       final tab = SshTab(
@@ -76,9 +78,14 @@ class _WindowsTerminalState extends State<WindowsTerminal>
       final launch = cmd
           ? r'''& "$env:SystemRoot\System32\cmd.exe" /d /q /k 'chcp 65001 >nul' '''
           : r'''& "$PSHOME\powershell.exe" -NoLogo -NoProfile ''';
+      final identityError = base64Encode(utf8.encode(l.text(
+          'Windows authenticated a different account.',
+          'Windows приняла учётную запись с другим SID.')));
       final script = '''
 if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne '${access.sid}') {
-    throw 'Windows OpenSSH identity does not match the YES Desk operator.'
+    [Console]::Error.WriteLine([Text.Encoding]::UTF8.GetString(
+        [Convert]::FromBase64String('$identityError')))
+    exit 1
 }
 [Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new(\$false)
 $launch
@@ -110,7 +117,16 @@ $launch
                 ),
                 ended: ended,
               );
-              if (value?.keyPath == null) return null;
+              if (value?.keyPath == null || !mounted) return null;
+              try {
+                final current = await widget.admin.terminalAccess(cmd);
+                if (current != access)
+                  throw const WindowsAdminFailure('host_changed');
+              } catch (error) {
+                if (mounted)
+                  setState(() => _error = windowsAdminError(error, l.text));
+                return null;
+              }
               return (
                 path: value!.keyPath!,
                 passphrase: value.secret.isEmpty ? null : value.secret
@@ -118,10 +134,11 @@ $launch
             },
             challenge: (_, __) async => null,
           ),
-          terminalCommand: 'powershell.exe -NoLogo -NoProfile -EncodedCommand '
+          terminalCommand:
+              'powershell.exe -NoLogo -NoProfile -OutputFormat Text -EncodedCommand '
               '${WindowsAdmin.encodePowerShell(script)}');
     } catch (error) {
-      if (mounted) setState(() => _error = error.toString());
+      if (mounted) setState(() => _error = windowsAdminError(error, l.text));
     } finally {
       if (mounted) setState(() => _opening = false);
     }

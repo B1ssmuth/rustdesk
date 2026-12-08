@@ -53,7 +53,7 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
       final result = await widget.admin.run('process_list', _asset);
       if (mounted) setState(() => _rows = (result['rows'] as List).cast<Map>());
     } catch (error) {
-      if (mounted) setState(() => _error = error.toString());
+      if (mounted) setState(() => _error = windowsAdminError(error, t));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -106,7 +106,7 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
         });
       }
     } catch (error) {
-      if (mounted) setState(() => _error = error.toString());
+      if (mounted) setState(() => _error = windowsAdminError(error, t));
     } finally {
       if (mounted) setState(() => _busy = false);
     }

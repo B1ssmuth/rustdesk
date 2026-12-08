@@ -11,6 +11,7 @@ import '../ssh/widgets/ssh_strings.dart';
 import '../date_time.dart';
 
 import 'corporate_session.dart';
+import 'corporate_audit_labels.dart';
 import 'device_monitoring.dart';
 import 'windows_admin.dart';
 import 'software_workspace.dart';
@@ -91,6 +92,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   bool _showCardTab = false;
   String? _notice;
   bool _treeVisible = true;
+  bool _winrmHttps = false;
   bool _launching = false;
   bool _legacyWorkspace = false;
   int? _softwareTab;
@@ -377,8 +379,18 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     final id = row['yesdesk_id'] as String?;
     final deviceId = row['device_id'];
     final adId = row['ad_id'];
+    final host = row['dns_name'] as String?;
     final windows = Platform.isWindows && adId is String
-        ? WindowsAdmin(adId, request)
+        ? WindowsAdmin(adId, request,
+            credentialHost: _winrmHttps ? host : null,
+            promptCredential: _winrmHttps
+                ? () => showDialog<WindowsCredential>(
+                    context: context,
+                    builder: (_) => WindowsCredentialDialog(
+                        host: host ?? '',
+                        login: _session.profile?['login'] as String? ?? '',
+                        text: t))
+                : null)
         : null;
     final audit = _session.canReadAudit;
     final terminal =
@@ -415,6 +427,16 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                       ),
                     ]),
             ),
+            if (windows != null)
+              SwitchListTile(
+                dense: true,
+                title: Text(t('Separate Windows sign-in via WinRM HTTPS',
+                    'Отдельный вход Windows через WinRM HTTPS')),
+                value: _winrmHttps,
+                onChanged: host == null || host.isEmpty
+                    ? null
+                    : (value) => setState(() => _winrmHttps = value),
+              ),
             TabBar(isScrollable: true, tabs: [
               Tab(text: t('Overview', 'Обзор')),
               Tab(text: t('Usage history', 'История использования')),
@@ -742,7 +764,9 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
             (transport, username, state);
       }
     }
-    if (choices.isEmpty) return 'console';
+    if (!choices.values.any((choice) => choice.$1 == 'console')) {
+      choices['console'] = ('console', '', 'sign_in');
+    }
     if (choices.length == 1) return choices.keys.single;
     return showDialog<String>(
       context: context,
@@ -756,11 +780,13 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                 leading: Icon(choice.value.$1 == 'rdp'
                     ? Icons.desktop_windows_outlined
                     : Icons.computer_outlined),
-                title: Text(
-                    '${choice.value.$1 == 'rdp' ? 'RDP' : 'Console'} · ${choice.value.$2}'),
-                subtitle: Text(choice.value.$3 == 'locked'
-                    ? t('Locked', 'Заблокирован')
-                    : t('Active', 'Активен')),
+                title: Text('${choice.value.$1 == 'rdp' ? 'RDP' : 'Console'}'
+                    '${choice.value.$2.isEmpty ? '' : ' · ${choice.value.$2}'}'),
+                subtitle: Text(switch (choice.value.$3) {
+                  'locked' => t('Locked', 'Заблокирован'),
+                  'sign_in' => t('Sign-in screen', 'Экран входа'),
+                  _ => t('Active', 'Активен'),
+                }),
               ),
             ),
           TextButton(
@@ -796,12 +822,19 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
       }
     } catch (error) {
       if (mounted) {
-        final denied = error is CorporateApiError && error.statusCode == 403;
-        setState(() => _notice = denied
-            ? t('Unattended access to this computer was denied.',
-                'Доступ без подтверждения к этому компьютеру запрещён.')
-            : t('Could not start unattended access.',
-                'Не удалось начать подключение без подтверждения.'));
+        final status = error is CorporateApiError ? error.statusCode : null;
+        setState(() => _notice = switch (status) {
+              401 =>
+                t('Sign in to YES Desk again.', 'Войдите в YES Desk заново.'),
+              403 => t('Unattended access to this computer was denied.',
+                  'Доступ без подтверждения к этому компьютеру запрещён.'),
+              404 => t('The computer is no longer available.',
+                  'Компьютер больше недоступен.'),
+              503 => t('Could not verify access in AD.',
+                  'Не удалось проверить доступ в AD.'),
+              _ => t('Could not start unattended access.',
+                  'Не удалось начать подключение без подтверждения.'),
+            });
       }
     } finally {
       if (mounted) setState(() => _launching = false);
@@ -1177,7 +1210,7 @@ class _DeviceAuditState extends State<_DeviceAudit> {
                 itemBuilder: (_, index) {
                   final entry = entries[index] as Map;
                   return ListTile(
-                    title: Text('${entry['action']} · ${entry['outcome']}'),
+                    title: Text(corporateAuditLabel(entry, widget.text)),
                     subtitle: Text([
                       entry['actor_display_name'] ?? entry['actor'],
                       formatYesDeskTime(entry['recorded_at'], seconds: true),
