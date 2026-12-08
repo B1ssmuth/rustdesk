@@ -26,6 +26,7 @@ from psycopg.rows import dict_row
 
 from ad_login import verify_ad
 import managed_ad
+import software_deployment
 from settings import database_url
 
 
@@ -294,6 +295,8 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
 
     def account(db: Db, cred: Cred):
         return current_local(db, cred.credentials)
+
+    software_deployment.install_routes(app, Db, account, write_audit)
 
     def admin(user: Annotated[dict, Depends(account)]):
         if user["role"] != "admin":
