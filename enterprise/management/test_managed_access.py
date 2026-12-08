@@ -1,3 +1,6 @@
+import hashlib
+import hmac
+import json
 import base64
 from datetime import datetime, timedelta, timezone
 import os
@@ -285,6 +288,99 @@ class ManagedAccessTests(unittest.TestCase):
             raise ValueError("Use the disposable yesdesk_enterprise_test database for this suite")
         migrate()
 
+    def verify_native_jobs(self, cli, device_id, auth, agent, member):
+        route = f"/v2/devices/{device_id}/native-windows"
+        agent_route = f"/v2/agents/{device_id}/native-windows"
+        nonce = "e" * 48
+
+        def poll():
+            response = cli.post(agent_route + "/poll", headers=agent, json={"nonce": nonce})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()["job"]
+
+        def queue(operation="process_list", **kwargs):
+            return cli.post(route + "/jobs", headers=auth, json={"operation": operation, **kwargs})
+
+        def enqueue(operation="process_list", **kwargs):
+            response = queue(operation, **kwargs)
+            self.assertEqual(response.status_code, 201, response.text)
+            return response.json()["id"]
+
+        self.assertEqual(cli.get(route, headers=auth).json()["status"], "unsupported")
+        self.assertEqual(queue().status_code, 409)
+        self.assertEqual(cli.post(f"/v2/agents/{uuid4()}/native-windows/poll", headers=agent,
+                                  json={"nonce": nonce}).status_code, 403)
+        self.assertIsNone(poll())
+        self.assertEqual(cli.get(route, headers=auth).json()["status"], "ready")
+        self.assertEqual(queue("shell", arguments={"command": "ignored"}).status_code, 422)
+        self.assertEqual(queue("process_stop", arguments={"pid": 42, "started": "20260101000000000000"})
+                         .status_code, 422)
+        self.assertEqual(queue("process_stop", confirmed=True, arguments={"pid": 4, "started": "20260101000000000000"})
+                         .status_code, 422)
+        self.assertEqual(queue("events_security").status_code, 403)
+        self.assertEqual(queue("power_shutdown", confirmed=True).status_code, 403)
+
+        job = enqueue()
+        wrong_endpoint = f"/v2/devices/{uuid4()}/native-windows/jobs/{job}"
+        self.assertEqual(cli.get(wrong_endpoint, headers=auth).status_code, 404)
+        bundle = poll()
+        raw = base64.b64decode(bundle["payload"])
+        proof = hmac.new(b"M" * 43, b"YES Desk native job v1\n" + raw, hashlib.sha256).hexdigest()
+        self.assertEqual(bundle["mac"], proof)
+        task = json.loads(raw)
+        self.assertEqual((task["id"], task["device_id"], task["operator_sid"], task["nonce"]),
+                         (job, device_id, OPERATOR_SID, nonce))
+        self.assertEqual(task["operation"], "process_list")
+        self.assertIsNone(poll())
+        self.assertEqual(cli.delete(route + "/jobs/" + job, headers=auth).status_code, 409)
+        report = agent_route + "/jobs/" + job + "/result"
+        outcome = {"outcome": "completed", "data": {"rows": []}}
+        self.assertEqual(cli.post(report, headers=agent, json={**outcome, "nonce": "f" * 48}).status_code, 403)
+        self.assertEqual(cli.post(report, headers=agent, json={**outcome, "nonce": nonce}).status_code, 200)
+        self.assertEqual(cli.post(report, headers=agent, json={**outcome, "nonce": nonce}).status_code, 200)
+        self.assertEqual(cli.get(route + "/jobs/" + job, headers=auth).json()["state"], "completed")
+
+        job = enqueue()
+        self.assertEqual(cli.delete(route + "/jobs/" + job, headers=auth).json()["state"], "cancelled")
+        self.assertIsNone(poll())
+        job = enqueue()
+        with psycopg.connect(database_url()) as db:
+            db.execute("UPDATE native_windows_jobs SET expires_at=now()-interval '1 second' WHERE id=%s", (job,))
+        self.assertIsNone(poll())
+        self.assertEqual(cli.get(route + "/jobs/" + job, headers=auth).json()["state"], "expired")
+
+        with patch.dict(os.environ, {"YESDESK_AGENT_POWER_ENABLED": "1"}):
+            power = enqueue("power_restart", confirmed=True)
+            self.assertIsNotNone(poll())
+            response = cli.post(agent_route + f"/jobs/{power}/result", headers=agent, json={
+                "nonce": nonce, "outcome": "completed",
+                "data": {"scheduled": True, "seconds": 45, "restart": True},
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(cli.get(route + "/jobs/" + power, headers=auth).json()["state"], "scheduled")
+            with psycopg.connect(database_url()) as db:
+                db.execute("UPDATE native_windows_jobs SET scheduled_at=now()-interval '10 seconds' WHERE id=%s",
+                           (power,))
+            response = cli.post("/v2/agents/monitoring", headers=agent, json={
+                "machine_guid": device_id, "uptime_seconds": 1,
+                "booted_at": datetime.now(timezone.utc).isoformat(),
+                "gpus": [], "mac_addresses": [], "disks": [],
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            observed = cli.get(route + "/jobs/" + power, headers=auth).json()
+            self.assertEqual(observed["state"], "completed")
+            self.assertTrue(observed["result"]["restart_observed"])
+
+        job = enqueue()
+        permission = member.return_value
+        try:
+            member.return_value = {"audit"}
+            self.assertIsNone(poll())
+            self.assertEqual(cli.get(route + "/jobs/" + job, headers=auth).status_code, 403)
+        finally:
+            member.return_value = permission
+        self.assertEqual(cli.get(route + "/jobs/" + job, headers=auth).json()["state"], "cancelled")
+
     def test_enrollment_launch_retry_and_live_revocation(self):
         secrets = TemporaryDirectory()
         self.addCleanup(secrets.cleanup)
@@ -436,6 +532,7 @@ class ManagedAccessTests(unittest.TestCase):
             stale = cli.get(monitoring, headers=auth).json()
             self.assertFalse(stale["fresh"])
             self.assertEqual(stale["metrics"]["cpu_percent"], 60)
+            self.verify_native_jobs(cli, device_id, auth, agent, member)
 
             def proof(purpose, nonce, grant=None, *, timestamp=None, signing_key=endpoint,
                       windows_session=None):

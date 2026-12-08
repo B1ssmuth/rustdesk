@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'windows_admin.dart';
+import 'management_table.dart';
 
 class WindowsServices extends StatefulWidget {
   const WindowsServices({super.key, required this.admin, required this.text});
@@ -17,6 +18,8 @@ class _WindowsServicesState extends State<WindowsServices> {
   List<Map> _rows = [];
   Set<String> _allowed = {};
   String _query = '';
+  String? _state;
+  bool _truncated = false;
   String? _error;
   bool _busy = false;
 
@@ -57,7 +60,9 @@ class _WindowsServicesState extends State<WindowsServices> {
               .toString()
               .toLowerCase()
               .compareTo(b['display'].toString().toLowerCase()));
+        _truncated = response['truncated'] == true;
         _allowed = (response['allowed'] as List).cast<String>().toSet();
+        if (!_rows.any((row) => row['status'] == _state)) _state = null;
       });
     } catch (error) {
       if (mounted) setState(() => _error = windowsAdminError(error, t));
@@ -101,56 +106,99 @@ class _WindowsServicesState extends State<WindowsServices> {
     });
   }
 
+  String _stateLabel(Object? state) => switch (state) {
+        'Running' => t('Running', 'Работает'),
+        'Stopped' => t('Stopped', 'Остановлена'),
+        'Paused' => t('Paused', 'Приостановлена'),
+        'Start Pending' || 'StartPending' => t('Starting', 'Запускается'),
+        'Stop Pending' || 'StopPending' => t('Stopping', 'Останавливается'),
+        _ => state?.toString() ?? '—',
+      };
+
   @override
   Widget build(BuildContext context) {
     final rows = _rows
         .where((row) =>
-            '${row['name']} ${row['display']}'.toLowerCase().contains(_query))
+            (_state == null || row['status'] == _state) &&
+            '${row['name']} ${row['display']} ${row['description']}'
+                .toLowerCase()
+                .contains(_query))
         .toList();
     final actions = _actions;
     return Column(children: [
       Padding(
         padding: const EdgeInsets.all(8),
-        child: Row(children: [
-          SizedBox(
-            width: 220,
-            child: TextField(
-              decoration: InputDecoration(labelText: t('Search', 'Поиск')),
-              onChanged: (value) =>
-                  setState(() => _query = value.trim().toLowerCase()),
-            ),
-          ),
-          IconButton(
-            onPressed: _busy ? null : () => _run('service_list'),
-            tooltip: t('Refresh', 'Обновить'),
-            icon: const Icon(Icons.refresh),
-          ),
-        ]),
+        child: Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            children: [
+              SizedBox(
+                width: 220,
+                child: TextField(
+                  decoration: InputDecoration(labelText: t('Search', 'Поиск')),
+                  onChanged: (value) =>
+                      setState(() => _query = value.trim().toLowerCase()),
+                ),
+              ),
+              DropdownButton<String>(
+                value: _state,
+                hint: Text(t('All states', 'Все состояния')),
+                items: [
+                  DropdownMenuItem<String>(
+                      child: Text(t('All states', 'Все состояния'))),
+                  for (final state in _rows
+                      .map((row) => row['status'])
+                      .whereType<String>()
+                      .toSet())
+                    DropdownMenuItem(
+                        value: state, child: Text(_stateLabel(state))),
+                ],
+                onChanged: (value) => setState(() => _state = value),
+              ),
+              IconButton(
+                onPressed: _busy ? null : () => _run('service_list'),
+                tooltip: t('Refresh', 'Обновить'),
+                icon: const Icon(Icons.refresh),
+              ),
+            ]),
       ),
       if (_busy) const LinearProgressIndicator(),
+      if (_truncated) Text(t('Partial service list', 'Показана часть служб')),
       if (_error case final String error)
         Padding(
             padding: const EdgeInsets.all(8),
             child: SelectableText(error, maxLines: 5)),
       Expanded(
-          child: ListView.builder(
-        itemCount: rows.length,
-        itemBuilder: (context, index) {
-          final row = rows[index];
-          final state = row['status'];
-          final mode = switch (row['mode']) {
-            'Auto' => t('Automatic', 'Автоматически'),
-            'DelayedAuto' =>
-              t('Automatic (delayed)', 'Автоматически (отложенный запуск)'),
-            'Manual' => t('Manual', 'Вручную'),
-            'Disabled' => t('Disabled', 'Отключена'),
-            final value => value.toString(),
-          };
-          return ListTile(
-            dense: true,
-            title: Text('${row['display']}'),
-            subtitle: SelectableText('${row['name']} · $state · $mode'),
-            trailing: PopupMenuButton<String>(
+        child: ManagementTable(
+          headings: [
+            t('Name', 'Название'),
+            t('Service', 'Служба'),
+            t('Description', 'Описание'),
+            t('State', 'Состояние'),
+            t('Startup', 'Тип запуска'),
+          ],
+          rowCount: rows.length,
+          cells: (index) {
+            final row = rows[index];
+            final mode = switch (row['mode']) {
+              'Auto' => t('Automatic', 'Автоматически'),
+              'DelayedAuto' =>
+                t('Automatic (delayed)', 'Автоматически (отложенный запуск)'),
+              'Manual' => t('Manual', 'Вручную'),
+              'Disabled' => t('Disabled', 'Отключена'),
+              final value => value?.toString() ?? '—',
+            };
+            return [
+              row['display']?.toString() ?? '—',
+              row['name']?.toString() ?? '—',
+              row['description']?.toString() ?? '—',
+              _stateLabel(row['status']),
+              mode,
+            ];
+          },
+          action: (index) {
+            final row = rows[index];
+            return PopupMenuButton<String>(
               enabled: !_busy &&
                   _allowed.contains(row['name'].toString().toLowerCase()),
               tooltip: t('Service actions', 'Действия со службой'),
@@ -161,17 +209,17 @@ class _WindowsServicesState extends State<WindowsServices> {
                     value: action.key,
                     enabled: switch (action.key) {
                       'start' =>
-                        state == 'Stopped' && row['mode'] != 'Disabled',
-                      'stop' || 'restart' => state == 'Running',
+                        row['status'] == 'Stopped' && row['mode'] != 'Disabled',
+                      'stop' || 'restart' => row['status'] == 'Running',
                       _ => true,
                     },
                     child: Text(action.value),
                   ),
               ],
-            ),
-          );
-        },
-      )),
+            );
+          },
+        ),
+      ),
     ]);
   }
 }

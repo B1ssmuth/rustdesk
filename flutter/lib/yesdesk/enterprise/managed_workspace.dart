@@ -14,6 +14,7 @@ import 'corporate_session.dart';
 import 'corporate_audit_labels.dart';
 import 'device_monitoring.dart';
 import 'windows_admin.dart';
+import 'windows_power.dart';
 import 'software_workspace.dart';
 import 'windows_events.dart';
 import 'windows_processes.dart';
@@ -92,7 +93,8 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   bool _showCardTab = false;
   String? _notice;
   bool _treeVisible = true;
-  bool _winrmHttps = false;
+  String _windowsMode = 'native';
+  bool get _winrmHttps => _windowsMode == 'https';
   bool _launching = false;
   bool _legacyWorkspace = false;
   int? _softwareTab;
@@ -382,6 +384,8 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     final host = row['dns_name'] as String?;
     final windows = Platform.isWindows && adId is String
         ? WindowsAdmin(adId, request,
+            deviceId: deviceId as String?,
+            native: _windowsMode == 'native',
             credentialHost: _winrmHttps ? host : null,
             promptCredential: _winrmHttps
                 ? () => showDialog<WindowsCredential>(
@@ -428,14 +432,21 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                     ]),
             ),
             if (windows != null)
-              SwitchListTile(
-                dense: true,
-                title: Text(t('Separate Windows sign-in via WinRM HTTPS',
-                    'Отдельный вход Windows через WinRM HTTPS')),
-                value: _winrmHttps,
-                onChanged: host == null || host.isEmpty
-                    ? null
-                    : (value) => setState(() => _winrmHttps = value),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: DropdownButton<String>(
+                  value: _windowsMode,
+                  onChanged: (value) => setState(() => _windowsMode = value!),
+                  items: [
+                    DropdownMenuItem(
+                        value: 'native',
+                        child: Text(t('YES Desk Agent', 'Агент YES Desk'))),
+                    const DropdownMenuItem(
+                        value: 'kerberos', child: Text('WinRM Kerberos')),
+                    const DropdownMenuItem(
+                        value: 'https', child: Text('WinRM HTTPS')),
+                  ],
+                ),
               ),
             TabBar(isScrollable: true, tabs: [
               Tab(text: t('Overview', 'Обзор')),
@@ -478,6 +489,9 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                           '${_value(disk['name'])} · ${_size(disk['bytes'])}',
                     ].join('\n')),
                 _detail(t('Last seen', 'Последняя связь'), lastSeen),
+                if (windows != null && windows.native)
+                  WindowsPower(
+                      key: ValueKey(deviceId), admin: windows, text: t),
                 if (row['agent_registered'] == true)
                   TextFormField(
                       key: ValueKey(row['device_id']),
@@ -552,12 +566,16 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                     child: Text(t('No device audit', 'Нет аудита устройства'))),
               if (windows != null)
                 WindowsEvents(
-                    key: ValueKey(security),
+                    key: ValueKey((security, _windowsMode)),
                     admin: windows,
                     text: t,
                     canReadSecurity: security),
-              if (windows != null) WindowsProcesses(admin: windows, text: t),
-              if (windows != null) WindowsServices(admin: windows, text: t),
+              if (windows != null)
+                WindowsProcesses(
+                    key: ValueKey(_windowsMode), admin: windows, text: t),
+              if (windows != null)
+                WindowsServices(
+                    key: ValueKey(_windowsMode), admin: windows, text: t),
               if (windows != null && terminal)
                 WindowsTerminal(
                     admin: windows, labels: SshStrings(widget.language)),

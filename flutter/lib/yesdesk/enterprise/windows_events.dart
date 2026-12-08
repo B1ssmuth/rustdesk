@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -6,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../date_time.dart';
 import 'windows_admin.dart';
+import 'management_table.dart';
 
 class WindowsEvents extends StatefulWidget {
   const WindowsEvents({
@@ -157,17 +157,35 @@ class _WindowsEventsState extends State<WindowsEvents> {
     final snapshot = List<Map>.of(rows);
     try {
       final path = await FilePicker.platform.saveFile(
-        fileName: 'yesdesk-$channel.json',
+        fileName: 'yesdesk-$channel.csv',
         type: FileType.custom,
-        allowedExtensions: ['json'],
+        allowedExtensions: ['csv'],
       );
       if (path == null) return;
+      String cell(Object? value) {
+        final raw = value?.toString() ?? '';
+        final safe =
+            RegExp(r'^\s*[=+\-@]|^[\t\r\n]').hasMatch(raw) ? "'$raw" : raw;
+        return '"' + safe.replaceAll('"', '""') + '"';
+      }
+
+      const columns = [
+        'time',
+        'eventId',
+        'level',
+        'source',
+        'record',
+        'message'
+      ];
+      final lines = [
+        ['channel', ...columns].map(cell).join(','),
+        for (final row in snapshot)
+          [channel, for (final field in columns) row[field]]
+              .map(cell)
+              .join(','),
+      ];
       await File(path).writeAsString(
-        const JsonEncoder.withIndent('  ').convert({
-          'channel': channel,
-          'computer': widget.admin.computerId,
-          'events': snapshot,
-        }),
+        '\uFEFF' + lines.join('\r\n') + '\r\n',
         flush: true,
       );
     } catch (error) {
@@ -282,19 +300,24 @@ class _WindowsEventsState extends State<WindowsEvents> {
         if (_loaded && _rows.isEmpty)
           Text(t('No matching events', 'События не найдены')),
         Expanded(
-          child: ListView.builder(
-            itemCount: _rows.length,
-            itemBuilder: (context, index) {
+          child: ManagementTable(
+            headings: [
+              t('Time', 'Время'),
+              'Event ID',
+              t('Source', 'Источник'),
+              t('Level', 'Уровень')
+            ],
+            rowCount: _rows.length,
+            cells: (index) {
               final row = _rows[index];
-              return ListTile(
-                dense: true,
-                title: Text('${row['eventId']} · ${row['source']}'),
-                subtitle:
-                    Text('${formatYesDeskTime(row['time'], seconds: true)}'
-                        ' · ${_levels[row['level']] ?? row['level']}'),
-                onTap: _busy ? null : () => _details(row),
-              );
+              return [
+                formatYesDeskTime(row['time'], seconds: true),
+                row['eventId'].toString(),
+                row['source']?.toString() ?? '—',
+                _levels[row['level']] ?? row['level']?.toString() ?? '—',
+              ];
             },
+            onOpen: _busy ? null : (index) => _details(_rows[index]),
           ),
         ),
         if (_more)

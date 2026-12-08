@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'windows_admin.dart';
+import 'management_table.dart';
 
 class WindowsProcesses extends StatefulWidget {
   const WindowsProcesses({super.key, required this.admin, required this.text});
@@ -21,7 +22,8 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
   String _query = '';
   String _sort = 'cpu';
   bool _ascending = false;
-  bool _auto = true;
+  late bool _auto = widget.admin.native;
+  bool _truncated = false;
   bool _busy = false;
   bool _confirming = false;
   String? _error;
@@ -51,7 +53,12 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
     });
     try {
       final result = await widget.admin.run('process_list', _asset);
-      if (mounted) setState(() => _rows = (result['rows'] as List).cast<Map>());
+      if (mounted) {
+        setState(() {
+          _rows = (result['rows'] as List).cast<Map>();
+          _truncated = result['truncated'] == true;
+        });
+      }
     } catch (error) {
       if (mounted) setState(() => _error = windowsAdminError(error, t));
     } finally {
@@ -112,6 +119,21 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
     }
   }
 
+  String _start(String value) {
+    final parts =
+        RegExp(r'^([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})')
+            .firstMatch(value);
+    if (parts == null) return '—';
+    final time = DateTime.utc(
+        int.parse(parts[1]!),
+        int.parse(parts[2]!),
+        int.parse(parts[3]!),
+        int.parse(parts[4]!),
+        int.parse(parts[5]!),
+        int.parse(parts[6]!));
+    return time.toLocal().toString().split('.').first;
+  }
+
   int _compare(Map a, Map b) {
     final left = a[_sort];
     final right = b[_sort];
@@ -141,6 +163,7 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
       'ram': 'RAM',
       'user': t('User', 'Пользователь'),
       'path': t('Program path', 'Путь программы'),
+      'started_at': t('Started', 'Запуск'),
     };
     return Column(children: [
       Padding(
@@ -186,33 +209,36 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
         ),
       ),
       if (_busy) const LinearProgressIndicator(),
+      if (_truncated)
+        Text(t('Partial process list', 'Показана часть процессов')),
       if (_error case final String error)
         Padding(
             padding: const EdgeInsets.all(8),
             child: SelectableText(error, maxLines: 5)),
       Expanded(
-        child: ListView.builder(
-          itemCount: rows.length,
-          itemBuilder: (context, index) {
+        child: ManagementTable(
+          headings: columns.values.toList(),
+          rowCount: rows.length,
+          cells: (index) {
             final row = rows[index];
             final ram = row['ram'] as num?;
-            return ListTile(
-              dense: true,
-              title: Text('${row['name']} · PID ${row['pid']}'),
-              subtitle: SelectableText([
-                'CPU ${row['cpu'] ?? '—'} %',
-                'RAM ${ram == null ? '—' : (ram / (1 << 20)).toStringAsFixed(1)} MiB',
-                '${row['user'] ?? '—'}',
-                '${row['path'] ?? '—'}',
-              ].join(' · ')),
-              trailing: IconButton(
-                tooltip: t('End process', 'Завершить процесс'),
-                icon: const Icon(Icons.stop_circle_outlined),
-                onPressed:
-                    _busy || row['started'] == null ? null : () => _stop(row),
-              ),
-            );
+            return [
+              row['name']?.toString() ?? '—',
+              row['pid'].toString(),
+              row['cpu']?.toString() ?? '—',
+              ram == null ? '—' : (ram / (1 << 20)).toStringAsFixed(1) + ' MiB',
+              row['user']?.toString() ?? '—',
+              row['path']?.toString() ?? '—',
+              _start(row['started_at']?.toString() ?? ''),
+            ];
           },
+          action: (index) => IconButton(
+            tooltip: t('End process', 'Завершить процесс'),
+            icon: const Icon(Icons.stop_circle_outlined),
+            onPressed: _busy || rows[index]['started'] == null
+                ? null
+                : () => _stop(rows[index]),
+          ),
         ),
       ),
     ]);

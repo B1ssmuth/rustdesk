@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../date_time.dart';
+import 'management_table.dart';
 
 class DeviceMonitoring extends StatefulWidget {
   const DeviceMonitoring({
@@ -39,15 +40,37 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         subtitle: SelectableText(_value(value)),
       );
 
+  Widget _usage(String title, String detail, double? value) => ListTile(
+        dense: true,
+        title: Text(title),
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(detail),
+            if (value != null)
+              LinearProgressIndicator(
+                value: value.clamp(0, 1).toDouble(),
+                semanticsLabel: title,
+              ),
+          ],
+        ),
+      );
+
+  double? _fraction(Object? used, Object? total) =>
+      used is num && total is num && total > 0 ? used / total : null;
+
   Widget _metrics(Map snapshot, Map metrics) {
     final metadata = snapshot['metadata'] as Map? ?? {};
     final cpu = metrics['cpu_percent'];
     final uptime = metrics['uptime_seconds'];
     return ListView(children: [
       _detail('CPU', metadata['cpu']),
-      _detail(t('CPU usage', 'Загрузка CPU'), cpu == null ? null : '$cpu%'),
-      _detail(t('RAM used / total', 'RAM занято / всего'),
-          '${_size(metrics['ram_used_bytes'])} / ${_size(metadata['ram_bytes'])}'),
+      _usage(t('CPU usage', 'Загрузка CPU'), cpu == null ? '—' : '$cpu%',
+          _fraction(cpu, 100)),
+      _usage(
+          t('RAM used / total', 'RAM занято / всего'),
+          '${_size(metrics['ram_used_bytes'])} / ${_size(metadata['ram_bytes'])}',
+          _fraction(metrics['ram_used_bytes'], metadata['ram_bytes'])),
       _detail(t('Windows version', 'Версия Windows'), metadata['os']),
       _detail(t('Manufacturer', 'Производитель'), metrics['manufacturer']),
       _detail(t('Model', 'Модель'), metadata['model']),
@@ -56,6 +79,18 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           (metrics['gpus'] as List?)?.join(', ')),
       _detail('IP', (metadata['addresses'] as List?)?.join(', ')),
       _detail('MAC', (metrics['mac_addresses'] as List?)?.join(', ')),
+      for (final nic
+          in (metrics['network_interfaces'] as List? ?? []).whereType<Map>())
+        _detail(
+            nic['name'].toString(),
+            [
+              if (nic['up'] == true)
+                t('Connected', 'Подключён')
+              else
+                t('Down', 'Отключён'),
+              if (nic['mac'] != null) nic['mac'],
+              ...(nic['addresses'] as List? ?? []),
+            ].join(' · ')),
       _detail(
           t('YES Desk client', 'Клиент YES Desk'), metrics['client_version']),
       _detail(t('YES Desk agent', 'Агент YES Desk'), metadata['agent_version']),
@@ -69,9 +104,20 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       _detail(t('Last heartbeat', 'Последняя связь'),
           formatYesDeskTime(snapshot['last_heartbeat'], seconds: true)),
       for (final disk in (metrics['disks'] as List? ?? []).whereType<Map>())
-        _detail('${disk['name']} · ${t('Free / total', 'Свободно / всего')}',
-            '${_size(disk['free_bytes'])} / ${_size(disk['bytes'])}'),
+        _disk(disk),
     ]);
+  }
+
+  Widget _disk(Map disk) {
+    final total = disk['bytes'];
+    final free = disk['free_bytes'];
+    final used = total is num && free is num ? total - free : null;
+    return _usage(
+        disk['name'].toString(),
+        t('Used / free / total', 'Занято / свободно / всего') +
+            ' · ' +
+            [_size(used), _size(free), _size(total)].join(' / '),
+        _fraction(used, total));
   }
 
   Map<String, String> get _columns => {
@@ -164,18 +210,11 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         ),
       ]),
       Expanded(
-        child: ListView.builder(
-          itemCount: rows.length,
-          itemBuilder: (_, index) {
-            final row = rows[index];
-            return ListTile(
-              title: Text(_value(row['name'])),
-              subtitle: Text([
-                for (final key in _columns.keys.skip(1))
-                  if (row[key] != null) '${_columns[key]} · ${row[key]}',
-              ].join('\n')),
-            );
-          },
+        child: ManagementTable(
+          headings: _columns.values.toList(),
+          rowCount: rows.length,
+          cells: (index) =>
+              [for (final key in _columns.keys) _value(rows[index][key])],
         ),
       ),
     ]);

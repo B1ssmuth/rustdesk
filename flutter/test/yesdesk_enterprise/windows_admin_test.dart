@@ -5,6 +5,51 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   String russian(String _, String text) => text;
 
+  test('native operations submit typed jobs and use the persisted result',
+      () async {
+    final calls = <String>[];
+    final admin = WindowsAdmin(
+      'directory-row',
+      (path, {query, String method = 'GET', body}) async {
+        calls.add('$method $path');
+        if (method == 'POST') {
+          expect(body, {
+            'operation': 'process_stop',
+            'arguments': {'pid': 42, 'started': '20260101000000000000'},
+            'confirmed': true,
+          });
+          return {'id': 'job'};
+        }
+        return {
+          'state': 'completed',
+          'result': {'stopped': true}
+        };
+      },
+      deviceId: 'target',
+      native: true,
+    );
+    expect(
+        await admin.run('process_stop', 'unused', {
+          'pid': 42,
+          'started': '20260101000000000000',
+        }),
+        {'stopped': true, 'result_audited': true});
+    expect(calls, [
+      'POST /v2/devices/target/native-windows/jobs',
+      'GET /v2/devices/target/native-windows/jobs/job',
+    ]);
+  });
+
+  test('missing agent never falls back to WinRM', () async {
+    final admin = WindowsAdmin('directory-row', (_,
+        {query, String method = 'GET', body}) {
+      fail('A computer without a native agent must not dispatch.');
+    }, native: true);
+    expect(await admin.agentStatus(), {'status': 'unsupported'});
+    await expectLater(admin.run('process_list', 'unused'),
+        throwsA(isA<WindowsAdminFailure>()));
+  });
+
   test('WinRM failures are localized and raw diagnostics are discarded', () {
     expect(
         windowsAdminError(

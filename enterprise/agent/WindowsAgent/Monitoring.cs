@@ -8,7 +8,7 @@ using System.Text.Json;
 internal static class Monitoring
 {
     internal static object Collect(Guid machineGuid, long ramBytes, string manufacturer,
-        object usageEvents, bool scanPrograms, JsonSerializerOptions json)
+        object usageEvents, bool scanPrograms, JsonSerializerOptions json, bool nativeMetrics)
     {
         var uptimeSeconds = Environment.TickCount64 / 1000;
         var os = Read(() => Wmi("SELECT FreePhysicalMemory,LastBootUpTime FROM Win32_OperatingSystem",
@@ -39,6 +39,20 @@ internal static class Monitoring
                 .Where(bytes => bytes.Length == 6)
                 .Select(bytes => string.Join(":", bytes.Select(value => value.ToString("X2"))))
                 .Distinct().Take(64).ToArray()) ?? [],
+            NetworkInterfaces = nativeMetrics ? Read(() => NetworkInterface.GetAllNetworkInterfaces()
+                .Where(adapter => adapter.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                .Take(32).Select(adapter =>
+                {
+                    var mac = adapter.GetPhysicalAddress().GetAddressBytes();
+                    return new
+                    {
+                        Name = Text(adapter.Name, 128) ?? "",
+                        Up = adapter.OperationalStatus == OperationalStatus.Up,
+                        Mac = mac.Length == 6 ? string.Join(":", mac.Select(value => value.ToString("X2"))) : null,
+                        Addresses = adapter.GetIPProperties().UnicastAddresses.Take(16)
+                            .Select(address => address.Address.ToString()).ToArray(),
+                    };
+                }).ToArray()) : null,
             ClientVersion = Text(programs?.FirstOrDefault(program => program is
                 { Name: "YES Desk", Publisher: "YES iTech" })?.Version, 40),
             Disks = DriveInfo.GetDrives().Where(disk => disk.DriveType == DriveType.Fixed)

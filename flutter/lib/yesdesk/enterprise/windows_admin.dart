@@ -14,15 +14,84 @@ typedef WindowsCredential = ({String login, String password});
 /// Runs bundled operations under the operator's identity on the remote host.
 class WindowsAdmin {
   const WindowsAdmin(this.computerId, this.request,
-      {this.credentialHost, this.promptCredential});
+      {this.credentialHost,
+      this.promptCredential,
+      this.deviceId,
+      this.native = false});
 
   final String computerId;
   final WorkspaceApi request;
   final Future<WindowsCredential?> Function()? promptCredential;
   final String? credentialHost;
+  final String? deviceId;
+  final bool native;
+
+  String get _nativePath => '/v2/devices/$deviceId/native-windows';
+
+  Future<Map> agentStatus() async {
+    if (deviceId == null) return {'status': 'unsupported'};
+    try {
+      return await request(_nativePath) as Map;
+    } on CorporateApiError catch (error) {
+      if (error.statusCode == 404) return {'status': 'unsupported'};
+      rethrow;
+    }
+  }
+
+  Future<Map<String, dynamic>> _runNative(
+      String operation, Map<String, dynamic> arguments) async {
+    if (deviceId == null) throw const WindowsAdminFailure('agent_unsupported');
+    final queued = await request('$_nativePath/jobs', method: 'POST', body: {
+      'operation': operation,
+      'arguments': arguments,
+      'confirmed': const {
+        'process_stop',
+        'service_start',
+        'service_stop',
+        'service_restart',
+        'service_mode',
+        'power_restart',
+        'power_shutdown',
+      }.contains(operation),
+    }) as Map;
+    final path = '$_nativePath/jobs/' + (queued['id'] as String);
+    final waiting = Stopwatch()..start();
+    while (waiting.elapsed < const Duration(seconds: 95)) {
+      final status = await request(path) as Map;
+      switch (status['state']) {
+        case 'completed':
+        case 'scheduled':
+          return {
+            ...(status['result'] as Map<String, dynamic>),
+            'result_audited': true
+          };
+        case 'failed':
+          throw WindowsAdminFailure(
+              (status['result'] as Map)['code'] as String);
+        case 'cancelled':
+          throw const WindowsAdminFailure('job_revoked');
+        case 'expired':
+          throw const WindowsAdminFailure('job_expired');
+        case 'unconfirmed':
+          throw const WindowsAdminFailure('job_unconfirmed');
+        case 'queued':
+        case 'running':
+          await Future<void>.delayed(const Duration(seconds: 1));
+        default:
+          throw const WindowsAdminFailure('invalid_response');
+      }
+    }
+    try {
+      await request(path, method: 'DELETE');
+    } catch (_) {
+      // Only a queued job can be cancelled. A running job is never reissued.
+    }
+    throw const WindowsAdminFailure('job_unconfirmed');
+  }
 
   Future<Map<String, dynamic>> run(String operation, String asset,
       [Map<String, dynamic> arguments = const {}]) async {
+    if (native) return _runNative(operation, arguments);
     final systemRoot = Platform.environment['SystemRoot'];
     if (!Platform.isWindows || systemRoot == null) {
       throw const WindowsAdminFailure('platform');
@@ -226,7 +295,14 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
       401 => text('Sign in to YES Desk again.', 'Войдите в YES Desk заново.'),
       403 => text('Management denied this operation.',
           'Management запретил операцию. Проверьте права в AD и настройки операции.'),
-      404 => text('The computer is unavailable.', 'Компьютер недоступен.'),
+      404 => text('The computer or required agent API is unavailable.',
+          'Компьютер или необходимый API агента недоступен.'),
+      409 => text('The agent is offline or does not support this operation.',
+          'Агент не в сети или не поддерживает эту операцию.'),
+      422 =>
+        text('Invalid operation parameters.', 'Проверьте параметры операции.'),
+      429 => text('There are too many pending operations.',
+          'Слишком много операций в очереди. Повторите позже.'),
       503 => text('Directory authorization is unavailable.',
           'Не удалось проверить полномочия в AD.'),
       _ => text('Management could not authorize this request.',
@@ -236,6 +312,21 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
   if (error is WindowsAdminFailure) {
     return switch (error.code) {
       'cancelled' => null,
+      'agent_unsupported' => text('An enrolled agent is required.',
+          'Требуется зарегистрированный агент.'),
+      'job_revoked' => text('The job was revoked before execution.',
+          'Задание отозвано до выполнения.'),
+      'job_expired' => text('The job expired before execution.',
+          'Задание истекло до выполнения.'),
+      'job_unconfirmed' => text(
+          'No execution result. Check the target before repeating.',
+          'Результат не получен. Проверьте рабочую станцию перед повтором.'),
+      'protected' => text('Windows protects this process or service.',
+          'Процесс или служба защищены.'),
+      'not_found' => text('The requested object is unavailable.',
+          'Запрошенный объект недоступен.'),
+      'result_too_large' => text('The result exceeds the size limit.',
+          'Результат превышает допустимый размер.'),
       'platform' => text('Windows is required.', 'Требуется Windows.'),
       'winrm_connect' => text(
           'WinRM sign-in failed. Check connectivity, credentials and the HTTPS certificate.',

@@ -19,6 +19,7 @@ from settings import database_url, https_url
 from local_auth import SESSION_LOCK, install_routes, key
 from auto_enrollment import configured_networks, install_route
 import managed_ad
+import native_windows
 import managed_enrollment
 from corporate_grants import configured_signer, endpoint_key, install_grant_routes
 
@@ -106,6 +107,13 @@ class InstallerEvent(Payload):
     result: int | None = Field(default=None, ge=0, le=2**31 - 1)
 
 
+class MonitoringInterface(Payload):
+    name: str = Field(max_length=128)
+    up: bool
+    mac: str | None = Field(default=None, pattern=r"^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$")
+    addresses: list[IPvAnyAddress] = Field(max_length=16)
+
+
 class WindowsMonitoring(Payload):
     machine_guid: UUID
     cpu_percent: float | None = Field(default=None, ge=0, le=100)
@@ -116,6 +124,7 @@ class WindowsMonitoring(Payload):
     serial_number: str | None = Field(default=None, max_length=256)
     gpus: list[Annotated[str, Field(max_length=256)]] = Field(max_length=32)
     mac_addresses: list[Annotated[str, Field(pattern=r"^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$")]] = Field(max_length=64)
+    network_interfaces: list[MonitoringInterface] | None = Field(default=None, max_length=32)
     client_version: str | None = Field(default=None, max_length=40)
     disks: list[MonitoringDisk] = Field(max_length=32)
     programs: list[InstalledProgram] | None = Field(default=None, max_length=2048)
@@ -224,7 +233,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
         raise ValueError("Configure three distinct AD group DNs")
     if not 60 <= directory_max_age <= 3600:
         raise ValueError("Directory snapshot lifetime must be between 60 and 3600 seconds")
-    app = FastAPI(title="YES Desk Management", version="4.5.3")
+    app = FastAPI(title="YES Desk Management", version="4.5.4")
     jwks = jwt.PyJWKClient(jwks_url, timeout=5, lifespan=120) if issuer else None
     bearer = HTTPBearer()
     Db = Annotated[psycopg.Connection, Depends(get_db)]
@@ -492,9 +501,12 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
             raise HTTPException(403, "Device identity mismatch")
         return device["id"]
 
+    native_windows.install_routes(app, Db, Credential, windows_agent_device)
+
     @app.post("/v2/agents/monitoring")
     def report_monitoring(payload: WindowsMonitoring, db: Db, cred: Credential):
         device_id = windows_agent_device(payload.machine_guid, db, cred)
+        native_windows.observe_power(db, device_id, payload.booted_at)
         excluded = {"machine_guid", "usage_events", "software_scanned", "installer_events"}
         if not payload.software_scanned:
             excluded.update({"programs", "programs_truncated", "client_version", "software_identity_version"})
@@ -593,7 +605,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
             "AND requested_at > clock_timestamp()-interval '15 minutes'", (device_id,),
         ).fetchone()
         return {"status": "ok", "software_identity_version": 1, "software_refresh_requested": bool(refresh),
-                "software_installer_events": True}
+                "software_installer_events": True, "native_windows_version": 1}
 
     @app.post("/v1/agents/heartbeat")
     def heartbeat(payload: Hardware, db: Db, device: Annotated[UUID, Depends(agent)]):

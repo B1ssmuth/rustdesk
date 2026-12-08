@@ -55,6 +55,14 @@ const _actions = {
     'Service startup mode',
     'Изменение типа запуска службы'
   ),
+  'windows_power_restart': (
+    'Restart workstation',
+    'Перезагрузка рабочей станции'
+  ),
+  'windows_power_shutdown': (
+    'Shut down workstation',
+    'Выключение рабочей станции'
+  ),
   'windows_terminal_powershell': ('PowerShell', 'PowerShell'),
   'windows_terminal_cmd': ('CMD', 'CMD'),
   'windows_deployment_plan': ('Deployment plan', 'План развёртывания'),
@@ -133,6 +141,9 @@ const _outcomes = {
     'Unattended disabled',
     'Доступ без подтверждения отключён'
   ),
+  'running': ('Sent to agent', 'Выдано агенту'),
+  'scheduled': ('Scheduled by Windows', 'Запланировано Windows'),
+  'failed': ('Failed', 'Ошибка выполнения'),
   'queued': ('Queued', 'В очереди'),
   'approved': ('Approved', 'Утверждено'),
   'verified': ('Verified', 'Проверено'),

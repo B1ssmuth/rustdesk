@@ -21,7 +21,7 @@ ServiceBase.Run(new AgentService());
 
 sealed class AgentService : ServiceBase
 {
-    internal const string Version = "4.5.1";
+    internal const string Version = "4.5.4";
     private const string CorporateSessionKey = @"SOFTWARE\YES Apart\YES Desk\CorporateSession";
     private static readonly string Root = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "YESDeskAgent");
@@ -110,6 +110,7 @@ sealed class AgentService : ServiceBase
         {
             var phase = "configuration";
             var validatedState = false;
+            (Uri Url, Guid Device, string Token)? native = null;
             try
             {
                 EnsureStateDirectory();
@@ -183,10 +184,15 @@ sealed class AgentService : ServiceBase
                         && identityVersion == 1;
                     var installerEvents = body.RootElement.TryGetProperty("software_installer_events", out var eventSupport)
                         && eventSupport.ValueKind == JsonValueKind.True;
+                    var nativeMetrics = body.RootElement.TryGetProperty("native_windows_version", out var version)
+                        && version.ValueKind == JsonValueKind.Number && version.TryGetInt32(out var nativeVersion)
+                        && nativeVersion == 1;
                     nextMonitoring = Environment.TickCount64 + await ReportMonitoringAsync(
                         client, config, guid, token, long.Parse(machine[2]), machine[4], softwareIdentity,
-                        installerEvents, stop.Token);
+                        installerEvents, nativeMetrics, stop.Token);
                 }
+                if (verifiedIdentity is not null)
+                    native = (Endpoint(config, $"{guid}/native-windows/"), guid, token);
                 if (reportedFailure) WriteStatus("Inventory reporting recovered.");
                 reportedFailure = false;
                 delay = 30;
@@ -210,6 +216,8 @@ sealed class AgentService : ServiceBase
             {
                 if (reportedFailure)
                     await Task.Delay(TimeSpan.FromSeconds(delay + Random.Shared.Next(0, 5)), stop.Token);
+                else if (native is { } connection)
+                    await PollNativeUntilInventoryAsync(client, connection, delay, stop.Token);
                 else
                     await changed.WaitAsync(TimeSpan.FromSeconds(delay), stop.Token);
             }
@@ -217,8 +225,32 @@ sealed class AgentService : ServiceBase
         }
     }
 
+    private async Task PollNativeUntilInventoryAsync(HttpClient client,
+        (Uri Url, Guid Device, string Token) connection, int seconds, CancellationToken cancel)
+    {
+        var deadline = Environment.TickCount64 + seconds * 1000;
+        while (Environment.TickCount64 < deadline)
+        {
+            try
+            {
+                if (!await NativeJobs.PollAsync(client, connection.Url, connection.Device, connection.Token, cancel))
+                    break;
+            }
+            catch (Exception error) when (!cancel.IsCancellationRequested &&
+                error is HttpRequestException or JsonException or InvalidDataException or
+                         FormatException or OperationCanceledException)
+            {
+                // A failed checkout or result upload never retries an issued job.
+                break;
+            }
+            if (await changed.WaitAsync(TimeSpan.FromSeconds(2), cancel)) return;
+        }
+        var remaining = deadline - Environment.TickCount64;
+        if (remaining > 0) await changed.WaitAsync(TimeSpan.FromMilliseconds(remaining), cancel);
+    }
+
     private async Task<int> ReportMonitoringAsync(HttpClient client, Config config, Guid guid,
-        string token, long ramBytes, string manufacturer, bool softwareIdentity, bool installerEvents,
+        string token, long ramBytes, string manufacturer, bool softwareIdentity, bool installerEvents, bool nativeMetrics,
         CancellationToken cancel)
     {
         try
@@ -228,8 +260,9 @@ sealed class AgentService : ServiceBase
             UsageEvent[] batch;
             lock (sessionLock) batch = usageEvents.ToArray();
             var scanPrograms = Environment.TickCount64 >= nextProgramScan;
-            var report = Monitoring.Collect(guid, ramBytes, manufacturer, batch, scanPrograms, Json);
+            var report = Monitoring.Collect(guid, ramBytes, manufacturer, batch, scanPrograms, Json, nativeMetrics);
             var payload = JsonSerializer.SerializeToNode(report, Json)!.AsObject();
+            if (!nativeMetrics) payload.Remove("network_interfaces");
             if (!softwareIdentity)
             {
                 payload.Remove("software_identity_version");
