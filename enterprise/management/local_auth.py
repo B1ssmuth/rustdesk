@@ -766,6 +766,39 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                      user: Annotated[dict, Depends(mutation_admin)]):
         raise HTTPException(410, "Hotels are assigned by Active Directory OU")
 
+    @app.post("/v2/workspace/ad/{computer_id}/windows/{operation}")
+    def authorize_windows(computer_id: UUID,
+                          operation: Literal["events_system", "events_application", "events_security"],
+                          db: Db, user: Annotated[dict, Depends(account)]):
+        row = db.execute(
+            """SELECT lower(rtrim(a.dns_name,'.')) AS host,
+                      (SELECT (array_agg(d.id))[1] FROM devices d WHERE d.enabled
+                       AND lower(rtrim(d.dns_name,'.'))=lower(rtrim(a.dns_name,'.'))
+                       HAVING count(*)=1) AS device_id,
+                      (SELECT i.sid FROM local_ad_identities i WHERE i.username=%s) AS sid
+               FROM ad_workstations a WHERE a.object_id=%s
+               AND (SELECT count(*) FROM ad_workstations b
+                    WHERE lower(rtrim(b.dns_name,'.'))=lower(rtrim(a.dns_name,'.')))=1""",
+            (user["username"], computer_id),
+        ).fetchone()
+        target = (row["device_id"] or computer_id) if row else computer_id
+        sid = row["sid"] if row else None
+
+        def listed(variable):
+            return sid in {entry.strip() for entry in os.environ.get(variable, "").split(",")}
+
+        if (user["role"] != "admin" or not user.get("ad_mfa") or not sid
+                or not listed("YESDESK_WINDOWS_ADMIN_SIDS")
+                or (operation == "events_security" and not listed("YESDESK_WINDOWS_SECURITY_SIDS"))):
+            write_audit(db, user["username"], f"windows_{operation}", target, "denied")
+            db.commit()
+            raise HTTPException(403, "Windows administration permission required")
+        if not re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+                            r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", row["host"] or ""):
+            raise HTTPException(404, "Domain computer unavailable")
+        write_audit(db, user["username"], f"windows_{operation}", target, "authorized")
+        return {"host": row["host"], "sid": sid}
+
     @app.get("/v2/devices/{device_id}/monitoring")
     def monitoring(device_id: UUID, db: Db, user: Annotated[dict, Depends(admin)],
                    programs: bool = False):

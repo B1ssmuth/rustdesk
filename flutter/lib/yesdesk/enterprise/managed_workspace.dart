@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -11,6 +12,8 @@ import '../date_time.dart';
 
 import 'corporate_session.dart';
 import 'device_monitoring.dart';
+import 'windows_admin.dart';
+import 'windows_events.dart';
 
 typedef WorkspaceApi = Future<dynamic> Function(String path,
     {Map<String, String>? query, String method, Map<String, dynamic>? body});
@@ -362,9 +365,13 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     final lastSeen = formatYesDeskTime(row['last_heartbeat'], seconds: true);
     final id = row['yesdesk_id'] as String?;
     final deviceId = row['device_id'];
+    final adId = row['ad_id'];
+    final windows = Platform.isWindows && adId is String
+        ? WindowsAdmin(adId, request)
+        : null;
     return DefaultTabController(
         key: ValueKey(_rowKey(row)),
-        length: 5,
+        length: windows == null ? 5 : 6,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -396,6 +403,8 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               Tab(text: t('Monitoring', 'Мониторинг')),
               Tab(text: t('Programs', 'Программы')),
               Tab(text: t('Action history', 'История действий')),
+              if (windows != null)
+                Tab(text: t('Windows events', 'Журналы Windows')),
             ]),
             Expanded(
                 child: TabBarView(children: [
@@ -485,6 +494,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               else
                 Center(
                     child: Text(t('No device audit', 'Нет аудита устройства'))),
+              if (windows != null) WindowsEvents(admin: windows, text: t),
             ])),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),

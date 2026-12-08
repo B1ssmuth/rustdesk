@@ -9,7 +9,7 @@ from threading import Barrier
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
 
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -21,7 +21,7 @@ import jwt
 import psycopg
 from psycopg.rows import dict_row
 
-from app import create_app, production_app, role_for
+from app import create_app, get_db, production_app, role_for
 from ad_sync import update as sync_directory
 from local_auth import hash_password, local_session_hash, start_local_session, token_hash, totp_code
 from enrollment_broker import register
@@ -55,6 +55,37 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(contract["/v1/me"]["get"]["security"], [{"HTTPBearer": []}])
         self.assertEqual(contract["/v1/agents/session"]["post"]["security"], [{"HTTPBearer": []}])
         self.assertNotIn("/v2/devices/{device_id}/session-grants", contract)
+
+
+    def test_windows_event_permissions_use_distinct_security_allowlist(self):
+        app = create_app(None, None, None, {})
+        db = Mock()
+        device_id = uuid4()
+        ad_id = uuid4()
+        db.execute.return_value.fetchone.return_value = dict(
+            host="workstation.example.test", device_id=device_id, sid=ADMIN,
+        )
+        app.dependency_overrides[get_db] = lambda: db
+        path = f"/v2/workspace/ad/{ad_id}/windows/events_"
+        headers = {"Authorization": "Bearer fixture"}
+        with TestClient(app) as client, patch.dict(os.environ, {
+            "YESDESK_WINDOWS_ADMIN_SIDS": ADMIN, "YESDESK_WINDOWS_SECURITY_SIDS": "",
+        }), patch("local_auth.current_local", return_value={
+            "username": "operator", "role": "admin", "ad_mfa": True,
+        }) as identity:
+            allowed = client.post(path + "system", headers=headers)
+            self.assertEqual(allowed.json(), {"host": "workstation.example.test", "sid": ADMIN})
+            self.assertEqual(client.post(path + "application", headers=headers).status_code, 200)
+            self.assertEqual(client.post(path + "security", headers=headers).status_code, 403)
+            db.commit.assert_called()
+            self.assertEqual(db.execute.call_args.args[1],
+                             ("windows_events_security", str(device_id), "denied", "operator"))
+            with patch.dict(os.environ, {"YESDESK_WINDOWS_SECURITY_SIDS": ADMIN}):
+                self.assertEqual(client.post(path + "security", headers=headers).status_code, 200)
+            identity.return_value["ad_mfa"] = False
+            self.assertEqual(client.post(path + "system", headers=headers).status_code, 403)
+            identity.return_value.update(role="support", ad_mfa=True)
+            self.assertEqual(client.post(path + "system", headers=headers).status_code, 403)
 
 
 @unittest.skipUnless(os.environ.get("YESDESK_INTEGRATION") == "1",

@@ -1,0 +1,75 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
+
+import 'managed_workspace.dart' show WorkspaceApi;
+
+/// Runs bundled operations using the operator's Windows identity and WinRM.
+class WindowsAdmin {
+  const WindowsAdmin(this.computerId, this.request);
+
+  final String computerId;
+  final WorkspaceApi request;
+
+  Future<Map<String, dynamic>> run(String operation, String asset,
+      [Map<String, dynamic> arguments = const {}]) async {
+    final systemRoot = Platform.environment['SystemRoot'];
+    if (!Platform.isWindows || systemRoot == null) {
+      throw UnsupportedError('Windows administration requires Windows.');
+    }
+    final auth = await request(
+        '/v2/workspace/ad/$computerId/windows/$operation',
+        method: 'POST') as Map;
+    final host = _encoded(auth['host'] as String);
+    final sid = _encoded(auth['sid'] as String);
+    final input = _encoded(jsonEncode({...arguments, 'operation': operation}));
+    final script = await rootBundle.loadString('assets/$asset');
+    final command = '''
+\$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new(\$false)
+function Decode([string] \$value) {
+    [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\$value))
+}
+if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne (Decode '$sid')) {
+    throw 'Windows sign-in must match the YES Desk operator.'
+}
+\$options = New-PSSessionOption -OpenTimeout 5000 -OperationTimeout 20000
+Invoke-Command -ComputerName (Decode '$host') -Authentication Kerberos -SessionOption \$options -ArgumentList (Decode '$sid'), (Decode '$input') -ScriptBlock {
+    param([string] \$operatorSid, [string] \$payload)
+    if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne \$operatorSid) {
+        throw 'WinRM must execute as the YES Desk operator.'
+    }
+    & {
+$script
+    } \$payload
+}
+''';
+    final executable = p.windows.join(
+        systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    final encoded = base64Encode([
+      for (final unit in command.codeUnits) ...[unit & 0xff, unit >> 8],
+    ]);
+    final process = await Process.start(executable, [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-EncodedCommand',
+      encoded,
+    ]);
+    final output = process.stdout.transform(utf8.decoder).join();
+    final errors = process.stderr.transform(utf8.decoder).join();
+    final result = await Future.wait<Object>([process.exitCode, output, errors])
+        .timeout(const Duration(seconds: 30), onTimeout: () {
+      process.kill();
+      throw const ProcessException('powershell.exe', [], 'WinRM timed out');
+    });
+    if (result[0] != 0) {
+      throw ProcessException('powershell.exe', [], result[2] as String);
+    }
+    return jsonDecode(result[1] as String) as Map<String, dynamic>;
+  }
+
+  static String _encoded(String value) => base64Encode(utf8.encode(value));
+}
