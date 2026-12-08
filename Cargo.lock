@@ -1266,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "clap"
-version = "4.5.63"
+version = "4.5.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9e340e012a1bf4935f5282ed1436d1489548e8f72308207ea5df0e23d2d03f8"
 dependencies = [
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "clap_builder"
-version = "4.5.63"
+version = "4.5.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d76b5d13eaa18c901fd2f7fca939fefe3a0727a953561fefdf3b2922b8569d00"
 dependencies = [
@@ -3753,7 +3753,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
- "clap 4.5.63",
+ "clap 4.5.53",
  "confy",
  "default_net",
  "directories-next",
@@ -7283,7 +7283,7 @@ dependencies = [
  "cfg-if 1.0.0",
  "chrono",
  "cidr-utils",
- "clap 4.5.63",
+ "clap 4.5.53",
  "clipboard",
  "clipboard-master",
  "cocoa 0.24.1",
