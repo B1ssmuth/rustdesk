@@ -5340,6 +5340,7 @@ impl Connection {
 
     #[cfg(windows)]
     fn audit_corporate_terminal_close(&self) {
+        log::info!("Corporate terminal stage=closed connection={}", self.inner.id());
         if let (Some(grant), Some(transport)) =
             (self.corporate_active.clone(), self.corporate_channel_binding.clone())
         {
@@ -5382,6 +5383,7 @@ impl Connection {
                 else {
                     return;
                 };
+                log::info!("Corporate terminal id={id} stage=grant");
                 let identity = match timeout(2_000, grant.terminal_identity(&transport)).await {
                     Ok(Ok(identity)) => identity,
                     Ok(Err(CorporateDenial::EndpointRedemptionDenied)) => {
@@ -5406,10 +5408,20 @@ impl Connection {
                     }
                     token
                 });
-                let Ok(Ok(Ok(token))) = timeout(4_000, logon).await else {
-                    self.send_corporate_terminal_error(id, "yesdesk_terminal_windows").await;
-                    return;
+                let token = match timeout(4_000, logon).await {
+                    Ok(Ok(Ok(token))) => token,
+                    result => {
+                        let code = match result {
+                            Ok(Ok(Err(error))) => crate::server::terminal_helper::startup_error(&error).1,
+                            Err(_) => 1460,
+                            _ => 0,
+                        };
+                        log::warn!("Corporate terminal id={id} stage=windows_auth code={code}");
+                        self.send_corporate_terminal_error(id, "yesdesk_terminal_windows").await;
+                        return;
+                    }
                 };
+                log::info!("Corporate terminal id={id} stage=windows_auth status=ok");
                 if !matches!(timeout(2_000, grant.check(&transport, "terminal-status")).await, Ok(Ok(()))) {
                     self.send_corporate_terminal_error(id, "yesdesk_terminal_denied").await;
                     return;
@@ -5435,20 +5447,37 @@ impl Connection {
                 let mut proxy = terminal_service::TerminalServiceProxy::new(
                     self.terminal_service_id.clone(), Some(false), Some(user_token),
                 );
+                log::info!("Corporate terminal id={id} stage=service");
                 let response = proxy.handle_action(&clean);
                 if has_service {
                     unsafe { allow_err!(CloseHandle(HANDLE(handle as _))) };
                 }
-                let Ok(Some(mut response)) = response else {
-                    self.send_corporate_terminal_error(id, "yesdesk_terminal_start_failed").await;
-                    return;
+                let mut response = match response {
+                    Ok(Some(response)) => response,
+                    other => {
+                        let (stage, code) = match other {
+                            Err(error) => crate::server::terminal_helper::startup_error(&error),
+                            _ => ("service", 0),
+                        };
+                        log::warn!("Corporate terminal id={id} stage={stage} code={code}");
+                        if !has_service {
+                            self.close_corporate_terminal();
+                        }
+                        self.send_corporate_terminal_error(id,
+                            &format!("yesdesk_terminal_stage:{stage}:{code}")).await;
+                        return;
+                    }
                 };
                 let Some(terminal_response::Union::Opened(opened)) = response.union.as_mut() else {
-                    self.send_corporate_terminal_error(id, "yesdesk_terminal_start_failed").await;
+                    if !has_service {
+                        self.close_corporate_terminal();
+                    }
+                    log::warn!("Corporate terminal id={id} stage=service code=0");
+                    self.send_corporate_terminal_error(id, "yesdesk_terminal_stage:service:0").await;
                     return;
                 };
                 if !opened.success {
-                    self.send_corporate_terminal_error(id, "yesdesk_terminal_start_failed").await;
+                    self.send_corporate_terminal_error(id, "yesdesk_terminal_stage:shell_spawn:0").await;
                     return;
                 }
                 if !matches!(timeout(2_000, grant.check(&transport, "terminal-started")).await, Ok(Ok(()))) {
@@ -5456,6 +5485,7 @@ impl Connection {
                     self.send_corporate_terminal_error(0, "yesdesk_terminal_revoked").await;
                     return;
                 }
+                log::info!("Corporate terminal id={id} stage=shell_spawn status=ok");
                 opened.service_id.clear();
                 opened.persistent_sessions.clear();
                 self.corporate_terminals.insert(id);

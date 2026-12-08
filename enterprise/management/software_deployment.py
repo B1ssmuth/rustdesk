@@ -66,6 +66,26 @@ def storage():
     return path, share
 
 
+def pilot_scope_id():
+    if os.getenv("YESDESK_SOFTWARE_SINGLE_APPROVER_PILOT") != "1":
+        return None
+    scope = os.getenv("YESDESK_SOFTWARE_PILOT_SCOPE", "")
+    return scope if re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", scope) else None
+
+
+def pilot_storage():
+    root, production = storage()
+    directory = root / "pilot"
+    share = os.getenv("YESDESK_SOFTWARE_PILOT_UNC", "").rstrip("\\")
+    if (not UNC.fullmatch(share)
+            or any(part in (".", "..") for part in share[2:].split("\\"))
+            or share[2:].casefold().split("\\")[:2] == production[2:].casefold().split("\\")[:2]
+            or not directory.is_dir() or directory.is_symlink()
+            or directory.samefile(root / "published")):
+        raise HTTPException(503, "Configure a separate pilot-only SMB share")
+    return directory, share
+
+
 def package_file(root, sha256, kind, published=False):
     if not re.fullmatch(r"[a-f0-9]{64}", sha256) or kind not in {"msi", "exe"}:
         raise ValueError("Invalid package identity")
@@ -179,7 +199,7 @@ def install_routes(app, Db, Cred, account, audit):
         return {"permissions": roles, "volume_ready": root_ready, "unc": share,
                 "verifiers_ready": bool(shutil.which("msiinfo") and shutil.which("osslsigncode")
                                         and Path(os.environ.get("YESDESK_SOFTWARE_SIGNING_CA", "")).is_file()),
-                "policy_method": "GPMC"}
+                "policy_method": "GPMC", "single_approver_pilot": bool(pilot_scope_id())}
 
     @app.get(PREFIX + "/catalog")
     def catalog(db: Db, user: User, q: Annotated[str, Query(max_length=160)] = "",
@@ -200,7 +220,7 @@ def install_routes(app, Db, Cred, account, audit):
         packages = db.execute(
             """SELECT id,product_id,version,architecture,supported_os,original_name,kind,sha256,size_bytes,
                       msi_product_code,msi_upgrade_code,msi_name,msi_publisher,signature_verified,
-                      added_at,added_by,approved_at,approved_by
+                      added_at,added_by,approved_at,approved_by,pilot_approved_at,pilot_scope
                FROM software_packages WHERE product_id=ANY(%s) ORDER BY added_at DESC,id""",
             (identifiers,),
         ).fetchall() if identifiers else []
@@ -281,20 +301,36 @@ def install_routes(app, Db, Cred, account, audit):
 
     @app.post(PREFIX + "/packages/{package}/approve")
     def approve_package(package: UUID, db: Db, user: User):
-        sid, _ = require(db, user, "approve")
+        sid, roles = require(db, user, "approve")
         row = db.execute(
             """SELECT k.* FROM software_packages k JOIN software_products p ON p.id=k.product_id
                WHERE k.id=%s AND p.archived_at IS NULL FOR UPDATE OF k,p""", (package,),
         ).fetchone()
         if not row:
             raise HTTPException(404, "Package unavailable")
-        if row["kind"] != "msi" or not row["signature_verified"] or sid == row["added_sid"]:
+        pilot = pilot_scope_id() if sid == row["added_sid"] and "deploy" in roles else None
+        if row["kind"] != "msi" or not row["signature_verified"] or (sid == row["added_sid"] and not pilot):
             raise HTTPException(409, "An independent approver and a verified MSI are required")
         root, share = storage()
         original = package_file(root, row["sha256"], "msi")
         published = package_file(root, row["sha256"], "msi", published=True)
         if package_hash(original) != row["sha256"]:
             raise HTTPException(409, "Package digest changed")
+        if pilot and row["approved_at"] is None:
+            from software_gpo import configuration
+            _, scopes = configuration()
+            if not any(scope.pilot and scope.id == pilot for scope in scopes):
+                raise HTTPException(503, "Configure the dedicated GPSI pilot scope")
+            pilot_root, pilot_share = pilot_storage()
+            pilot_package = pilot_root / published.name
+            verify_signature(original)
+            link_file(original, pilot_package, row["sha256"])
+            db.execute(
+                "UPDATE software_packages SET pilot_approved_at=clock_timestamp(),pilot_scope=%s WHERE id=%s",
+                (pilot, package),
+            )
+            audit(db, user["username"], "software_package_approve", package, "pilot_self_approved")
+            return {"unc": pilot_share + "\\" + pilot_package.name, "id": package, "pilot": True}
         if row["approved_at"] is None:
             verify_signature(original)
             link_file(original, published, row["sha256"])

@@ -48,6 +48,7 @@ class WindowsAdmin {
       'arguments': arguments,
       'confirmed': const {
         'process_stop',
+        'process_restart',
         'service_start',
         'service_stop',
         'service_restart',
@@ -357,6 +358,15 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
           'Windows приняла учётную запись с другим SID. Укажите доменную учётную запись оператора YES Desk.'),
       'windows_permission' => text('Windows denied the operation.',
           'Windows запретила операцию. Проверьте права на целевой машине.'),
+      'restart_unsupported' => text(
+          'The application is not approved for restart.',
+          'Перезапуск этого приложения не разрешён.'),
+      'restart_context' => text(
+          'The original Windows user context could not be verified.',
+          'Не удалось подтвердить исходный пользовательский контекст Windows.'),
+      'restart_launch_failed' => text(
+          'The old process ended but Windows did not confirm a new process.',
+          'Старый процесс завершён. Windows не подтвердила запуск нового.'),
       'process_changed' => text('The process has changed. Refresh the list.',
           'Процесс завершился или сменился. Обновите список.'),
       'process_protected' =>

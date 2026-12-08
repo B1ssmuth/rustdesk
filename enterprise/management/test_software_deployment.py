@@ -132,6 +132,34 @@ class SoftwareCatalogTests(unittest.TestCase):
             package = response.json()
             approval = f"/v2/software/packages/{package['id']}/approve"
             self.assertEqual(client.post(approval, headers=up).status_code, 409)
+            pilot_scope = Scope(id="pilot", label="Pilot", gpo=uuid4(), pilot=True,
+                                group="CN=Pilot,OU=Groups,DC=example,DC=test",
+                                link_ou="OU=Lab,DC=example,DC=test")
+            (root / "pilot").mkdir()
+            pilot_config = {
+                "YESDESK_SOFTWARE_SINGLE_APPROVER_PILOT": "1",
+                "YESDESK_SOFTWARE_PILOT_SCOPE": "pilot",
+                "YESDESK_SOFTWARE_PILOT_UNC": r"\\fixture\pilot",
+            }
+            with patch.dict(os.environ, pilot_config), \
+                    patch("software_gpo.configuration", return_value=("DC=example,DC=test", [pilot_scope])), \
+                    patch("software_deployment.verify_signature"):
+                approved_pilot = client.post(approval, headers=up)
+                self.assertEqual(approved_pilot.status_code, 200, approved_pilot.text)
+                self.assertTrue(approved_pilot.json()["pilot"])
+                self.assertEqual(list((root / "published").iterdir()), [])
+                self.assertEqual(len(list((root / "pilot").iterdir())), 1)
+                row = client.get("/v2/software/catalog", headers=up, params={"category": str(category)}).json()["packages"][0]
+                self.assertIsNone(row["approved_at"])
+                self.assertEqual(row["pilot_scope"], "pilot")
+                self.verify_assignment(client, up, package["id"], approved_pilot.json()["unc"], first, pilot=True)
+                from software_gpo import require_pilot_scope
+                require_pilot_scope(row, pilot_scope, True)
+                with self.assertRaises(HTTPException):
+                    require_pilot_scope(row, pilot_scope.model_copy(update={"pilot": False}), True)
+            self.assertEqual(client.post(approval, headers=up).status_code, 409)
+            with self.assertRaises(HTTPException):
+                require_pilot_scope(row, pilot_scope, True)
             self.assertEqual(client.get("/v2/workspace", headers=ap).status_code, 403)
             self.assertEqual(client.get("/v2/software/jobs", headers=ap).status_code, 403)
             self.assertEqual(client.get("/v2/software/settings", headers=ap).json()["permissions"], ["approve"])
@@ -153,7 +181,7 @@ class SoftwareCatalogTests(unittest.TestCase):
             memberships[roles[approver]].add("deployment")
             self.verify_assignment(client, ap, package["id"], approved.json()["unc"], first)
 
-    def verify_assignment(self, client, headers, package_id, unc, product_code):
+    def verify_assignment(self, client, headers, package_id, unc, product_code, *, pilot=False):
         computer, sid = uuid4(), f"S-1-5-21-99-42-10-{uuid4().int % 2**32}"
         scope = Scope(id="pilot", label="Pilot", gpo=uuid4(), pilot=True,
                       group="CN=Pilot,OU=Groups,DC=example,DC=test",
@@ -173,6 +201,7 @@ class SoftwareCatalogTests(unittest.TestCase):
             preview = client.post("/v2/software/preview", headers=headers, json=body)
             self.assertEqual(preview.status_code, 200, preview.text)
             self.assertFalse(preview.json()["targets"][0]["registered"])
+            self.assertEqual(preview.json()["pilot_approval"], pilot)
             body["fingerprint"] = preview.json()["fingerprint"]
             policy["version"] = 2
             changed = client.post("/v2/software/jobs", headers=headers, json=body)
@@ -249,7 +278,7 @@ class SoftwareCatalogTests(unittest.TestCase):
             report_rows = client.get("/v2/software/inventory", headers=headers,
                                      params={"computer": str(computer)}).json()["rows"]
             self.assertEqual(report_rows[0]["computers"], 1)
-            self.assertEqual(report_rows[0]["available"], "2.4.0")
+            self.assertEqual(report_rows[0]["available"], None if pilot else "2.4.0")
             with psycopg.connect(database_url()) as db:
                 self.assertIsNone(db.execute("SELECT 1 FROM software_inventory_refresh WHERE device_id=%s",
                                              (device,)).fetchone())

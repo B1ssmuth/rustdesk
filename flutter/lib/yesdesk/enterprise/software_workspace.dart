@@ -339,7 +339,11 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
           api: widget.api,
           text: t,
           package: row,
-          scopes: _scopes,
+          scopes: row['approved_at'] != null
+              ? _scopes
+              : _scopes
+                  .where((scope) => scope['id'] == row['pilot_scope'])
+                  .toList(),
           action: action,
           computer: widget.computer),
     );
@@ -614,6 +618,8 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
   Widget _packageTile(Map row) {
     final approved = row['approved_at'] != null;
     final msi = row['kind'] == 'msi';
+    final pilot = row['pilot_approved_at'] != null;
+    final pilotActive = _settings?['single_approver_pilot'] == true;
     return ListTile(
       dense: true,
       title: Text(
@@ -622,7 +628,9 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
           ? t('MSI required', 'Требуется MSI-пакет')
           : approved
               ? t('Approved', 'Утверждён')
-              : t('Awaiting approval', 'Ожидает утверждения')),
+              : pilot
+                  ? t('Pilot approval only', 'Утверждён только для пилота')
+                  : t('Awaiting approval', 'Ожидает утверждения')),
       onTap: () => _message(
           t('Package details', 'Пакет'),
           '${row['original_name']}\nSHA-256 ${row['sha256']}\nProductCode ${row['msi_product_code'] ?? '—'}'
@@ -633,7 +641,7 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
           TextButton(
               onPressed: _busy ? null : () => _approve(row),
               child: Text(t('Approve', 'Утвердить'))),
-        if (approved && _can('deploy'))
+        if ((approved || (pilot && pilotActive)) && _can('deploy'))
           PopupMenuButton<String>(
             onSelected: (action) => _assign(row, action),
             itemBuilder: (_) => [
@@ -958,6 +966,13 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
                 icon: const Icon(Icons.refresh),
                 tooltip: t('Refresh', 'Обновить')),
           ]),
+          if (_settings?['single_approver_pilot'] == true)
+            ListTile(
+              leading: const Icon(Icons.info_outline),
+              dense: true,
+              title: Text(t('Pilot mode: self-approval of software is enabled',
+                  'Пилотный режим: разрешено самостоятельное утверждение ПО')),
+            ),
           IgnorePointer(
               ignoring: _busy,
               child: TabBar(

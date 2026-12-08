@@ -5,6 +5,8 @@ using System.Globalization;
 using System.Management;
 using System.Runtime.InteropServices;
 using System.ServiceProcess;
+using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
@@ -23,6 +25,9 @@ static class NativeOperations
     private static readonly Regex YesDeskBinary = new(@"yes[\s_-]*(?:desk|itech)|rustdesk|hbbclient",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex Executable = new("^(\"([a-z]:\\\\[^\"]+?\\.exe)\"|([a-z]:\\\\[^\\s\"]+?\\.exe))(?:\\s|$)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex SecurityService = new(
+        @"defender|endpoint|antivirus|kaspersky|crowdstrike|sentinelone|sophos|symantec|eset|trendmicro|cylance|carbonblack|forti|ciscoamp|trellix|mcafee|bitdefender|malwarebytes|tanium|zscaler|threat|cortex|falcon",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly HashSet<string> ProtectedServices = new(
         "WinRM sshd TermService RpcSs RpcEptMapper EventLog BFE MpsSvc SamSs LSM DcomLaunch PlugPlay Power Schedule WinDefend WdNisSvc SecurityHealthService wscsvc LanmanWorkstation LanmanServer Netlogon Dnscache Dhcp gpsvc CryptSvc Winmgmt avp klnagent Sense"
@@ -57,14 +62,14 @@ static class NativeOperations
     }
 
     internal static bool IsKnownOperation(string operation) => operation is
-        "process_list" or "process_stop" or "service_list" or "service_start" or "service_stop" or
+        "process_list" or "process_stop" or "process_restart" or "service_list" or "service_start" or "service_stop" or
         "service_restart" or "service_mode" or "events_system" or "events_application" or
         "events_security" or "power_restart" or "power_shutdown";
 
     internal static object Execute(NativeJobs.Job job) => job.Operation switch
     {
         "process_list" => Processes(Arguments(job.Arguments)),
-        "process_stop" => Stop(Arguments(job.Arguments, "pid", "started")),
+        "process_stop" or "process_restart" => Stop(Arguments(job.Arguments, "pid", "started"), job.Operation == "process_restart"),
         "service_list" => Services(Arguments(job.Arguments)),
         "service_start" or "service_stop" or "service_restart" =>
             ChangeService(job.Operation, Arguments(job.Arguments, "service")),
@@ -93,7 +98,7 @@ static class NativeOperations
         var system = Path.TrimEndingDirectorySeparator(
             Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.Windows)));
         return Path.GetFullPath(path).StartsWith(system + Path.DirectorySeparatorChar,
-                   StringComparison.OrdinalIgnoreCase) || YesDeskBinary.IsMatch(path);
+                   StringComparison.OrdinalIgnoreCase) || YesDeskBinary.IsMatch(path) || SecurityService.IsMatch(path);
     }
 
     private static bool MissingProcessData(Exception error) =>
@@ -120,8 +125,29 @@ static class NativeOperations
         return owner["Domain"] is string domain && domain.Length > 0 ? domain + "\\" + user : user;
     });
 
+    private static string[] RestartPaths()
+    {
+        using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using var key = machine.OpenSubKey(@"SOFTWARE\YES Apart\YES Desk\Enterprise");
+        return key?.GetValue("RestartableApplications") as string[] ?? [];
+    }
+
+    private static bool Restartable(string? path, string[] approved)
+    {
+        if (ProtectedFile(path) || path is null || SecurityService.IsMatch(path) ||
+            !string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var full = Path.GetFullPath(path);
+        if (!new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 }
+            .Select(Environment.GetFolderPath).Where(folder => folder.Length != 0)
+            .Any(folder => full.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+            return false;
+        return approved.Contains(full, StringComparer.OrdinalIgnoreCase);
+    }
+
     private static object Processes(JsonElement _)
     {
+        var approvedRestarts = RestartPaths();
         var usage = new Dictionary<uint, double>();
         var timer = Stopwatch.StartNew();
         try
@@ -136,7 +162,7 @@ static class NativeOperations
                     var pid = ProcessNumber(item, "IDProcess");
                     var percent = ProcessField<double?>(() => item["PercentProcessorTime"] is { } value
                         ? Convert.ToDouble(value) : null);
-                    if (pid.HasValue && percent is { } sample && double.IsFinite(sample))
+                    if (pid is > 0 && percent is { } sample && double.IsFinite(sample))
                         usage[pid.Value] = Math.Clamp(sample / Environment.ProcessorCount, 0, 100);
                 }
             }
@@ -177,6 +203,8 @@ static class NativeOperations
                             ? Convert.ToUInt64(memory) : null),
                         started_at = started,
                         started = mayStop ? started : null,
+                        restartable = mayStop && started is not null &&
+                            ProcessField<bool?>(() => Restartable(file, approvedRestarts)) == true,
                     });
                 }
             }
@@ -211,7 +239,7 @@ static class NativeOperations
         return new { rows, truncated };
     }
 
-    private static object Stop(JsonElement args)
+    private static object Stop(JsonElement args, bool restart)
     {
         var pid = (int)(Number(args, "pid", 5, int.MaxValue) ?? throw new InvalidDataException());
         var expected = Text(args, "started", 20);
@@ -234,10 +262,121 @@ static class NativeOperations
         var size = buffer.Length;
         if (!QueryFullProcessImageName(handle, 0, buffer, ref size) || ProtectedFile(new string(buffer, 0, size)))
             throw new NativeFailure("protected");
-        if (!TerminateProcess(handle, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
-        if (WaitForSingleObject(handle, 3000) != 0) throw new NativeFailure("timeout");
+        var path = new string(buffer, 0, size);
+        if (restart)
+        {
+            if (!Restartable(path, RestartPaths())) throw new NativeFailure("restart_unsupported");
+            return Restart(handle, session, path);
+        }
+        Terminate(handle);
         return new { stopped = true };
     }
+
+    private static void Terminate(SafeProcessHandle handle)
+    {
+        if (!TerminateProcess(handle, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (WaitForSingleObject(handle, 3000) != 0) throw new NativeFailure("timeout");
+    }
+
+    private static bool PlainUserToken(SafeAccessTokenHandle token) =>
+        !IsTokenRestricted(token) &&
+        GetTokenInformation(token, 20, out var elevated, sizeof(int), out _) && elevated == 0 &&
+        GetTokenInformation(token, 29, out var appContainer, sizeof(int), out _) && appContainer == 0 &&
+        GetTokenInformation(token, 12, out var session, sizeof(int), out _) && session > 0;
+
+    private static object Restart(SafeProcessHandle process, uint session, string path)
+    {
+        // Work from the verified process handle and its actual token. The request
+        // supplies neither an executable, arguments, nor a user identity.
+        if (!OpenProcessToken(process, 0xA, out var token))
+            throw new NativeFailure("restart_context");
+        using (token)
+        {
+            if (!WTSQueryUserToken(session, out var interactive))
+                throw new NativeFailure("restart_context");
+            using (interactive)
+            using (var original = new WindowsIdentity(token.DangerousGetHandle()))
+            using (var user = new WindowsIdentity(interactive.DangerousGetHandle()))
+            {
+                if (!PlainUserToken(token) || original.User is null || original.User.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
+                    original.User != user.User)
+                    throw new NativeFailure("restart_context");
+            }
+            if (!DuplicateTokenEx(token, 0xB, IntPtr.Zero, 2, 1, out var primary))
+                throw new NativeFailure("restart_context");
+            using (primary)
+            {
+                if (!CreateEnvironmentBlock(out var environment, primary, false))
+                    throw new NativeFailure("restart_context");
+                try
+                {
+                    if (WaitForSingleObject(process, 0) != 258)
+                        throw new NativeFailure("process_changed");
+                    var startup = new StartupInfo
+                    {
+                        Size = Marshal.SizeOf<StartupInfo>(),
+                        Desktop = @"winsta0\default",
+                    };
+                    Terminate(process);
+                    if (!CreateProcessAsUser(primary, path, new StringBuilder(""" + path + """),
+                        IntPtr.Zero, IntPtr.Zero, false, 0x400, environment,
+                        Path.GetDirectoryName(path), ref startup, out var launched))
+                        throw new NativeFailure("restart_launch_failed");
+                    using var child = new SafeProcessHandle(launched.Process, ownsHandle: true);
+                    CloseHandle(launched.Thread);
+                    if (WaitForSingleObject(child, 250) != 258)
+                        throw new NativeFailure("restart_launch_failed");
+                    return new { restarted = true, pid = launched.Pid };
+                }
+                finally { DestroyEnvironmentBlock(environment); }
+            }
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct StartupInfo
+    {
+        internal int Size;
+        internal string? Reserved, Desktop, Title;
+        internal int X, Y, XSize, YSize, XCount, YCount, Fill, Flags;
+        internal short ShowWindow, ReservedBytes;
+        internal IntPtr Reserved2, Input, Output, Error;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInformation
+    {
+        internal IntPtr Process, Thread;
+        internal uint Pid, ThreadId;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool DuplicateTokenEx(SafeAccessTokenHandle source, uint access,
+        IntPtr attributes, int impersonationLevel, int tokenType, out SafeAccessTokenHandle token);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int kind,
+        out int value, int size, out int returned);
+
+    [DllImport("advapi32.dll")]
+    private static extern bool IsTokenRestricted(SafeAccessTokenHandle token);
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSQueryUserToken(uint session, out SafeAccessTokenHandle token);
+
+    [DllImport("userenv.dll", SetLastError = true)]
+    private static extern bool CreateEnvironmentBlock(out IntPtr environment, SafeAccessTokenHandle token, bool inherit);
+
+    [DllImport("userenv.dll")]
+    private static extern bool DestroyEnvironmentBlock(IntPtr environment);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessAsUser(SafeAccessTokenHandle token, string app, StringBuilder command,
+        IntPtr processAttributes, IntPtr threadAttributes, bool inherit, uint flags, IntPtr environment,
+        string? directory, ref StartupInfo startup, out ProcessInformation result);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
 
     private static string? ServiceMode(ManagementObject service) =>
         service["DelayedAutoStart"] is true && (string?)service["StartMode"] == "Auto"
@@ -245,7 +384,7 @@ static class NativeOperations
 
     private static object Services(JsonElement _)
     {
-        using var query = Query("SELECT Name,DisplayName,Description,State,StartMode,DelayedAutoStart FROM Win32_Service");
+        using var query = Query("SELECT Name,DisplayName,Description,State,StartMode,DelayedAutoStart,PathName FROM Win32_Service");
         using var entries = query.Get();
         var rows = new List<object>();
         foreach (ManagementObject service in entries)
@@ -253,11 +392,18 @@ static class NativeOperations
             using (service)
             {
                 if (rows.Count >= 512) return new { rows, truncated = true };
+                var name = service["Name"] as string;
+                var manageable = name is not null && ServiceName.IsMatch(name) &&
+                    ProcessField<bool?>(() =>
+                    {
+                        using var controller = new ServiceController(name);
+                        return !IsProtectedService(name, service["PathName"] as string, controller);
+                    }) == true;
                 rows.Add(new
                 {
-                    name = Bound(service["Name"] as string, 192), display = Bound(service["DisplayName"] as string, 256),
+                    name = Bound(name, 192), manageable, display = Bound(service["DisplayName"] as string, 256),
                     description = Bound(service["Description"] as string, 512),
-                    status = service["State"] as string, mode = ServiceMode(service),
+                    status = service["State"] as string, mode = ProcessField(() => ServiceMode(service)),
                 });
             }
         }
@@ -266,14 +412,16 @@ static class NativeOperations
 
     private static bool IsProtectedService(string name, string? image, ServiceController controller)
     {
-        if (ProtectedServices.Contains(name) || YesDeskBinary.IsMatch(name) ||
+        if (ProtectedServices.Contains(name) || YesDeskBinary.IsMatch(name) || SecurityService.IsMatch(name) ||
             controller.ServiceType != ServiceType.Win32OwnProcess || controller.DependentServices.Length != 0)
             return true;
         using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + name);
         if (key is null || key.GetValue("LaunchProtected") is int launchProtected && launchProtected != 0)
             return true;
         var executable = Executable.Match(Environment.ExpandEnvironmentVariables(image ?? ""));
-        return !executable.Success || ProtectedFile(executable.Groups[2].Value + executable.Groups[3].Value);
+        if (!executable.Success) return true;
+        var path = executable.Groups[2].Value + executable.Groups[3].Value;
+        return ProtectedFile(path) || SecurityService.IsMatch(path);
     }
 
     private static object ChangeService(string operation, JsonElement args)
@@ -304,19 +452,29 @@ static class NativeOperations
         if (operation == "service_mode")
         {
             var mode = Text(args, "mode", 10);
-            if (mode is not ("Automatic" or "Manual" or "Disabled")) throw new InvalidDataException();
+            if (mode is not ("Automatic" or "DelayedAuto" or "Manual" or "Disabled")) throw new InvalidDataException();
             using var input = entry.GetMethodParameters("ChangeStartMode");
-            input["StartMode"] = mode;
+            input["StartMode"] = mode == "DelayedAuto" ? "Automatic" : mode;
             using var response = entry.InvokeMethod("ChangeStartMode", input, new InvokeMethodOptions { Timeout = WmiTimeout });
             var status = Convert.ToUInt32(response?["ReturnValue"] ?? 1);
             if (status != 0) throw new NativeFailure(status == 2 ? "windows_permission" : "operation_failed");
+            if (mode is "Automatic" or "DelayedAuto")
+            {
+                using var handle = controller.ServiceHandle;
+                var delayed = mode == "DelayedAuto" ? 1 : 0;
+                if (!ChangeServiceConfig2(handle, 3, ref delayed))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
             entry.Get();
-            if ((string?)entry["StartMode"] != (mode == "Automatic" ? "Auto" : mode))
+            if (ServiceMode(entry) != (mode == "Automatic" ? "Auto" : mode))
                 throw new NativeFailure("operation_failed");
         }
         controller.Refresh();
         return new { changed = true, status = controller.Status.ToString(), mode = ServiceMode(entry) };
     }
+
+    [DllImport("advapi32.dll", EntryPoint = "ChangeServiceConfig2W", SetLastError = true)]
+    private static extern bool ChangeServiceConfig2(SafeHandle service, uint level, ref int enabled);
 
     private static JsonElement EventArgs(JsonElement args) =>
         Arguments(args, "source", "eventId", "level", "since", "until", "before", "record");

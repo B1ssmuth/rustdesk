@@ -350,6 +350,12 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("yesdesk_terminal_directory", "Management could not verify access. Check connectivity to Management and AD."),
         ("yesdesk_terminal_windows", "Windows could not verify your account SID and local administrator rights. Check the domain account and password."),
         ("yesdesk_terminal_revoked", "The terminal has closed because authorization could not be verified."),
+        ("yesdesk_terminal_pipe", "Windows could not create or connect a terminal pipe."),
+        ("yesdesk_terminal_helper", "Windows could not start the helper as the operator."),
+        ("yesdesk_terminal_helper_ready", "The terminal helper did not confirm readiness."),
+        ("yesdesk_terminal_conpty", "Windows could not create a ConPTY pseudoconsole."),
+        ("yesdesk_terminal_shell", "Windows could not start the selected shell."),
+        ("yesdesk_terminal_service", "The terminal service is unavailable."),
         ("yesdesk_terminal_start_failed", "Windows terminal could not start."),
     ].iter().cloned().collect();
 }

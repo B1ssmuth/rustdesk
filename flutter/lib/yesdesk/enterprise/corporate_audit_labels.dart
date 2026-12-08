@@ -56,6 +56,7 @@ const _actions = {
   'windows_events_application': ('Application log', 'Журнал приложений'),
   'windows_events_security': ('Security log', 'Журнал безопасности'),
   'windows_process_list': ('Process list', 'Список процессов'),
+  'windows_process_restart': ('Process restart', 'Перезапуск приложения'),
   'windows_process_stop': ('Process termination', 'Завершение процесса'),
   'windows_service_list': ('Service list', 'Список служб'),
   'windows_service_start': ('Service start', 'Запуск службы'),
@@ -161,6 +162,10 @@ const _outcomes = {
   'scheduled': ('Scheduled by Windows', 'Запланировано Windows'),
   'failed': ('Failed', 'Ошибка выполнения'),
   'queued': ('Queued', 'В очереди'),
+  'pilot_self_approved': (
+    'Self-approved for pilot',
+    'Самостоятельно утверждён для пилота'
+  ),
   'approved': ('Approved', 'Утверждено'),
   'verified': ('Verified', 'Проверено'),
   'requires_msi': ('MSI required', 'Требуется MSI'),

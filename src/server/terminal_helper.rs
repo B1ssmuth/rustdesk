@@ -29,7 +29,7 @@ use std::{
     ffi::{c_void, OsStr},
     fs::File,
     io::{Read, Write},
-    os::windows::{ffi::OsStrExt, io::FromRawHandle, raw::HANDLE as RawHandle},
+    os::windows::{ffi::OsStrExt, io::FromRawHandle},
     ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -43,8 +43,8 @@ use windows::{
     core::{PCWSTR, PWSTR},
     Win32::{
         Foundation::{
-            CloseHandle, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
-            INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+            CloseHandle, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
+            INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::{
             Authorization::{
@@ -53,10 +53,10 @@ use windows::{
             },
             CreateWellKnownSid, GetLengthSid, GetTokenInformation, InitializeSecurityDescriptor,
             SetSecurityDescriptorDacl, TokenUser, WinLocalSystemSid, ACE_FLAGS, ACL,
-            PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_USER,
+            PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_USER,
         },
         Storage::FileSystem::{
-            CreateFileW, FILE_ALL_ACCESS, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED,
+            CreateFileW, ReadFile, WriteFile, FILE_ALL_ACCESS, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED,
             FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
             OPEN_EXISTING,
         },
@@ -76,7 +76,7 @@ use windows::{
                 CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
                 STARTUPINFOW,
             },
-            IO::{GetOverlappedResult, OVERLAPPED},
+            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         },
     },
 };
@@ -486,21 +486,10 @@ pub fn create_named_pipe_server(
     for_input: bool,
     user_token: UserToken,
 ) -> Result<HANDLE> {
-    // SECURITY_DESCRIPTOR minimum length is 40 bytes on x64.
-    const SD_BUFFER_SIZE: usize = 64;
-    const _: () = assert!(
-        SD_BUFFER_SIZE >= 40,
-        "SD_BUFFER_SIZE must be at least 40 bytes for SECURITY_DESCRIPTOR"
-    );
-
-    let mut sd_buffer = [0u8; SD_BUFFER_SIZE];
-    let sd_ptr = PSECURITY_DESCRIPTOR(sd_buffer.as_mut_ptr() as *mut c_void);
-
-    // Initialize security descriptor
-    unsafe {
-        InitializeSecurityDescriptor(sd_ptr, 1)
-            .map_err(|e| anyhow!("Failed to initialize security descriptor: {}", e))?;
-    }
+    let mut descriptor = SECURITY_DESCRIPTOR::default();
+    let sd_ptr = PSECURITY_DESCRIPTOR(&mut descriptor as *mut _ as *mut c_void);
+    unsafe { InitializeSecurityDescriptor(sd_ptr, 1) }
+        .map_err(win32_io).context("pipe_create")?;
 
     // Create restricted DACL - fail if this doesn't work (no NULL DACL fallback)
     let user_sid = get_user_sid_from_token(user_token)
@@ -508,21 +497,19 @@ pub fn create_named_pipe_server(
     let acl_ptr =
         create_restricted_dacl(&user_sid).context("Failed to create restricted DACL for pipe")?;
 
-    log::debug!("Created restricted DACL for pipe: {}", pipe_name);
-
     // Set DACL on security descriptor
     unsafe {
         SetSecurityDescriptorDacl(sd_ptr, true, Some(acl_ptr as *const _ as *const _), false)
             .map_err(|e| {
                 // Clean up ACL on error (ignore result - cleanup is best-effort, original error takes precedence)
                 let _ = LocalFree(Some(HLOCAL(acl_ptr)));
-                anyhow!("Failed to set restricted DACL: {}", e)
-            })?;
+                win32_io(e)
+            }).context("pipe_create")?;
     }
 
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd_buffer.as_mut_ptr() as *mut c_void,
+        lpSecurityDescriptor: sd_ptr.0,
         bInheritHandle: false.into(),
     };
 
@@ -537,12 +524,6 @@ pub fn create_named_pipe_server(
         FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED.0)
     };
 
-    log::debug!(
-        "Creating named pipe: {} (for_input={}, restricted_dacl=true)",
-        pipe_name,
-        for_input
-    );
-
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR::from_raw(wide_name.as_ptr()),
@@ -556,104 +537,167 @@ pub fn create_named_pipe_server(
         )
     };
 
-    // Clean up ACL after pipe creation (security descriptor has been applied)
-    // Ignore result: LocalFree failure is non-critical since the pipe is already created
-    unsafe {
-        let _ = LocalFree(Some(HLOCAL(acl_ptr)));
+    let error = (handle == INVALID_HANDLE_VALUE).then(std::io::Error::last_os_error);
+    unsafe { let _ = LocalFree(Some(HLOCAL(acl_ptr))); }
+    if let Some(error) = error {
+        return Err(error).context("pipe_create");
     }
-
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(anyhow!(
-            "Failed to create named pipe {}: {}",
-            pipe_name,
-            std::io::Error::last_os_error()
-        ));
-    }
-
-    log::debug!("Named pipe created: {}", pipe_name);
     Ok(handle)
 }
 
-/// Wait for client to connect to named pipe with timeout.
-///
-/// # Ownership
-/// This function **takes ownership** of the `pipe_handle` via OwnedHandle:
-/// - On success: the handle is extracted and wrapped in a `File`.
-/// - On failure: the handle is automatically closed when OwnedHandle drops.
-pub fn wait_for_pipe_connection(
-    pipe_handle: OwnedHandle,
-    pipe_name: &str,
-    timeout_ms: u32,
-) -> Result<File> {
-    log::debug!("Waiting for pipe connection: {}", pipe_name);
+// The server handle was opened with FILE_FLAG_OVERLAPPED. Each transfer must
+// keep its own event and OVERLAPPED alive until Windows completes or cancels it.
+pub struct ServerPipe(OwnedHandle);
 
-    // Create an event for overlapped I/O (also wrapped in OwnedHandle for RAII)
-    let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-        .map_err(|e| anyhow!("Failed to create event for pipe connection: {}", e))?;
-    let event_handle = OwnedHandle::new(event);
-
-    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-    overlapped.hEvent = event_handle.as_raw();
-
-    let result = unsafe { ConnectNamedPipe(pipe_handle.as_raw(), Some(&mut overlapped)) };
-    if result.is_err() {
-        let err = std::io::Error::last_os_error();
-        let err_code = err.raw_os_error().unwrap_or(0);
-
-        // ERROR_PIPE_CONNECTED means client already connected, which is OK
-        if err_code == ERROR_PIPE_CONNECTED.0 as i32 {
-            log::debug!("Pipe already connected: {}", pipe_name);
-            return Ok(unsafe { File::from_raw_handle(pipe_handle.into_raw().0 as RawHandle) });
+fn complete(
+    handle: HANDLE, event: HANDLE, overlapped: &OVERLAPPED, timeout_ms: u32,
+) -> std::io::Result<u32> {
+    let wait = unsafe { WaitForSingleObject(event, timeout_ms) };
+    let mut transferred = 0;
+    if wait != WAIT_OBJECT_0 {
+        let error = if wait == WAIT_TIMEOUT { std::io::Error::from_raw_os_error(1460) }
+            else { std::io::Error::last_os_error() };
+        unsafe {
+            let _ = CancelIoEx(handle, Some(overlapped));
+            let _ = GetOverlappedResult(handle, overlapped, &mut transferred, true);
         }
+        return Err(error);
+    }
+    unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, false) }
+        .map_err(win32_io)?;
+    Ok(transferred)
+}
 
-        // ERROR_IO_PENDING means we need to wait
-        if err_code == ERROR_IO_PENDING.0 as i32 {
-            log::debug!("Pipe connection pending, waiting with timeout...");
-            let wait_result = unsafe { WaitForSingleObject(event_handle.as_raw(), timeout_ms) };
+fn win32_io(error: windows::core::Error) -> std::io::Error {
+    let hr = error.code().0 as u32;
+    std::io::Error::from_raw_os_error(
+        if hr & 0xFFFF_0000 == 0x8007_0000 { (hr & 0xFFFF) as i32 } else { hr as i32 }
+    )
+}
 
-            if wait_result != WAIT_OBJECT_0 {
-                log::error!("Timeout waiting for pipe connection: {}", pipe_name);
-                return Err(anyhow!(
-                    "Timeout waiting for pipe connection: {}",
-                    pipe_name
-                ));
+fn pipe_event() -> std::io::Result<OwnedHandle> {
+    unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+        .map(OwnedHandle::new).map_err(win32_io)
+}
+
+impl ServerPipe {
+    fn transfer(&self, read: Option<&mut [u8]>, write: &[u8], timeout_ms: u32) -> std::io::Result<usize> {
+        let handle = self.0.as_raw();
+        let event = pipe_event()?;
+        let mut operation = OVERLAPPED { hEvent: event.as_raw(), ..Default::default() };
+        let mut transferred = 0;
+        let result = unsafe {
+            match read {
+                Some(buffer) => ReadFile(handle, Some(buffer), Some(&mut transferred), Some(&mut operation)),
+                None => WriteFile(handle, Some(write), Some(&mut transferred), Some(&mut operation)),
             }
-
-            // Check if connection was successful
-            let mut bytes_transferred = 0u32;
-            let overlapped_result = unsafe {
-                GetOverlappedResult(
-                    pipe_handle.as_raw(),
-                    &overlapped,
-                    &mut bytes_transferred,
-                    false,
-                )
-            };
-            if overlapped_result.is_err() {
-                let err = std::io::Error::last_os_error();
-                log::error!("Failed to complete pipe connection {}: {}", pipe_name, err);
-                return Err(anyhow!(
-                    "Failed to complete pipe connection {}: {}",
-                    pipe_name,
-                    err
-                ));
-            }
-
-            log::debug!("Pipe connected: {}", pipe_name);
-        } else {
-            log::error!("Failed to connect named pipe {}: {}", pipe_name, err);
-            return Err(anyhow!(
-                "Failed to connect named pipe {}: {}",
-                pipe_name,
-                err
-            ));
+        };
+        match result.map_err(win32_io) {
+            Ok(()) => Ok(transferred as usize),
+            Err(error) if error.raw_os_error() == Some(ERROR_IO_PENDING.0 as i32) =>
+                complete(handle, event.as_raw(), &operation, timeout_ms).map(|size| size as usize),
+            Err(error) => Err(error),
         }
-    } else {
-        log::debug!("Pipe connected immediately: {}", pipe_name);
     }
 
-    // Success: transfer pipe ownership to File, event_handle drops
-    Ok(unsafe { File::from_raw_handle(pipe_handle.into_raw().0 as RawHandle) })
+    pub fn startup(&mut self, timeout_ms: u32) -> Result<()> {
+        let mut frame = [0u8; 8];
+        let mut offset = 0;
+        let started = std::time::Instant::now();
+        while offset < frame.len() {
+            let remaining = timeout_ms.saturating_sub(started.elapsed().as_millis() as u32);
+            let count = self.transfer(Some(&mut frame[offset..]), &[], remaining)
+                .context("helper_ready")?;
+            if count == 0 { return Err(anyhow!("helper_ready")); }
+            offset += count;
+        }
+        decode_startup(frame)
+    }
+}
+
+fn decode_startup(frame: [u8; 8]) -> Result<()> {
+    let code = i32::from_le_bytes(frame[4..].try_into().unwrap());
+    match &frame[..4] {
+        b"RDY1" if code == 0 => Ok(()),
+        b"PTY1" => Err(std::io::Error::from_raw_os_error(code)).context("conpty"),
+        b"CMD1" => Err(std::io::Error::from_raw_os_error(code)).context("shell_spawn"),
+        _ => Err(anyhow!("helper_ready")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_startup, startup_error};
+
+    #[test]
+    fn startup_reports_the_windows_stage_and_requires_ready_frame() {
+        assert!(decode_startup(*b"RDY1\0\0\0\0").is_ok());
+        let error = decode_startup(*b"PTY1\x05\0\0\0").unwrap_err();
+        assert_eq!(startup_error(&error), ("conpty", 5));
+        let error = decode_startup(*b"CMD1\x02\0\0\0").unwrap_err();
+        assert_eq!(startup_error(&error), ("shell_spawn", 2));
+        assert!(decode_startup(*b"prompt##").is_err());
+    }
+}
+
+impl Read for ServerPipe {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self.transfer(Some(buffer), &[], 30_000) {
+            Err(error) if error.raw_os_error() == Some(ERROR_BROKEN_PIPE.0 as i32) => Ok(0),
+            Err(error) if error.raw_os_error() == Some(1460) => Err(std::io::ErrorKind::WouldBlock.into()),
+            result => result,
+        }
+    }
+}
+
+impl Write for ServerPipe {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.transfer(None, buffer, 10_000)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+pub fn wait_for_pipe_connection(
+    pipe_handle: OwnedHandle, _pipe_name: &str, timeout_ms: u32,
+) -> Result<ServerPipe> {
+    let event = pipe_event().context("pipe_connect")?;
+    let mut operation = OVERLAPPED { hEvent: event.as_raw(), ..Default::default() };
+    let handle = pipe_handle.as_raw();
+    match unsafe { ConnectNamedPipe(handle, Some(&mut operation)) }.map_err(win32_io) {
+        Ok(()) => {},
+        Err(error) if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED.0 as i32) => {},
+        Err(error) if error.raw_os_error() == Some(ERROR_IO_PENDING.0 as i32) => {
+            complete(handle, event.as_raw(), &operation, timeout_ms).context("pipe_connect")?;
+        }
+        Err(error) => return Err(error).context("pipe_connect"),
+    }
+    Ok(ServerPipe(pipe_handle))
+}
+
+pub fn startup_error(error: &hbb_common::anyhow::Error) -> (&'static str, i32) {
+    let code = error.chain().find_map(|cause| {
+        cause.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error)
+    }).unwrap_or(0);
+    let stage = match error.to_string().as_str() {
+        "pipe_create" => "pipe_create",
+        "pipe_connect" => "pipe_connect",
+        "helper_create" => "helper_create",
+        "helper_environment" => "helper_environment",
+        "helper_job" => "helper_job",
+        "helper_resume" => "helper_resume",
+        "helper_ready" => "helper_ready",
+        "conpty" => "conpty",
+        "shell_spawn" => "shell_spawn",
+        _ => "service",
+    };
+    (stage, code)
+}
+
+fn helper_startup_frame(pipe: &mut File, tag: &[u8; 4], code: i32) -> std::io::Result<()> {
+    let mut frame = [0u8; 8];
+    frame[..4].copy_from_slice(tag);
+    frame[4..].copy_from_slice(&code.to_le_bytes());
+    pipe.write_all(&frame)
 }
 
 /// Launch terminal helper process as the logged-in user using the provided token.
@@ -693,7 +737,7 @@ pub fn launch_terminal_helper_with_token(
         return Err(anyhow!("Invalid Windows shell"));
     }
     let job = if !shell.is_empty() {
-        let handle = OwnedHandle::new(unsafe { CreateJobObjectW(None, PCWSTR::null()) }?);
+        let handle = OwnedHandle::new(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(win32_io).context("helper_job")?);
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         unsafe {
@@ -702,7 +746,7 @@ pub fn launch_terminal_helper_with_token(
                 JobObjectExtendedLimitInformation,
                 &limits as *const _ as _,
                 std::mem::size_of_val(&limits) as u32,
-            )?;
+            ).map_err(win32_io).context("helper_job")?;
         }
         Some(handle)
     } else {
@@ -740,18 +784,19 @@ pub fn launch_terminal_helper_with_token(
 
     // Create environment block for the user with RAII cleanup
     let mut environment: *mut c_void = ptr::null_mut();
-    let env_ok = unsafe {
+    let env_result = unsafe {
         CreateEnvironmentBlock(
             &mut environment,
             Some(HANDLE(user_token.as_raw() as _)),
             job.is_none(),
         )
-    }
-    .is_ok();
+    };
+    let env_ok = env_result.is_ok();
     let _env_guard = if env_ok && !environment.is_null() {
         Some(EnvironmentBlockGuard { ptr: environment })
     } else if job.is_some() {
-        return Err(anyhow!("Windows operator environment unavailable"));
+        env_result.map_err(win32_io).context("helper_environment")?;
+        return Err(anyhow!("helper_environment"));
     } else {
         log::warn!("Failed to create environment block, using default");
         None
@@ -785,21 +830,18 @@ pub fn launch_terminal_helper_with_token(
 
     // Environment block cleanup is handled by _env_guard's Drop
 
-    if let Err(e) = result {
-        log::error!("CreateProcessAsUserW failed: {}", e);
-        return Err(anyhow!("Failed to launch terminal helper: {}", e));
-    }
+    result.map_err(win32_io).context("helper_create")?;
 
     let process = HelperProcessGuard::new(pi.hProcess, pi.dwProcessId);
     let thread = OwnedHandle::new(pi.hThread);
     if let Some(job) = &job {
-        unsafe { AssignProcessToJobObject(job.as_raw(), process.as_raw()) }?;
+        unsafe { AssignProcessToJobObject(job.as_raw(), process.as_raw()) }.map_err(win32_io).context("helper_job")?;
         if unsafe { ResumeThread(thread.as_raw()) } == u32::MAX {
-            return Err(anyhow!("Could not resume the Windows terminal helper"));
+            return Err(std::io::Error::last_os_error()).context("helper_resume");
         }
     }
 
-    log::info!("Terminal helper launched with PID {}", pi.dwProcessId);
+    log::info!("Terminal id={terminal_id} stage=helper_create status=ok pid={}", pi.dwProcessId);
     // Return process info for tracking
     Ok(HelperProcessInfo {
         handle: process.disarm(),
@@ -846,7 +888,7 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     );
 
     // Open named pipes (created by the service)
-    let mut input_pipe = open_pipe(input_pipe_name, true)?;
+    let input_pipe = open_pipe(input_pipe_name, true)?;
     let mut output_pipe = open_pipe(output_pipe_name, false)?;
 
     // Create ConPTY and shell
@@ -858,7 +900,14 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     };
 
     let pty_system = portable_pty::native_pty_system();
-    let pty_pair = pty_system.openpty(pty_size).context("Failed to open PTY")?;
+    let corporate = args.get(5).is_some();
+    let pty_pair = match pty_system.openpty(pty_size) {
+        Ok(pty) => pty,
+        Err(error) => {
+            if corporate { let _ = helper_startup_frame(&mut output_pipe, b"PTY1", startup_error(&error).1); }
+            return Err(error).context("conpty");
+        }
+    };
 
     let cmd = match args.get(5).map(String::as_str) {
         None => CommandBuilder::new(get_default_shell()),
@@ -869,7 +918,9 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
                 winapi::um::sysinfoapi::GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32)
             } as usize;
             if length == 0 || length >= directory.len() {
-                return Err(anyhow!("Windows system directory unavailable"));
+                let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if corporate { let _ = helper_startup_frame(&mut output_pipe, b"CMD1", code); }
+                return Err(anyhow!("shell_spawn"));
             }
             let directory = PathBuf::from(OsString::from_wide(&directory[..length]));
             if shell == "cmd" {
@@ -885,10 +936,13 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
         }
         _ => return Err(anyhow!("Invalid Windows shell")),
     };
-    let mut child = pty_pair
-        .slave
-        .spawn_command(cmd)
-        .context("Failed to spawn shell")?;
+    let mut child = match pty_pair.slave.spawn_command(cmd) {
+        Ok(child) => child,
+        Err(error) => {
+            if corporate { let _ = helper_startup_frame(&mut output_pipe, b"CMD1", startup_error(&error).1); }
+            return Err(error).context("shell_spawn");
+        }
+    };
 
     // Explicitly drop slave after spawning to release resources
     drop(pty_pair.slave);
@@ -905,6 +959,8 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
         .master
         .try_clone_reader()
         .context("Failed to get PTY reader")?;
+
+    if corporate { helper_startup_frame(&mut output_pipe, b"RDY1", 0)?; }
 
     // Wrap pty_pair.master in Arc<Mutex> for sharing with input thread (for resize).
     let pty_master: Arc<Mutex<Box<dyn MasterPty + Send>>> = Arc::new(Mutex::new(pty_pair.master));

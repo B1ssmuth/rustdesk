@@ -1220,12 +1220,6 @@ impl TerminalServiceProxy {
         let input_pipe_name = format!(r"\\.\pipe\rustdesk_term_in_{}", pipe_id);
         let output_pipe_name = format!(r"\\.\pipe\rustdesk_term_out_{}", pipe_id);
 
-        log::debug!(
-            "Creating pipes: input={}, output={}",
-            input_pipe_name,
-            output_pipe_name
-        );
-
         // Get user_token early - needed for both DACL creation and helper launch
         let user_token = self
             .user_token
@@ -1266,24 +1260,26 @@ impl TerminalServiceProxy {
 
         // Wait for helper to connect to pipes
         // If this fails, HelperProcessGuard will terminate the helper process
+        let started = Instant::now();
+        let remaining = || PIPE_CONNECTION_TIMEOUT_MS.saturating_sub(started.elapsed().as_millis() as u32);
         let mut input_pipe = wait_for_pipe_connection(
             input_pipe_handle,
             &input_pipe_name,
-            PIPE_CONNECTION_TIMEOUT_MS,
+            remaining(),
         )?;
         let mut output_pipe = wait_for_pipe_connection(
             output_pipe_handle,
             &output_pipe_name,
-            PIPE_CONNECTION_TIMEOUT_MS,
+            remaining(),
         )?;
 
+        if !open.windows_shell.is_empty() {
+            output_pipe.startup(remaining())?;
+        }
         // Check if helper process is still running after pipe connection
         // This provides early detection if helper crashed during startup
         if !is_helper_process_running(helper_process_guard.as_raw()) {
-            return Err(anyhow!(
-                "Helper process (PID {}) exited unexpectedly after pipe connection",
-                helper_pid
-            ));
+            return Err(anyhow!("helper_ready"));
         }
 
         // Disarm the guard and transfer ownership to session
@@ -1319,10 +1315,6 @@ impl TerminalServiceProxy {
         });
 
         // Spawn reader thread: reads from output pipe, sends to channel
-        // Note: The output pipe was created with FILE_FLAG_OVERLAPPED for timeout support
-        // during ConnectNamedPipe. However, once converted to a File handle, reads are
-        // performed synchronously. The WouldBlock handling below is defensive but may
-        // not be triggered in practice since File::read() blocks until data is available.
         let exiting = session.exiting.clone();
         let terminal_id = open.terminal_id;
         let reader_thread = thread::spawn(move || {
@@ -1355,8 +1347,6 @@ impl TerminalServiceProxy {
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        // Defensive: WouldBlock is unlikely with synchronous File::read(),
-                        // but handle it gracefully just in case.
                         if exiting.load(Ordering::SeqCst) {
                             break;
                         }

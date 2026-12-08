@@ -2999,10 +2999,14 @@ pub fn corporate_terminal_token(user: &str, password: &str, sid: &str) -> Result
             &mut token,
         )
     };
+    let logon_error = (result == FALSE).then(std::io::Error::last_os_error);
     for unit in &mut secret {
         unsafe { std::ptr::write_volatile(unit, 0) };
     }
-    if result == FALSE || token.is_null() {
+    if let Some(error) = logon_error {
+        return Err(error.into());
+    }
+    if token.is_null() {
         bail!("Windows sign-in failed");
     }
 

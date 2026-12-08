@@ -97,6 +97,8 @@ class _WindowsServicesState extends State<WindowsServices> {
         'stop': t('Stop', 'Остановить'),
         'restart': t('Restart', 'Перезапустить'),
         'Automatic': t('Automatic startup', 'Автоматический запуск'),
+        'DelayedAuto':
+            t('Delayed automatic startup', 'Автоматически (отложенный запуск)'),
         'Manual': t('Manual startup', 'Ручной запуск'),
         'Disabled': t('Disable startup', 'Отключить запуск'),
       };
@@ -120,7 +122,8 @@ class _WindowsServicesState extends State<WindowsServices> {
       ),
     );
     if (!_active || confirmed != true) return;
-    final mode = ['Automatic', 'Manual', 'Disabled'].contains(action);
+    final mode =
+        ['Automatic', 'DelayedAuto', 'Manual', 'Disabled'].contains(action);
     await _run(mode ? 'service_mode' : 'service_$action', {
       'service': row['name'],
       if (mode) 'mode': action,
@@ -246,25 +249,34 @@ class _WindowsServicesState extends State<WindowsServices> {
           },
           action: (index) {
             final row = rows[index];
-            return PopupMenuButton<String>(
-              enabled: !_busy &&
-                  _allowed.contains(row['name'].toString().toLowerCase()),
-              tooltip: t('Service actions', 'Действия со службой'),
-              onSelected: (action) => _confirm(row, action),
-              itemBuilder: (context) => [
-                for (final action in actions.entries)
-                  PopupMenuItem(
-                    value: action.key,
-                    enabled: switch (action.key) {
-                      'start' =>
-                        row['status'] == 'Stopped' && row['mode'] != 'Disabled',
-                      'stop' || 'restart' => row['status'] == 'Running',
-                      _ => true,
-                    },
-                    child: Text(action.value),
-                  ),
-              ],
-            );
+            final permitted = row['manageable'] != false &&
+                _allowed.contains(row['name'].toString().toLowerCase());
+            final reason = row['manageable'] == false
+                ? t('Protected service or unavailable configuration',
+                    'Защищённая служба или недоступна её конфигурация')
+                : t('Disabled by policy or requires an agent update',
+                    'Запрещено политикой или требуется обновление агента');
+            return Tooltip(
+                message: permitted
+                    ? t('Service actions', 'Действия со службой')
+                    : reason,
+                child: PopupMenuButton<String>(
+                  enabled: !_busy && permitted,
+                  onSelected: (action) => _confirm(row, action),
+                  itemBuilder: (context) => [
+                    for (final action in actions.entries)
+                      PopupMenuItem(
+                        value: action.key,
+                        enabled: switch (action.key) {
+                          'start' => row['status'] == 'Stopped' &&
+                              row['mode'] != 'Disabled',
+                          'stop' || 'restart' => row['status'] == 'Running',
+                          _ => true,
+                        },
+                        child: Text(action.value),
+                      ),
+                  ],
+                ));
           },
         ),
       ),

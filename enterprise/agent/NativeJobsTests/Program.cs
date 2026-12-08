@@ -48,7 +48,12 @@ Denied(() => NativeOperations.Execute(Decode(Issue(operation: "process_stop",
     arguments: JsonSerializer.SerializeToElement(new { pid = 4, started = "20260101000000000000" })))));
 Denied(() => NativeOperations.Execute(Decode(Issue(operation: "service_stop",
     arguments: JsonSerializer.SerializeToElement(new { service = "invalid' name" })))));
-Console.WriteLine("12 native agent protocol and operation-boundary checks passed.");
+Denied(() => NativeOperations.Execute(Decode(Issue(operation: "process_restart",
+    arguments: JsonSerializer.SerializeToElement(new { pid = 4, started = "20260101000000000000" })))));
+Denied(() => NativeOperations.Execute(Decode(Issue(operation: "process_restart",
+    arguments: JsonSerializer.SerializeToElement(new { pid = 42, started = "20260101000000000000",
+        executable = "must never be accepted" })))));
+Console.WriteLine("14 native agent protocol and operation-boundary checks passed.");
 
 
 if (NativeOperations.ProcessField<uint?>(() => throw new Win32Exception(5)) != null ||

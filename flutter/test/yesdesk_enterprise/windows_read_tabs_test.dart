@@ -2,12 +2,37 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/corporate_session.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/windows_admin.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/windows_processes.dart';
+import 'package:flutter_hbb/yesdesk/enterprise/windows_power.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/windows_services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 String _english(String en, String _) => en;
 
 void main() {
+  testWidgets('a disabled power policy leaves both actions visible',
+      (tester) async {
+    final admin = WindowsAdmin(
+      'directory-row',
+      (path, {query, String method = 'GET', body}) async {
+        expect(method, 'GET');
+        return {'status': 'ready', 'power': false};
+      },
+      deviceId: 'target',
+      native: true,
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: WindowsPower(admin: admin, text: _english)),
+    ));
+    await tester.pumpAndSettle();
+    for (final label in ['Restart', 'Shut down']) {
+      final action = tester.widget<TextButton>(
+        find.ancestor(of: find.text(label), matching: find.byType(TextButton)),
+      );
+      expect(action.onPressed, isNull);
+    }
+    expect(find.byTooltip('Disabled by Management policy'), findsNWidgets(2));
+  });
+
   testWidgets(
       'only visible sections load and successful results survive rebuilds and 429',
       (tester) async {
@@ -32,6 +57,7 @@ void main() {
                     'cpu': null,
                     'ram': null
                   },
+                  {'pid': 0, 'name': 'Fixture idle', 'cpu': 99},
                 ]
               : [
                   {
@@ -87,6 +113,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(posts, ['process_list']);
     expect(find.text('Fixture process'), findsOneWidget);
+    expect(find.text('99'), findsNothing);
+    expect(
+      tester.getTopLeft(find.text('Fixture process')).dy,
+      lessThan(tester.getTopLeft(find.text('Fixture idle')).dy),
+    );
     expect(find.textContaining('Last updated'), findsOneWidget);
 
     await tester.pumpWidget(card(1));

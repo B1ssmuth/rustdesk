@@ -92,14 +92,24 @@ class _WindowsPowerState extends State<WindowsPower> {
                             () => _status = widget.admin.agentStatus()),
                     icon: const Icon(Icons.refresh),
                   ),
-                  if (info?['power'] == true) ...[
-                    TextButton(
-                        onPressed: _busy ? null : () => _confirm(true),
-                        child: Text(t('Restart', 'Перезагрузить'))),
-                    TextButton(
-                        onPressed: _busy ? null : () => _confirm(false),
-                        child: Text(t('Shut down', 'Выключить'))),
-                  ],
+                  for (final restart in [true, false])
+                    Tooltip(
+                      message: info?['status'] != 'ready'
+                          ? t('The agent is unavailable', 'Агент недоступен')
+                          : info?['power'] != true
+                              ? t('Disabled by Management policy',
+                                  'Запрещено политикой Management')
+                              : t('Requires confirmation',
+                                  'Требуется подтверждение'),
+                      child: TextButton(
+                        onPressed: _busy || info?['power'] != true
+                            ? null
+                            : () => _confirm(restart),
+                        child: Text(restart
+                            ? t('Restart', 'Перезагрузить')
+                            : t('Shut down', 'Выключить')),
+                      ),
+                    ),
                 ],
               ),
               if (_busy) const LinearProgressIndicator(),

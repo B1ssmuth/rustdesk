@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="YES Desk Windows Agent" Manufacturer="YES iTech" Version="4.5.5"
+  <Package Name="YES Desk Windows Agent" Manufacturer="YES iTech" Version="4.5.6"
            UpgradeCode="4250C5DB-5E09-44AB-816C-4082BB30DEB6" Scope="perMachine">
     <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer YES Desk Agent is already installed." />
     <Property Id="YESDESK_UNIFIED_AGENT">

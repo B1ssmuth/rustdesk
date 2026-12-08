@@ -180,7 +180,7 @@ class TerminalModel with ChangeNotifier {
 
   Future<void> openCorporateTerminal(String shell, String password) async {
     terminalStatus = translate('Connecting...');
-    _openingTimeout = Timer(const Duration(seconds: 25), () {
+    _openingTimeout = Timer(const Duration(seconds: 48), () {
       if (_disposed) return;
       _handleTerminalError({'message': 'yesdesk_terminal_start_failed'});
       unawaited(closeTerminal());
@@ -503,6 +503,28 @@ class TerminalModel with ChangeNotifier {
     if (corporate) {
       _openingTimeout?.cancel();
       _terminalOpened = false;
+      final stage =
+          RegExp(r'^yesdesk_terminal_stage:([a-z_]+):(-?[0-9]{1,10})$')
+              .firstMatch(message);
+      if (stage != null) {
+        final reason = switch (stage[1]) {
+          'pipe_create' || 'pipe_connect' => 'yesdesk_terminal_pipe',
+          'helper_create' ||
+          'helper_environment' ||
+          'helper_job' ||
+          'helper_resume' =>
+            'yesdesk_terminal_helper',
+          'helper_ready' => 'yesdesk_terminal_helper_ready',
+          'conpty' => 'yesdesk_terminal_conpty',
+          'shell_spawn' => 'yesdesk_terminal_shell',
+          _ => 'yesdesk_terminal_service',
+        };
+        terminalStatus = stage[2] == '0'
+            ? translate(reason)
+            : '${translate(reason)} · Windows ${stage[2]}';
+        notifyListeners();
+        return;
+      }
       terminalStatus = translate(switch (message) {
         'yesdesk_terminal_denied' ||
         'yesdesk_terminal_directory' ||

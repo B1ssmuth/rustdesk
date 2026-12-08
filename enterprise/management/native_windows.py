@@ -16,19 +16,19 @@ from starlette.concurrency import run_in_threadpool
 
 import managed_ad
 
-OP = Literal["process_list", "process_stop", "service_list", "service_start", "service_stop",
+OP = Literal["process_list", "process_stop", "process_restart", "service_list", "service_start", "service_stop",
              "service_restart", "service_mode", "events_system", "events_application", "events_security",
              "power_restart", "power_shutdown"]
 PREFIX = "/v2/devices/{device_id}/native-windows"
 AGENT_PREFIX = "/v2/agents/{device_id}/native-windows"
 MAC_PREFIX = b"YES Desk native job v1\n"
 NONCE = r"^[0-9a-f]{48}$"
-MUTATIONS = {"process_stop", "service_start", "service_stop", "service_restart",
+MUTATIONS = {"process_stop", "process_restart", "service_start", "service_stop", "service_restart",
              "service_mode", "power_restart", "power_shutdown"}
 POWER = {"power_restart", "power_shutdown"}
 MAX_RESULT = 768 * 1024
 FAILURES = {"protected", "process_changed", "not_found", "windows_permission", "timeout",
-            "operation_failed", "result_too_large"}
+            "operation_failed", "result_too_large", "restart_unsupported", "restart_context", "restart_launch_failed"}
 
 
 class Payload(BaseModel):
@@ -42,7 +42,7 @@ class ProcessTarget(Payload):
 
 class ServiceTarget(Payload):
     service: str = Field(pattern=r"^[a-zA-Z0-9_.\- ]{1,128}$")
-    mode: Literal["Automatic", "Manual", "Disabled"] | None = None
+    mode: Literal["Automatic", "DelayedAuto", "Manual", "Disabled"] | None = None
 
 
 class EventFilter(Payload):
@@ -76,7 +76,7 @@ class JobRequest(Payload):
     def check_arguments(self):
         if self.operation in MUTATIONS and not self.confirmed:
             raise ValueError("Confirmation required")
-        if self.operation == "process_stop":
+        if self.operation in ("process_stop", "process_restart"):
             model = ProcessTarget.model_validate(self.arguments)
         elif self.operation in MUTATIONS and self.operation.startswith("service_"):
             model = ServiceTarget.model_validate(self.arguments)
@@ -101,15 +101,18 @@ class Result(Poll):
 
 
 def service_policy():
-    return {entry.strip().lower() for entry in os.getenv("YESDESK_WINDOWS_SERVICE_NAMES", "").split(",")
-            if entry.strip()}
+    raw = os.getenv("YESDESK_WINDOWS_SERVICE_NAMES", "").strip()
+    if not raw:
+        return None  # The Agent applies the workstation's protection rules.
+    return {entry.strip().lower() for entry in raw.split(",") if entry.strip()}
 
 
 def allowed(roles, operation, arguments):
+    services = service_policy()
     return ("workstations" in roles
             and (operation != "events_security" or "windows_security" in roles)
             and (operation not in POWER or os.getenv("YESDESK_AGENT_POWER_ENABLED") == "1")
-            and ("service" not in arguments or arguments["service"].lower() in service_policy()))
+            and ("service" not in arguments or services is None or arguments["service"].lower() in services))
 
 
 def sign(token, payload):
@@ -239,7 +242,14 @@ def install_routes(app, Db, Cred, windows_agent_device):
     def status(device_id: UUID, job_id: UUID, db: Db, cred: Cred):
         row = owned_job(device_id, job_id, db, cred)
         if row["operation"] == "service_list" and row["state"] == "completed":
-            row["result"]["allowed"] = sorted(service_policy())
+            policy = service_policy()
+            if policy is None:
+                rows = row["result"].get("rows")
+                policy = {
+                    item["name"].lower() for item in rows if isinstance(item, dict)
+                    and item.get("manageable") is True and isinstance(item.get("name"), str)
+                } if isinstance(rows, list) else set()
+            row["result"]["allowed"] = sorted(policy)
         return summary(row)
 
     @app.delete(PREFIX + "/jobs/{job_id}")
@@ -331,6 +341,11 @@ def install_routes(app, Db, Cred, windows_agent_device):
         else:
             if result.code is not None or result.data is None:
                 raise HTTPException(422, "Invalid job result")
+            if row["operation"] == "process_restart" and (
+                result.data.keys() != {"restarted", "pid"} or result.data["restarted"] is not True
+                or type(result.data["pid"]) is not int or not 5 <= result.data["pid"] <= 2**31 - 1
+            ):
+                raise HTTPException(422, "Invalid process restart result")
             if row["operation"] in POWER:
                 if (set(result.data) != {"scheduled", "seconds", "restart"}
                         or result.data["scheduled"] is not True or result.data["seconds"] != 45

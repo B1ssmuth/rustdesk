@@ -102,13 +102,17 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
     }
   }
 
-  Future<void> _stop(Map process) async {
+  Future<void> _stop(Map process, {bool restart = false}) async {
+    final label = restart
+        ? t('Restart application', 'Перезапустить приложение')
+        : t('End process', 'Завершить процесс');
     _confirming = true;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text(t('End process?', 'Завершить процесс?')),
-        content: Text('${process['name']} · PID ${process['pid']}'),
+        title: Text(label),
+        content: Text('${process['name']} · PID ${process['pid']}\n'
+            '${t('Unsaved work may be lost.', 'Несохранённые данные могут быть потеряны.')}'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -116,7 +120,7 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
           ),
           FilledButton(
             onPressed: () => Navigator.pop(context, true),
-            child: Text(t('End process', 'Завершить процесс')),
+            child: Text(label),
           ),
         ],
       ),
@@ -128,11 +132,12 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
       _error = null;
     });
     try {
-      final result = await widget.admin.run('process_stop', _asset, {
+      final result = await widget.admin
+          .run(restart ? 'process_restart' : 'process_stop', _asset, {
         'pid': process['pid'],
         'started': process['started'],
       });
-      if (result['stopped'] != true) {
+      if (result[restart ? 'restarted' : 'stopped'] != true) {
         throw StateError(t('Windows did not confirm exit.',
             'Windows не подтвердила завершение.'));
       }
@@ -171,6 +176,9 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
   }
 
   int _compare(Map a, Map b) {
+    if (_sort == 'cpu' && (a['pid'] == 0 || b['pid'] == 0)) {
+      return (a['pid'] == 0 ? 1 : 0).compareTo(b['pid'] == 0 ? 1 : 0);
+    }
     final left = a[_sort];
     final right = b[_sort];
     if (left == null) return right == null ? 0 : 1;
@@ -266,20 +274,44 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
             return [
               row['name']?.toString() ?? '—',
               row['pid'].toString(),
-              row['cpu']?.toString() ?? '—',
+              row['pid'] == 0 ? '—' : row['cpu']?.toString() ?? '—',
               ram == null ? '—' : (ram / (1 << 20)).toStringAsFixed(1) + ' MiB',
               row['user']?.toString() ?? '—',
               row['path']?.toString() ?? '—',
               _start(row['started_at']?.toString() ?? ''),
             ];
           },
-          action: (index) => IconButton(
-            tooltip: t('End process', 'Завершить процесс'),
-            icon: const Icon(Icons.stop_circle_outlined),
-            onPressed: _busy || rows[index]['started'] == null
-                ? null
-                : () => _stop(rows[index]),
-          ),
+          action: (index) {
+            final row = rows[index];
+            final allowed = row['started'] != null;
+            final reason = (row['pid'] as num? ?? 0) <= 4
+                ? t('System process', 'Системный процесс')
+                : row['started_at'] != null && row['path'] != null
+                    ? t('Protected process', 'Защищённый процесс')
+                    : t('Required process data is unavailable',
+                        'Отсутствуют необходимые данные');
+            return Tooltip(
+              message: allowed
+                  ? t('Process actions', 'Действия с процессом')
+                  : reason,
+              child: PopupMenuButton<bool>(
+                enabled: !_busy && allowed,
+                onSelected: (restart) => _stop(row, restart: restart),
+                itemBuilder: (_) => [
+                  PopupMenuItem(
+                      value: false,
+                      child: Text(t('End process', 'Завершить процесс'))),
+                  PopupMenuItem(
+                      value: true,
+                      enabled: row['restartable'] == true,
+                      child: Text(row['restartable'] == true
+                          ? t('Restart application', 'Перезапустить приложение')
+                          : t('Restart unavailable for this application',
+                              'Перезапуск этого приложения недоступен'))),
+                ],
+              ),
+            );
+          },
         ),
       ),
     ]);

@@ -362,6 +362,30 @@ class ManagedAccessTests(unittest.TestCase):
             result = cli.get(route + f"/jobs/{service_job}", headers=auth).json()["result"]
             self.assertEqual(result, {"rows": [service], "truncated": False, "allowed": ["example"]})
 
+        with patch.dict(os.environ, {"YESDESK_WINDOWS_SERVICE_NAMES": ""}):
+            service_job = enqueue("service_list")
+            self.assertIsNotNone(poll())
+            response = cli.post(agent_route + f"/jobs/{service_job}/result", headers=agent, json={
+                "nonce": nonce, "outcome": "completed", "data": {"rows": [
+                    {"name": "Example", "manageable": True}, {"name": "WinDefend", "manageable": False},
+                    {"name": "Unknown"},
+                ]},
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(cli.get(route + f"/jobs/{service_job}", headers=auth).json()["result"]["allowed"],
+                             ["example"])
+            service = enqueue("service_mode", confirmed=True, arguments={"service": "Example", "mode": "DelayedAuto"})
+            self.assertEqual(cli.delete(route + "/jobs/" + service, headers=auth).json()["state"], "cancelled")
+        restart = enqueue("process_restart", confirmed=True,
+                          arguments={"pid": 42, "started": "20260101000000000000"})
+        self.assertIsNotNone(poll())
+        report = agent_route + f"/jobs/{restart}/result"
+        invalid = {"nonce": nonce, "outcome": "completed", "data": {"restarted": True, "pid": True}}
+        self.assertEqual(cli.post(report, headers=agent, json=invalid).status_code, 422)
+        self.assertEqual(cli.post(report, headers=agent, json={
+            **invalid, "data": {"restarted": True, "pid": 43},
+        }).status_code, 200)
+
         with patch.dict(os.environ, {"YESDESK_AGENT_POWER_ENABLED": "1"}):
             power = enqueue("power_restart", confirmed=True)
             self.assertIsNotNone(poll())

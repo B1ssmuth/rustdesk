@@ -18,7 +18,7 @@ from psycopg.errors import UniqueViolation
 from pydantic import BaseModel, ConfigDict, Field
 
 from ad_sync import dn_parts, normalized, read_directory, search, sid_string
-from software_deployment import PREFIX, msi_version, package_file, package_hash, storage
+from software_deployment import PREFIX, msi_version, package_file, package_hash, pilot_scope_id, pilot_storage, storage
 
 MAX_TARGETS = 500
 WORKSTATION = re.compile(r"Windows (?:10|11)(?:\s|$)", re.I)
@@ -228,19 +228,30 @@ def find_registration(policy, product_code, unc, action):
 def package(db, identifier):
     row = db.execute(
         """SELECT k.*,p.name,p.archived_at FROM software_packages k JOIN software_products p ON p.id=k.product_id
-           WHERE k.id=%s AND k.approved_at IS NOT NULL AND k.kind='msi'""", (identifier,),
+           WHERE k.id=%s AND (k.approved_at IS NOT NULL OR k.pilot_approved_at IS NOT NULL) AND k.kind='msi'""", (identifier,),
     ).fetchone()
     if not row:
         raise HTTPException(404, "Approved MSI unavailable")
     return row
 
 
-def asset(row, verify=False):
-    volume, share = storage()
-    path = package_file(volume, row["sha256"], "msi", published=True)
+def asset(row, verify=False, pilot=False):
+    if pilot:
+        volume, share = pilot_storage()
+        path = volume / f'{row["sha256"]}.msi'
+    else:
+        volume, share = storage()
+        path = package_file(volume, row["sha256"], "msi", published=True)
     if verify and package_hash(path) != row["sha256"]:
         raise HTTPException(409, "Published package digest changed")
     return share + "\\" + path.name
+
+
+def require_pilot_scope(row, scope, using_pilot):
+    if not using_pilot:
+        return
+    if not (scope.pilot and scope.id == pilot_scope_id() == row["pilot_scope"]):
+        raise HTTPException(409, "The package requires independent approval for this scope")
 
 
 def eligible_rows(db, targets, product_code):
@@ -282,7 +293,9 @@ def selection_preview(db, payload, verify=False):
     scope = next((scope for scope in scopes if scope.id == payload.scope), None)
     if not scope:
         raise HTTPException(404, "Deployment scope unavailable")
-    unc = asset(row, verify)
+    pilot = row["approved_at"] is None
+    require_pilot_scope(row, scope, pilot)
+    unc = asset(row, verify, pilot=pilot)
     policy = live_scope(domain, scope)
     if not policy["linked"] or not policy["acl"]:
         raise HTTPException(409, "Check the GPO link, computer settings and security filtering in GPMC")
@@ -323,7 +336,8 @@ def selection_preview(db, payload, verify=False):
     return {"fingerprint": fingerprint, "targets": matches, "group_count": len(targets), "exact": exact,
             "gpo": str(scope.gpo), "gpo_name": policy["name"], "gpo_version": policy["version"],
             "group": scope.group, "scope": scope.id, "unc": unc, "version": row["version"],
-            "revision": revision, "requires_gpmc": revision is None, "upgrade_from": upgrade_from}
+            "revision": revision, "requires_gpmc": revision is None, "upgrade_from": upgrade_from,
+            "pilot_approval": pilot}
 
 
 def install_routes(app, Db, User, require, audit):
@@ -490,10 +504,10 @@ def save_job(db, user, audit, payload, fingerprint):
     job = uuid4()
     try:
         db.execute(
-            """INSERT INTO software_jobs (id,package_id,scope_id,gpo_id,group_dn,unc_path,operation,created_by)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+            """INSERT INTO software_jobs (id,package_id,scope_id,gpo_id,group_dn,unc_path,operation,created_by,pilot_approval)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
             (job, payload.package, preview["scope"], preview["gpo"], preview["group"],
-             preview["unc"], payload.action, user["login"]),
+             preview["unc"], payload.action, user["login"], preview["pilot_approval"]),
         )
     except UniqueViolation:
         raise HTTPException(409, "An active job exists for this GPO and package") from None
@@ -522,7 +536,11 @@ def job_policy(db, job, row):
     domain, scopes = configuration()
     scope = next((scope for scope in scopes if scope.id == job["scope_id"] and
                   scope.gpo == job["gpo_id"] and scope.group == job["group_dn"]), None)
-    if not scope or asset(row, verify=True) != job["unc_path"]:
+    if not scope:
+        raise HTTPException(409, "Deployment configuration changed")
+    pilot = job["pilot_approval"]
+    require_pilot_scope(row, scope, pilot)
+    if asset(row, verify=True, pilot=pilot) != job["unc_path"]:
         raise HTTPException(409, "Deployment configuration changed")
     policy = live_scope(domain, scope)
     expected = db.execute("SELECT ad_id,host FROM software_job_targets WHERE job_id=%s ORDER BY ad_id",
