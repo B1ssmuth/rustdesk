@@ -188,18 +188,44 @@ def install_routes(app, Db, Cred, account, audit):
     @app.get(PREFIX + "/settings")
     def settings(db: Db, user: User):
         _, roles = require(db, user)
+        from software_gpo import configuration
+
+        missing = []
         root_ready = False
         share = None
+        raw_share = os.environ.get("YESDESK_SOFTWARE_UNC", "").rstrip("\\")
+        if not UNC.fullmatch(raw_share) or any(part in (".", "..") for part in raw_share[2:].split("\\")):
+            missing.append("unc")
         try:
             root, share = storage()
             root_ready = all(os.access(root / folder, os.R_OK | os.W_OK | os.X_OK)
                              for folder in ("private", "published"))
         except HTTPException:
             pass
+        if not root_ready:
+            missing.append("volume")
+        verifiers_ready = bool(shutil.which("msiinfo") and shutil.which("osslsigncode")
+                               and Path(os.environ.get("YESDESK_SOFTWARE_SIGNING_CA", "")).is_file())
+        if not verifiers_ready:
+            missing.append("msi_verification")
+        try:
+            _, scopes = configuration()
+        except HTTPException:
+            scopes = []
+        if not scopes:
+            missing.append("gpo_scope")
+        pilot = pilot_scope_id()
+        if os.getenv("YESDESK_SOFTWARE_SINGLE_APPROVER_PILOT") == "1":
+            try:
+                pilot_storage()
+                pilot_ready = any(scope.id == pilot and scope.pilot for scope in scopes)
+            except HTTPException:
+                pilot_ready = False
+            if not pilot_ready:
+                missing.append("pilot_scope")
         return {"permissions": roles, "volume_ready": root_ready, "unc": share,
-                "verifiers_ready": bool(shutil.which("msiinfo") and shutil.which("osslsigncode")
-                                        and Path(os.environ.get("YESDESK_SOFTWARE_SIGNING_CA", "")).is_file()),
-                "policy_method": "GPMC", "single_approver_pilot": bool(pilot_scope_id())}
+                "verifiers_ready": verifiers_ready, "missing": missing,
+                "policy_method": "GPMC", "single_approver_pilot": bool(pilot)}
 
     @app.get(PREFIX + "/catalog")
     def catalog(db: Db, user: User, q: Annotated[str, Query(max_length=160)] = "",

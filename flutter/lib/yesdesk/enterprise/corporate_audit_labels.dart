@@ -62,6 +62,12 @@ const _actions = {
   'windows_service_start': ('Service start', 'Запуск службы'),
   'windows_service_stop': ('Service stop', 'Остановка службы'),
   'windows_service_restart': ('Service restart', 'Перезапуск службы'),
+  'windows_service_pause': ('Service pause', 'Приостановка службы'),
+  'windows_service_continue': ('Service resume', 'Возобновление работы службы'),
+  'windows_diagnostics': (
+    'Workstation diagnostics',
+    'Диагностика рабочей станции'
+  ),
   'windows_service_mode': (
     'Service startup mode',
     'Изменение типа запуска службы'
@@ -107,6 +113,7 @@ const _actions = {
 const _outcomes = {
   'ad_mfa': ('AD + TOTP confirmed', 'Вход AD + TOTP подтверждён'),
   'allowed': ('Allowed', 'Разрешено'),
+  'requested': ('Requested', 'Запрошено'),
   'authorized': ('Authorized', 'Авторизовано'),
   'completed': ('Completed', 'Выполнено'),
   'unconfirmed': ('Unconfirmed', 'Результат не подтверждён'),

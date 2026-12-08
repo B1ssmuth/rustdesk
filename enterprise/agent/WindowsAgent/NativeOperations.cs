@@ -63,27 +63,28 @@ static class NativeOperations
 
     internal static bool IsKnownOperation(string operation) => operation is
         "process_list" or "process_stop" or "process_restart" or "service_list" or "service_start" or "service_stop" or
-        "service_restart" or "service_mode" or "events_system" or "events_application" or
-        "events_security" or "power_restart" or "power_shutdown";
+        "service_restart" or "service_pause" or "service_continue" or "service_mode" or "events_system" or "events_application" or
+        "events_security" or "diagnostics" or "power_restart" or "power_shutdown";
 
     internal static object Execute(NativeJobs.Job job) => job.Operation switch
     {
         "process_list" => Processes(Arguments(job.Arguments)),
         "process_stop" or "process_restart" => Stop(Arguments(job.Arguments, "pid", "started"), job.Operation == "process_restart"),
         "service_list" => Services(Arguments(job.Arguments)),
-        "service_start" or "service_stop" or "service_restart" =>
+        "service_start" or "service_stop" or "service_restart" or "service_pause" or "service_continue" =>
             ChangeService(job.Operation, Arguments(job.Arguments, "service")),
         "service_mode" => ChangeService(job.Operation, Arguments(job.Arguments, "service", "mode")),
+        "diagnostics" => Diagnostics(Arguments(job.Arguments, "category")),
         "events_system" => Events("System", EventArgs(job.Arguments)),
         "events_application" => Events("Application", EventArgs(job.Arguments)),
         "events_security" => Events("Security", EventArgs(job.Arguments)),
-        "power_restart" => Power(true, Arguments(job.Arguments)),
-        "power_shutdown" => Power(false, Arguments(job.Arguments)),
+        "power_restart" => Power(true, Arguments(job.Arguments, "seconds")),
+        "power_shutdown" => Power(false, Arguments(job.Arguments, "seconds")),
         _ => throw new InvalidDataException(),
     };
 
-    private static ManagementObjectSearcher Query(string query) =>
-        new(new ManagementScope(@"\\.\root\cimv2"), new ObjectQuery(query),
+    private static ManagementObjectSearcher Query(string query, string scope = @"\\.\root\cimv2") =>
+        new(new ManagementScope(scope), new ObjectQuery(query),
             new System.Management.EnumerationOptions { Timeout = WmiTimeout, ReturnImmediately = true, Rewindable = false });
 
     private static string? Bound(string? value, int limit) =>
@@ -191,8 +192,25 @@ static class NativeOperations
                     var started = ProcessField(() => entry["CreationDate"] is string creation
                         ? Stamp(ManagementDateTimeConverter.ToDateTime(creation)) : null);
                     var session = ProcessNumber(entry, "SessionId");
-                    var mayStop = pid > 4 && session is > 0 &&
-                        ProcessField<bool?>(() => !ProtectedFile(file)) == true;
+                    var stopReason = pid <= 4 ? "protected" : "process_changed";
+                    string? restartReason = "restart_unsupported";
+                    if (pid > 4 && started is not null)
+                    {
+                        using var handle = OpenProcess(ProcessAccess, false, pid);
+                        stopReason = ProcessDecision(handle, pid, started, out var actual, out var actualSession, out var path);
+                        if (stopReason is null)
+                        {
+                            started = actual;
+                            file = path;
+                            session = actualSession;
+                            if (Restartable(path, approvedRestarts))
+                            {
+                                var command = ProcessField(() => entry["CommandLine"] as string);
+                                restartReason = BareCommand(command, path!) && HasRestartContext(handle, actualSession)
+                                    ? null : "restart_context";
+                            }
+                        }
+                    }
                     rows.Add(new
                     {
                         pid, name = Bound(ProcessField(() => entry["Name"] as string), 256),
@@ -202,9 +220,11 @@ static class NativeOperations
                         ram = ProcessField<ulong?>(() => entry["WorkingSetSize"] is { } memory
                             ? Convert.ToUInt64(memory) : null),
                         started_at = started,
-                        started = mayStop ? started : null,
-                        restartable = mayStop && started is not null &&
-                            ProcessField<bool?>(() => Restartable(file, approvedRestarts)) == true,
+                        session,
+                        started = stopReason is null ? started : null,
+                        restartable = stopReason is null && restartReason is null,
+                        stop_reason = stopReason,
+                        restart_reason = stopReason ?? restartReason,
                     });
                 }
             }
@@ -227,6 +247,8 @@ static class NativeOperations
                             path = (string?)null, user = (string?)null,
                             cpu = (double?)null, ram = ProcessField<long?>(() => process.WorkingSet64),
                             started_at = ProcessField(() => Stamp(process.StartTime)), started = (string?)null,
+                            session = ProcessField<int?>(() => process.SessionId),
+                            stop_reason = "process_changed", restart_reason = "restart_context",
                         });
                     }
                 }
@@ -239,34 +261,51 @@ static class NativeOperations
         return new { rows, truncated };
     }
 
-    private static object Stop(JsonElement args, bool restart)
+    private const uint ProcessAccess = 0x00100000 | 0x1000 | 0x0001; // synchronize, query, terminate
+
+    private static string? ProcessDecision(SafeProcessHandle handle, uint pid, string? expected,
+        out string? started, out uint session, out string? path)
     {
-        var pid = (int)(Number(args, "pid", 5, int.MaxValue) ?? throw new InvalidDataException());
-        var expected = Text(args, "started", 20);
-        if (!Generation.IsMatch(expected)) throw new InvalidDataException();
-        const uint access = 0x00100000 | 0x1000 | 0x0001; // synchronize, query, terminate
-        using var handle = OpenProcess(access, false, (uint)pid);
+        started = path = null;
+        session = 0;
         if (handle.IsInvalid)
-        {
-            var error = Marshal.GetLastWin32Error();
-            if (error == 87) throw new NativeFailure("process_changed");
-            throw new Win32Exception(error);
-        }
+            return Marshal.GetLastWin32Error() == 87 ? "process_changed" : "windows_permission";
         if (!GetProcessTimes(handle, out var creation, out _, out _, out _) ||
-            Stamp(DateTime.FromFileTimeUtc(creation)) != expected || WaitForSingleObject(handle, 0) != 258)
-            throw new NativeFailure("process_changed");
-        if (!ProcessIdToSessionId((uint)pid, out var session) || session == 0 ||
+            WaitForSingleObject(handle, 0) != 258)
+            return "process_changed";
+        started = Stamp(DateTime.FromFileTimeUtc(creation));
+        if (expected is not null && started != expected) return "process_changed";
+        if (!ProcessIdToSessionId(pid, out session) || session == 0 ||
             !IsProcessCritical(handle, out var critical) || critical)
-            throw new NativeFailure("protected");
+            return "protected";
         var buffer = new char[32768];
         var size = buffer.Length;
-        if (!QueryFullProcessImageName(handle, 0, buffer, ref size) || ProtectedFile(new string(buffer, 0, size)))
-            throw new NativeFailure("protected");
-        var path = new string(buffer, 0, size);
+        if (!QueryFullProcessImageName(handle, 0, buffer, ref size))
+            return "windows_permission";
+        path = new string(buffer, 0, size);
+        return ProtectedFile(path) ? "protected" : null;
+    }
+
+    private static bool BareCommand(string? command, string path) =>
+        string.Equals(command?.Trim(), path, StringComparison.OrdinalIgnoreCase) && !path.Contains(' ') ||
+        string.Equals(command?.Trim(), "\"" + path + "\"", StringComparison.OrdinalIgnoreCase);
+
+    private static object Stop(JsonElement args, bool restart)
+    {
+        var pid = (uint)(Number(args, "pid", 5, int.MaxValue) ?? throw new InvalidDataException());
+        var expected = Text(args, "started", 20);
+        if (!Generation.IsMatch(expected)) throw new InvalidDataException();
+        using var handle = OpenProcess(ProcessAccess, false, pid);
+        var reason = ProcessDecision(handle, pid, expected, out _, out var session, out var path);
+        if (reason is not null) throw new NativeFailure(reason);
         if (restart)
         {
             if (!Restartable(path, RestartPaths())) throw new NativeFailure("restart_unsupported");
-            return Restart(handle, session, path);
+            using var query = Query($"SELECT CommandLine FROM Win32_Process WHERE ProcessId={pid}");
+            using var rows = query.Get();
+            using var row = rows.Cast<ManagementObject>().SingleOrDefault();
+            if (!BareCommand(row?["CommandLine"] as string, path!)) throw new NativeFailure("restart_context");
+            return Restart(handle, session, path!);
         }
         Terminate(handle);
         return new { stopped = true };
@@ -284,6 +323,21 @@ static class NativeOperations
         GetTokenInformation(token, 29, out var appContainer, sizeof(int), out _) && appContainer == 0 &&
         GetTokenInformation(token, 12, out var session, sizeof(int), out _) && session > 0;
 
+    private static bool HasRestartContext(SafeProcessHandle process, uint session)
+    {
+        if (!OpenProcessToken(process, 0xA, out var token)) return false;
+        using (token) return ProcessField<bool?>(() => MatchesInteractiveUser(token, session)) == true;
+    }
+
+    private static bool MatchesInteractiveUser(SafeAccessTokenHandle token, uint session)
+    {
+        if (!PlainUserToken(token) || !WTSQueryUserToken(session, out var interactive)) return false;
+        using (interactive)
+        using (var original = new WindowsIdentity(token.DangerousGetHandle()))
+        using (var user = new WindowsIdentity(interactive.DangerousGetHandle()))
+            return original.User is { } sid && !sid.IsWellKnown(WellKnownSidType.LocalSystemSid) && sid == user.User;
+    }
+
     private static object Restart(SafeProcessHandle process, uint session, string path)
     {
         // Work from the verified process handle and its actual token. The request
@@ -292,16 +346,7 @@ static class NativeOperations
             throw new NativeFailure("restart_context");
         using (token)
         {
-            if (!WTSQueryUserToken(session, out var interactive))
-                throw new NativeFailure("restart_context");
-            using (interactive)
-            using (var original = new WindowsIdentity(token.DangerousGetHandle()))
-            using (var user = new WindowsIdentity(interactive.DangerousGetHandle()))
-            {
-                if (!PlainUserToken(token) || original.User is null || original.User.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
-                    original.User != user.User)
-                    throw new NativeFailure("restart_context");
-            }
+            if (!MatchesInteractiveUser(token, session)) throw new NativeFailure("restart_context");
             if (!DuplicateTokenEx(token, 0xB, IntPtr.Zero, 2, 1, out var primary))
                 throw new NativeFailure("restart_context");
             using (primary)
@@ -384,7 +429,7 @@ static class NativeOperations
 
     private static object Services(JsonElement _)
     {
-        using var query = Query("SELECT Name,DisplayName,Description,State,StartMode,DelayedAutoStart,PathName FROM Win32_Service");
+        using var query = Query("SELECT Name,DisplayName,Description,State,StartMode,DelayedAutoStart,PathName,StartName,ProcessId FROM Win32_Service");
         using var entries = query.Get();
         var rows = new List<object>();
         foreach (ManagementObject service in entries)
@@ -393,17 +438,34 @@ static class NativeOperations
             {
                 if (rows.Count >= 512) return new { rows, truncated = true };
                 var name = service["Name"] as string;
-                var manageable = name is not null && ServiceName.IsMatch(name) &&
-                    ProcessField<bool?>(() =>
-                    {
-                        using var controller = new ServiceController(name);
-                        return !IsProtectedService(name, service["PathName"] as string, controller);
-                    }) == true;
+                var actions = new Dictionary<string, string?>();
+                string[] operations = ["start", "stop", "restart", "pause", "continue", "mode"];
+                string[]? dependencies = null;
+                if (name is not null && ServiceName.IsMatch(name))
+                {
+                    using var controller = new ServiceController(name);
+                    var protectedService = ProcessField<bool?>(() => IsProtectedService(name, service["PathName"] as string, controller));
+                    foreach (var operation in operations)
+                        actions[operation] = protectedService switch
+                        {
+                            false => ServiceDecision(controller, name, operation, ServiceMode(service)),
+                            true => "protected",
+                            null => "windows_permission",
+                        };
+                    dependencies = ProcessField(() => ServiceDependencies(controller));
+                }
+                else
+                    foreach (var operation in operations) actions[operation] = "protected";
                 rows.Add(new
                 {
-                    name = Bound(name, 192), manageable, display = Bound(service["DisplayName"] as string, 256),
+                    name = Bound(name, 192), manageable = actions.ContainsValue(null), actions,
+                    display = Bound(service["DisplayName"] as string, 256),
                     description = Bound(service["Description"] as string, 512),
                     status = service["State"] as string, mode = ProcessField(() => ServiceMode(service)),
+                    account = Bound(service["StartName"] as string, 192),
+                    path = Bound(service["PathName"] as string, 512),
+                    pid = ProcessNumber(service, "ProcessId"),
+                    dependencies,
                 });
             }
         }
@@ -413,7 +475,7 @@ static class NativeOperations
     private static bool IsProtectedService(string name, string? image, ServiceController controller)
     {
         if (ProtectedServices.Contains(name) || YesDeskBinary.IsMatch(name) || SecurityService.IsMatch(name) ||
-            controller.ServiceType != ServiceType.Win32OwnProcess || controller.DependentServices.Length != 0)
+            (controller.ServiceType & (ServiceType.Win32OwnProcess | ServiceType.Win32ShareProcess)) == 0)
             return true;
         using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + name);
         if (key is null || key.GetValue("LaunchProtected") is int launchProtected && launchProtected != 0)
@@ -424,6 +486,61 @@ static class NativeOperations
         return ProtectedFile(path) || SecurityService.IsMatch(path);
     }
 
+    private static string[] ServiceDependencies(ServiceController controller)
+    {
+        var dependencies = controller.ServicesDependedOn;
+        try { return dependencies.Take(32).Select(item => item.ServiceName).ToArray(); }
+        finally { foreach (var dependency in dependencies) dependency.Dispose(); }
+    }
+
+    private static bool HasRunningDependents(ServiceController controller)
+    {
+        var dependents = controller.DependentServices;
+        try { return dependents.Any(item => item.Status != ServiceControllerStatus.Stopped); }
+        finally { foreach (var dependent in dependents) dependent.Dispose(); }
+    }
+
+    private static string? ServiceDecision(ServiceController controller, string name, string action, string? mode)
+    {
+        try
+        {
+            var state = controller.Status;
+            var canStop = state is ServiceControllerStatus.Running or ServiceControllerStatus.Paused;
+            uint access = action switch
+            {
+                "start" when state == ServiceControllerStatus.Stopped && mode is not (null or "Disabled") => 0x10,
+                "stop" when canStop && controller.CanStop => 0x20,
+                "restart" when canStop && controller.CanStop && mode is not (null or "Disabled") => 0x30,
+                "pause" when state == ServiceControllerStatus.Running && controller.CanPauseAndContinue => 0x40,
+                "continue" when state == ServiceControllerStatus.Paused && controller.CanPauseAndContinue => 0x40,
+                "mode" => 0x02,
+                _ => 0,
+            };
+            if (access == 0) return "service_state";
+            if ((action is "stop" or "restart") && HasRunningDependents(controller))
+                return "service_dependents";
+            using var manager = OpenSCManager(null, null, 1);
+            if (manager.IsInvalid) return "windows_permission";
+            using var handle = OpenService(manager, name, access);
+            return handle.IsInvalid ? "windows_permission" : null;
+        }
+        catch (Exception error) when (MissingProcessData(error)) { return "windows_permission"; }
+    }
+
+    private sealed class ScmHandle() : SafeHandleZeroOrMinusOneIsInvalid(true)
+    {
+        protected override bool ReleaseHandle() => CloseServiceHandle(handle);
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern ScmHandle OpenSCManager(string? computer, string? database, uint access);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern ScmHandle OpenService(ScmHandle manager, string name, uint access);
+
+    [DllImport("advapi32.dll")]
+    private static extern bool CloseServiceHandle(IntPtr handle);
+
     private static object ChangeService(string operation, JsonElement args)
     {
         var name = Text(args, "service", 128);
@@ -433,6 +550,18 @@ static class NativeOperations
         using var entry = entries.Cast<ManagementObject>().SingleOrDefault() ?? throw new NativeFailure("not_found");
         using var controller = new ServiceController(name);
         if (IsProtectedService(name, entry["PathName"] as string, controller)) throw new NativeFailure("protected");
+        var reason = ServiceDecision(controller, name, operation["service_".Length..], ServiceMode(entry));
+        if (reason is not null) throw new NativeFailure(reason);
+        if (operation == "service_pause")
+        {
+            controller.Pause();
+            controller.WaitForStatus(ServiceControllerStatus.Paused, ServiceTimeout);
+        }
+        if (operation == "service_continue")
+        {
+            controller.Continue();
+            controller.WaitForStatus(ServiceControllerStatus.Running, ServiceTimeout);
+        }
         if (operation is "service_stop" or "service_restart")
         {
             if (controller.Status != ServiceControllerStatus.Stopped)
@@ -460,7 +589,10 @@ static class NativeOperations
             if (status != 0) throw new NativeFailure(status == 2 ? "windows_permission" : "operation_failed");
             if (mode is "Automatic" or "DelayedAuto")
             {
-                using var handle = controller.ServiceHandle;
+                using var manager = OpenSCManager(null, null, 1);
+                if (manager.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                using var handle = OpenService(manager, name, 0x02);
+                if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
                 var delayed = mode == "DelayedAuto" ? 1 : 0;
                 if (!ChangeServiceConfig2(handle, 3, ref delayed))
                     throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -475,6 +607,165 @@ static class NativeOperations
 
     [DllImport("advapi32.dll", EntryPoint = "ChangeServiceConfig2W", SetLastError = true)]
     private static extern bool ChangeServiceConfig2(SafeHandle service, uint level, ref int enabled);
+
+    private static object Diagnostics(JsonElement args)
+    {
+        var category = Text(args, "category", 12);
+        if (category == "sessions")
+        {
+            var sessions = Wts.Snapshot() ?? throw new NativeFailure("operation_failed");
+            return new
+            {
+                rows = sessions.Select(session => new
+                {
+                    source = "windows_session",
+                    values = new
+                    {
+                        session.SessionId, session.Username, session.Transport, session.State,
+                        session.LogonAt, session.LastInputAt,
+                    },
+                }).ToArray(),
+            };
+        }
+        // Only fixed, read-only providers and fields are exposed over this operation.
+        (string Class, string Fields, string? Filter)[] sources = category switch
+        {
+            "hardware" => [
+                ("Win32_ComputerSystem", "Manufacturer,Model,TotalPhysicalMemory,Domain,PartOfDomain", null),
+                ("Win32_BIOS", "SMBIOSBIOSVersion,SerialNumber", null),
+                ("Win32_BaseBoard", "Manufacturer,Product,SerialNumber", null),
+                ("Win32_Processor", "Name,NumberOfCores,NumberOfLogicalProcessors", null),
+                ("Win32_PhysicalMemory", "DeviceLocator,Manufacturer,Capacity,Speed", null),
+                ("Win32_VideoController", "Name,DriverVersion", null),
+                ("Win32_OperatingSystem", "Caption,Version,BuildNumber,LastBootUpTime", null),
+                ("Win32_Tpm", "SpecVersion,IsEnabled_InitialValue,IsActivated_InitialValue", null),
+                ("Win32_EncryptableVolume", "DriveLetter,ProtectionStatus", null),
+                ("SoftwareLicensingProduct", "Name,LicenseStatus", "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL"),
+            ],
+            "network" => [
+                ("Win32_NetworkAdapter", "Name,MACAddress,NetConnectionStatus,Speed", "PhysicalAdapter=TRUE"),
+                ("Win32_NetworkAdapterConfiguration", "Description,MACAddress,IPAddress,IPSubnet,DefaultIPGateway,DNSServerSearchOrder,DHCPEnabled", "IPEnabled=TRUE"),
+                ("Win32_IP4RouteTable", "Destination,Mask,NextHop,Metric1", null),
+                ("MSFT_NetTCPConnection", "LocalAddress,LocalPort,RemoteAddress,RemotePort,State,OwningProcess", null),
+            ],
+            "disks" => [
+                ("Win32_DiskDrive", "Model,SerialNumber,MediaType,InterfaceType,Size,Status", null),
+                ("Win32_LogicalDisk", "DeviceID,VolumeName,FileSystem,Size,FreeSpace", "DriveType=3"),
+                ("MSFT_PhysicalDisk", "FriendlyName,SerialNumber,MediaType,HealthStatus,Size", null),
+            ],
+            "updates" => [("Win32_QuickFixEngineering", "HotFixID,Description,InstalledOn", null)],
+            "printers" => [
+                ("Win32_Printer", "Name,DriverName,PortName,PrinterStatus,WorkOffline", null),
+                ("Win32_PrintJob", "Name,JobId,JobStatus,Status,TimeSubmitted", null),
+            ],
+            _ => throw new InvalidDataException(),
+        };
+        var rows = new List<object>();
+        var timer = Stopwatch.StartNew();
+        var unavailable = new List<string>();
+        var truncated = false;
+        foreach (var source in sources)
+        {
+            if (timer.Elapsed > TimeSpan.FromSeconds(18))
+            {
+                truncated = true;
+                break;
+            }
+            var fields = source.Fields.Split(',');
+            var where = source.Filter is null ? "" : " WHERE " + source.Filter;
+            try
+            {
+                var scope = source.Class switch
+                {
+                    "Win32_Tpm" => @"\\.\root\cimv2\Security\MicrosoftTpm",
+                    "Win32_EncryptableVolume" => @"\\.\root\cimv2\Security\MicrosoftVolumeEncryption",
+                    "MSFT_NetTCPConnection" => @"\\.\root\StandardCimv2",
+                    "MSFT_PhysicalDisk" => @"\\.\root\Microsoft\Windows\Storage",
+                    _ => @"\\.\root\cimv2",
+                };
+                using var query = Query($"SELECT {source.Fields} FROM {source.Class}{where}", scope);
+                using var entries = query.Get();
+                var count = 0;
+                foreach (ManagementObject entry in entries)
+                {
+                    using (entry)
+                    {
+                        if (++count > 128 || timer.Elapsed > TimeSpan.FromSeconds(18))
+                        {
+                            truncated = true;
+                            break;
+                        }
+                        var values = new Dictionary<string, string?>();
+                        foreach (var field in fields)
+                            values[field] = ProcessField(() => Bound(entry[field] switch
+                            {
+                                string[] strings => string.Join(", ", strings),
+                                null => null,
+                                var value => Convert.ToString(value, CultureInfo.InvariantCulture),
+                            }, 256));
+                        rows.Add(new { source = source.Class, values });
+                    }
+                }
+            }
+            catch (Exception error) when (MissingProcessData(error)) { unavailable.Add(source.Class); }
+        }
+        if (category is "updates" or "hardware")
+        {
+            try
+            {
+                using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                if (category == "hardware")
+                {
+                    using var state = machine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\SecureBoot\State");
+                    rows.Add(new { source = "secure_boot", values = new { Enabled = state?.GetValue("UEFISecureBootEnabled") } });
+                }
+                else
+                {
+                    using var servicing = machine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending");
+                    using var update = machine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired");
+                    using var controller = new ServiceController("wuauserv");
+                    rows.Add(new
+                    {
+                        source = "update_status",
+                        values = new
+                        {
+                            RebootPending = servicing is not null || update is not null,
+                            ServiceStatus = controller.Status.ToString(),
+                        },
+                    });
+                }
+            }
+            catch (Exception error) when (MissingProcessData(error)) { unavailable.Add(category); }
+        }
+        if (category == "updates")
+        {
+            try
+            {
+                var query = new EventLogQuery("Microsoft-Windows-WindowsUpdateClient/Operational",
+                    PathType.LogName, "*[System[(EventID=19 or EventID=20)]]") { ReverseDirection = true };
+                using var reader = new EventLogReader(query);
+                var errors = 0;
+                var success = false;
+                for (var i = 0; i < 32 && (!success || errors < 5); i++)
+                {
+                    using var entry = reader.ReadEvent(TimeSpan.FromMilliseconds(500));
+                    if (entry is null) break;
+                    if (entry.Id == 19 && !success)
+                    {
+                        success = true;
+                        rows.Add(new { source = "update_success", values = new { entry.TimeCreated } });
+                    }
+                    if (entry.Id == 20 && errors++ < 5)
+                        rows.Add(new { source = "update_error", values = new { entry.TimeCreated, entry.Id } });
+                }
+            }
+            catch (Exception error) when (error is EventLogException or UnauthorizedAccessException or System.TimeoutException)
+            {
+                unavailable.Add("WindowsUpdateClient");
+            }
+        }
+        return new { rows, unavailable, truncated };
+    }
 
     private static JsonElement EventArgs(JsonElement args) =>
         Arguments(args, "source", "eventId", "level", "since", "until", "before", "record");
@@ -543,8 +834,9 @@ static class NativeOperations
         return new { rows, more = rows.Count != 0 };
     }
 
-    private static object Power(bool restart, JsonElement unused)
+    private static object Power(bool restart, JsonElement args)
     {
+        var delay = (int)(Number(args, "seconds", 30, 300) ?? 45);
         // The Agent service already runs as LocalSystem. Enable this privilege only
         // for the fixed, non-forcing shutdown API call and then restore its state.
         using var process = Process.GetCurrentProcess();
@@ -560,7 +852,6 @@ static class NativeOperations
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             try
             {
-                const int delay = 45;
                 var message = restart ? "YES Desk: запланирована перезагрузка." : "YES Desk: запланировано выключение.";
                 if (!InitiateSystemShutdownEx(null, message, delay, false, restart, 0x80000000))
                     throw new Win32Exception(Marshal.GetLastWin32Error());

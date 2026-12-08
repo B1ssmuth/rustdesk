@@ -83,6 +83,7 @@ class InstalledProgram(Payload):
     publisher: str | None = Field(default=None, max_length=256)
     installed_on: date | None = None
     registry_view: Literal["32", "64"]
+    estimated_bytes: int | None = Field(default=None, ge=0, le=2**31 * 1024)
 
 
 class WindowsUsageEvent(Payload):
@@ -233,7 +234,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
         raise ValueError("Configure three distinct AD group DNs")
     if not 60 <= directory_max_age <= 3600:
         raise ValueError("Directory snapshot lifetime must be between 60 and 3600 seconds")
-    app = FastAPI(title="YES Desk Management", version="4.5.6")
+    app = FastAPI(title="YES Desk Management", version="4.5.7")
     jwks = jwt.PyJWKClient(jwks_url, timeout=5, lifespan=120) if issuer else None
     bearer = HTTPBearer()
     Db = Annotated[psycopg.Connection, Depends(get_db)]
@@ -605,7 +606,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
             "AND requested_at > clock_timestamp()-interval '15 minutes'", (device_id,),
         ).fetchone()
         return {"status": "ok", "software_identity_version": 1, "software_refresh_requested": bool(refresh),
-                "software_installer_events": True, "native_windows_version": 1}
+                "software_installer_events": True, "native_windows_version": 1, "software_program_sizes": True}
 
     @app.post("/v1/agents/heartbeat")
     def heartbeat(payload: Hardware, db: Db, device: Annotated[UUID, Depends(agent)]):

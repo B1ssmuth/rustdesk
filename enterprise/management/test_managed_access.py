@@ -408,6 +408,42 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertEqual(observed["state"], "completed")
             self.assertTrue(observed["result"]["restart_observed"])
 
+        self.assertEqual(queue("diagnostics", arguments={"category": "network"}).status_code, 409)
+        with psycopg.connect(database_url()) as db:
+            db.execute("UPDATE devices SET metadata=metadata || '{\"agent_version\":\"4.5.7\"}'::jsonb WHERE id=%s",
+                       (device_id,))
+        self.assertEqual(queue("diagnostics", arguments={"category": "arbitrary"}).status_code, 422)
+        self.assertEqual(queue("diagnostics", arguments={"category": "network", "host": "outside"}).status_code, 422)
+        diagnostic = enqueue("diagnostics", arguments={"category": "network"})
+        self.assertIsNotNone(poll())
+        response = cli.post(agent_route + f"/jobs/{diagnostic}/result", headers=agent, json={
+            "nonce": nonce, "outcome": "completed", "data": {"rows": [], "truncated": False},
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+
+        self.assertEqual(queue("service_pause", arguments={"service": "Example"}).status_code, 422)
+        pause = enqueue("service_pause", confirmed=True, arguments={"service": "Example"})
+        self.assertIsNotNone(poll())
+        self.assertEqual(cli.post(agent_route + f"/jobs/{pause}/result", headers=agent, json={
+            "nonce": nonce, "outcome": "failed", "code": "service_state",
+        }).status_code, 200)
+
+        with patch.dict(os.environ, {"YESDESK_AGENT_POWER_ENABLED": "1"}):
+            self.assertEqual(queue("power_shutdown", confirmed=True, arguments={"seconds": 301}).status_code, 422)
+            shutdown = enqueue("power_shutdown", confirmed=True, arguments={"seconds": 120})
+            self.assertIsNotNone(poll())
+            report = agent_route + f"/jobs/{shutdown}/result"
+            completion = {"nonce": nonce, "outcome": "completed",
+                          "data": {"scheduled": True, "seconds": 45, "restart": False}}
+            self.assertEqual(cli.post(report, headers=agent, json=completion).status_code, 422)
+            completion["data"]["seconds"] = 120
+            self.assertEqual(cli.post(report, headers=agent, json=completion).status_code, 200)
+            self.assertEqual(cli.get(route + f"/jobs/{shutdown}", headers=auth).json()["state"], "scheduled")
+            with psycopg.connect(database_url()) as db:
+                db.execute("UPDATE native_windows_jobs SET expires_at=now()-interval '1 second' WHERE id=%s",
+                           (shutdown,))
+            self.assertEqual(cli.get(route + f"/jobs/{shutdown}", headers=auth).json()["state"], "unconfirmed")
+
         distinct = [enqueue("events_system", arguments={"eventId": event_id})
                     for event_id in range(8)]
         self.assertEqual(len(set(distinct)), 8)

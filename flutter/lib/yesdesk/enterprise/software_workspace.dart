@@ -100,15 +100,18 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
   Future<void> _fetch() async {
     if (_settings == null || _tab == 5) {
       final settings = await widget.api('/v2/software/settings') as Map;
-      final scopes = widget.session.canManageSoftware
-          ? await widget.api('/v2/software/scopes') as List
-          : const <Map>[];
       if (!mounted) return;
       setState(() {
         _settings = settings;
-        _scopes = scopes.cast<Map>();
         _permissions = (settings['permissions'] as List).cast<String>();
       });
+      final missing = settings['missing'] as List? ?? [];
+      final scopes =
+          widget.session.canManageSoftware && !missing.contains('gpo_scope')
+              ? await widget.api('/v2/software/scopes') as List
+              : const <Map>[];
+      if (!mounted) return;
+      setState(() => _scopes = scopes.cast<Map>());
     }
     if (_tab <= 1) {
       final data = await widget.api('/v2/software/catalog', query: {
@@ -905,8 +908,38 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
         ),
       );
 
+  String _missingSetting(Object? key) => switch (key) {
+        'unc' => t('Set a valid installer UNC path.',
+            'Укажите корректный UNC-путь установщиков.'),
+        'volume' => t('Mount the package volume and grant read/write access.',
+            'Подключите том пакетов и выдайте права чтения и записи.'),
+        'msi_verification' => t(
+            'Configure the MSI tools and signing CA bundle.',
+            'Настройте средства проверки MSI и цепочку доверия подписи.'),
+        'gpo_scope' => t(
+            'Configure a dedicated GPO, OU and computer security group.',
+            'Настройте выделенную GPO, подразделение OU и группу компьютеров.'),
+        'pilot_scope' => t('Check the pilot scope and its dedicated SMB share.',
+            'Проверьте пилотную область и отдельный SMB-ресурс.'),
+        _ => t('Check deployment configuration.',
+            'Проверьте настройки развёртывания.'),
+      };
+
   Widget _configuration() => ListView(children: [
         if (_settings case final Map settings) ...[
+          for (final item in settings['missing'] as List? ?? [])
+            ListTile(
+                dense: true,
+                leading: const Icon(Icons.info_outline),
+                title: Text(_missingSetting(item))),
+          ListTile(
+            title: Text(t('Domain workstation checks',
+                'Проверки на доменном компьютере')),
+            subtitle: Text(t(
+              'Check package read access as a target computer, effective GPO in gpresult and the installed product after reboot.',
+              'Проверьте чтение пакета от имени целевого компьютера, применение GPO через gpresult и наличие программы после перезагрузки.',
+            )),
+          ),
           ListTile(
               title:
                   Text(t('Persistent package volume', 'Постоянное хранилище')),
@@ -943,7 +976,8 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
                                   'GPO ${policy['version']} · ${t('Computers', 'Компьютеров')} ${policy['computers']}'
                                       '\n${t('Link active', 'Связь активна')} · ${policy['linked'] == true ? '✓' : '—'}'
                                       '\n${t('Security filtering', 'Фильтрация безопасности')} · ${policy['acl'] == true ? '✓' : '—'}'
-                                      '\nGPSI · ${policy['gpsi'] == true ? '✓' : '—'}');
+                                      '\nGPSI · ${policy['gpsi'] == true ? '✓' : '—'}'
+                                      '\n${(policy['members'] as List? ?? []).join(', ')}');
                           }),
                   child: Text(t('Verify', 'Проверить')))),
       ]);

@@ -508,7 +508,12 @@ class TerminalModel with ChangeNotifier {
               .firstMatch(message);
       if (stage != null) {
         final reason = switch (stage[1]) {
-          'pipe_create' || 'pipe_connect' => 'yesdesk_terminal_pipe',
+          'pipe_create' ||
+          'pipe_connect' ||
+          'pipe_input' ||
+          'pipe_output' =>
+            'yesdesk_terminal_pipe',
+          'helper_exit' ||
           'helper_create' ||
           'helper_environment' ||
           'helper_job' ||

@@ -17,18 +17,18 @@ from starlette.concurrency import run_in_threadpool
 import managed_ad
 
 OP = Literal["process_list", "process_stop", "process_restart", "service_list", "service_start", "service_stop",
-             "service_restart", "service_mode", "events_system", "events_application", "events_security",
-             "power_restart", "power_shutdown"]
+             "service_restart", "service_pause", "service_continue", "service_mode", "events_system", "events_application", "events_security",
+             "power_restart", "power_shutdown", "diagnostics"]
 PREFIX = "/v2/devices/{device_id}/native-windows"
 AGENT_PREFIX = "/v2/agents/{device_id}/native-windows"
 MAC_PREFIX = b"YES Desk native job v1\n"
 NONCE = r"^[0-9a-f]{48}$"
 MUTATIONS = {"process_stop", "process_restart", "service_start", "service_stop", "service_restart",
-             "service_mode", "power_restart", "power_shutdown"}
+             "service_pause", "service_continue", "service_mode", "power_restart", "power_shutdown"}
 POWER = {"power_restart", "power_shutdown"}
 MAX_RESULT = 768 * 1024
 FAILURES = {"protected", "process_changed", "not_found", "windows_permission", "timeout",
-            "operation_failed", "result_too_large", "restart_unsupported", "restart_context", "restart_launch_failed"}
+            "service_state", "service_dependents", "operation_failed", "result_too_large", "restart_unsupported", "restart_context", "restart_launch_failed"}
 
 
 class Payload(BaseModel):
@@ -43,6 +43,14 @@ class ProcessTarget(Payload):
 class ServiceTarget(Payload):
     service: str = Field(pattern=r"^[a-zA-Z0-9_.\- ]{1,128}$")
     mode: Literal["Automatic", "DelayedAuto", "Manual", "Disabled"] | None = None
+
+
+class DiagnosticTarget(Payload):
+    category: Literal["hardware", "network", "disks", "updates", "printers", "sessions"]
+
+
+class PowerTarget(Payload):
+    seconds: int | None = Field(default=None, ge=30, le=300)
 
 
 class EventFilter(Payload):
@@ -82,6 +90,10 @@ class JobRequest(Payload):
             model = ServiceTarget.model_validate(self.arguments)
             if (self.operation == "service_mode") != (model.mode is not None):
                 raise ValueError("Invalid service mode")
+        elif self.operation == "diagnostics":
+            model = DiagnosticTarget.model_validate(self.arguments)
+        elif self.operation in POWER:
+            model = PowerTarget.model_validate(self.arguments)
         elif self.operation.startswith("events_"):
             model = EventFilter.model_validate(self.arguments)
         else:
@@ -119,6 +131,11 @@ def sign(token, payload):
     raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode()
     return {"payload": base64.b64encode(raw).decode(),
             "mac": hmac.new(token.encode("ascii"), MAC_PREFIX + raw, hashlib.sha256).hexdigest()}
+
+
+def agent_at_least(version, minimum):
+    parsed = re.fullmatch(r"([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})", version or "")
+    return bool(parsed and tuple(map(int, parsed.groups())) >= minimum)
 
 
 def summary(row):
@@ -169,9 +186,9 @@ def install_routes(app, Db, Cred, windows_agent_device):
         if not row:
             raise HTTPException(404, "Device unavailable")
         if row["ready"] and managed_ad.device_lease(db, device_id, row["agent_hash"]):
-            return {"status": "ready", "power": os.getenv("YESDESK_AGENT_POWER_ENABLED") == "1"}
-        version = re.fullmatch(r"([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})", row["agent_version"] or "")
-        supports_native = bool(version and tuple(map(int, version.groups())) >= (4, 5, 4))
+            return {"status": "ready", "power": os.getenv("YESDESK_AGENT_POWER_ENABLED") == "1",
+                    **({"power_delay": True} if agent_at_least(row["agent_version"], (4, 5, 7)) else {})}
+        supports_native = agent_at_least(row["agent_version"], (4, 5, 4))
         status = ("uninstalled" if row["agent_hash"] is None else
                   "offline" if row["seen_at"] or supports_native else
                   "unsupported")
@@ -185,7 +202,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
             db.commit()
             raise HTTPException(403, "Native Windows permission denied")
         device = db.execute(
-            """SELECT d.agent_hash FROM devices d JOIN native_windows_agents n
+            """SELECT d.agent_hash, d.metadata->>'agent_version' AS version FROM devices d JOIN native_windows_agents n
                  ON n.device_id=d.id AND n.agent_hash=d.agent_hash
                WHERE d.id=%s AND d.enabled AND d.windows_enrollment
                  AND n.seen_at > clock_timestamp()-interval '25 seconds' FOR UPDATE OF d""",
@@ -193,6 +210,10 @@ def install_routes(app, Db, Cred, windows_agent_device):
         ).fetchone()
         if not device or not managed_ad.device_lease(db, device_id, device["agent_hash"]):
             raise HTTPException(409, "Native agent unavailable")
+        if payload.operation in {"diagnostics", "service_pause", "service_continue"} or (
+                payload.operation in POWER and payload.arguments):
+            if not agent_at_least(device["version"], (4, 5, 7)):
+                raise HTTPException(409, "Agent update required")
         expire(db, device_id)
         session_hash = local_session_hash(cred.credentials)
         if payload.operation not in MUTATIONS:
@@ -206,6 +227,12 @@ def install_routes(app, Db, Cred, windows_agent_device):
             ).fetchone()
             if existing:
                 return summary(existing)
+        if payload.operation in POWER and db.execute(
+            """SELECT 1 FROM native_windows_jobs WHERE device_id=%s
+               AND operation IN ('power_restart','power_shutdown')
+               AND state IN ('queued','running','scheduled') LIMIT 1""", (device_id,),
+        ).fetchone():
+            raise HTTPException(409, "Power operation already pending")
         if db.execute(
             """SELECT count(*) AS pending FROM native_windows_jobs
                WHERE device_id=%s AND state IN ('queued','running','scheduled')""", (device_id,),
@@ -221,6 +248,9 @@ def install_routes(app, Db, Cred, windows_agent_device):
             (uuid4(), device_id, device["agent_hash"], user["username"], sid, session_hash,
              payload.operation, Jsonb(payload.arguments)),
         ).fetchone()
+        if payload.operation in MUTATIONS:
+            audit(db, row, "requested")
+            audit(db, row, "authorized")
         audit(db, row, "queued")
         return summary(row)
 
@@ -309,6 +339,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
                     (payload.nonce, row["id"]),
                 ).fetchone()
                 if issued:
+                    if row["operation"] in MUTATIONS:
+                        audit(db, row, "issued")
                     audit(db, row, "running")
                     db.commit()
                     return {"job": sign(token, {
@@ -348,14 +380,16 @@ def install_routes(app, Db, Cred, windows_agent_device):
                 raise HTTPException(422, "Invalid process restart result")
             if row["operation"] in POWER:
                 if (set(result.data) != {"scheduled", "seconds", "restart"}
-                        or result.data["scheduled"] is not True or result.data["seconds"] != 45
+                        or result.data["scheduled"] is not True
+                        or type(result.data["seconds"]) is not int
+                        or result.data["seconds"] != row["arguments"].get("seconds", 45)
                         or result.data["restart"] is not (row["operation"] == "power_restart")):
                     raise HTTPException(422, "Invalid power result")
                 state = "scheduled"
                 db.execute(
                     "UPDATE native_windows_jobs SET scheduled_at=clock_timestamp(),"
-                    "expires_at=clock_timestamp()+interval '3 minutes' WHERE id=%s",
-                    (row["id"],),
+                    "expires_at=clock_timestamp()+(%s+135)*interval '1 second' WHERE id=%s",
+                    (result.data["seconds"], row["id"]),
                 )
             else:
                 state = "completed"

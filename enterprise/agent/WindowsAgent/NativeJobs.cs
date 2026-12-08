@@ -103,11 +103,13 @@ static class NativeJobs
             throw;
         }
 
+        Diagnostic(log, job, "received", null, "signature_verified");
         Result result;
         try
         {
             stop.ThrowIfCancellationRequested();
             if (job.Expires <= DateTimeOffset.UtcNow.ToUnixTimeSeconds()) throw new NativeFailure("timeout");
+            Diagnostic(log, job, "started", null, "executing");
             result = new(nonce, "completed", null, NativeOperations.Execute(job));
         }
         catch (NativeFailure failure)
@@ -125,7 +127,7 @@ static class NativeJobs
             Diagnostic(log, job, "execute", error, "windows_permission");
             result = new(nonce, "failed", "windows_permission", null);
         }
-        catch (TimeoutException error)
+        catch (Exception error) when (error is TimeoutException or System.ServiceProcess.TimeoutException)
         {
             Diagnostic(log, job, "execute", error, "timeout");
             result = new(nonce, "failed", "timeout", null);

@@ -21,6 +21,7 @@ class _WindowsServicesState extends State<WindowsServices> {
   Set<String> _allowed = {};
   String _query = '';
   String? _state;
+  bool _onlyManaged = true;
   String _sort = 'display';
   bool _ascending = true;
   bool _truncated = false;
@@ -83,7 +84,6 @@ class _WindowsServicesState extends State<WindowsServices> {
         final allowed = response['allowed'];
         _allowed = allowed is List ? allowed.whereType<String>().toSet() : {};
         _lastUpdated = DateTime.now();
-        if (!_rows.any((row) => row['status'] == _state)) _state = null;
       });
     } catch (error) {
       if (mounted) setState(() => _error = windowsAdminError(error, t));
@@ -96,6 +96,8 @@ class _WindowsServicesState extends State<WindowsServices> {
         'start': t('Start', 'Запустить'),
         'stop': t('Stop', 'Остановить'),
         'restart': t('Restart', 'Перезапустить'),
+        'pause': t('Pause', 'Приостановить'),
+        'continue': t('Continue', 'Продолжить'),
         'Automatic': t('Automatic startup', 'Автоматический запуск'),
         'DelayedAuto':
             t('Delayed automatic startup', 'Автоматически (отложенный запуск)'),
@@ -139,11 +141,67 @@ class _WindowsServicesState extends State<WindowsServices> {
         _ => state?.toString() ?? '—',
       };
 
+  bool _canAct(Map row, String action) {
+    if (row['manageable'] == false ||
+        !_allowed.contains(row['name'].toString().toLowerCase())) return false;
+    final capabilities = row['actions'];
+    final mode =
+        ['Automatic', 'DelayedAuto', 'Manual', 'Disabled'].contains(action);
+    if (capabilities is Map) {
+      final key = mode ? 'mode' : action;
+      return capabilities.containsKey(key) && capabilities[key] == null;
+    }
+    return switch (action) {
+      'start' => row['status'] == 'Stopped' && row['mode'] != 'Disabled',
+      'stop' || 'restart' => row['status'] == 'Running',
+      'pause' || 'continue' => false,
+      _ => true,
+    };
+  }
+
+  Future<void> _properties(Map row) => showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(row['display']?.toString() ?? row['name'].toString()),
+          content: SingleChildScrollView(
+            child: SelectableText([
+              row['description'],
+              t('Account', 'Учётная запись'),
+              row['account'] ?? '—',
+              t('Executable', 'Исполняемый файл'),
+              row['path'] ?? '—',
+              if (row['pid'] is num && row['pid'] > 0) 'PID ${row['pid']}',
+              t('Dependencies', 'Зависимости'),
+              if (row['dependencies'] case final List dependencies)
+                dependencies.join(', ')
+              else
+                '—',
+              if (!_allowed.contains(row['name'].toString().toLowerCase()) &&
+                  row['manageable'] != false)
+                t('Disabled by Management policy',
+                    'Запрещено политикой Management'),
+              if (row['actions'] case final Map actions)
+                for (final entry in actions.entries)
+                  if (entry.value case final String reason)
+                    '${_actions[entry.key] ?? t('Change startup mode', 'Изменить тип запуска')} · '
+                        '${windowsAdminError(WindowsAdminFailure(reason), t)}',
+            ].whereType<String>().join('\n')),
+          ),
+        ),
+      );
+
   @override
   Widget build(BuildContext context) {
     final rows = _rows
         .where((row) =>
-            (_state == null || row['status'] == _state) &&
+            (!_onlyManaged ||
+                _actions.keys.any((action) => _canAct(row, action))) &&
+            (switch (_state) {
+              null => true,
+              'Auto' => ['Auto', 'DelayedAuto'].contains(row['mode']),
+              'Manual' || 'Disabled' => row['mode'] == _state,
+              _ => row['status'] == _state,
+            }) &&
             '${row['name']} ${row['display']} ${row['description']}'
                 .toLowerCase()
                 .contains(_query))
@@ -169,18 +227,29 @@ class _WindowsServicesState extends State<WindowsServices> {
                       setState(() => _query = value.trim().toLowerCase()),
                 ),
               ),
+              FilterChip(
+                label: Text(t('Manageable only', 'Только управляемые')),
+                selected: _onlyManaged,
+                onSelected: (value) => setState(() => _onlyManaged = value),
+              ),
               DropdownButton<String>(
                 value: _state,
                 hint: Text(t('All states', 'Все состояния')),
                 items: [
                   DropdownMenuItem<String>(
                       child: Text(t('All states', 'Все состояния'))),
-                  for (final state in _rows
-                      .map((row) => row['status'])
-                      .whereType<String>()
-                      .toSet())
+                  for (final state in ['Running', 'Stopped', 'Paused'])
                     DropdownMenuItem(
                         value: state, child: Text(_stateLabel(state))),
+                  DropdownMenuItem(
+                      value: 'Auto',
+                      child: Text(t('Automatic', 'Автоматический запуск'))),
+                  DropdownMenuItem(
+                      value: 'Manual',
+                      child: Text(t('Manual', 'Ручной запуск'))),
+                  DropdownMenuItem(
+                      value: 'Disabled',
+                      child: Text(t('Disabled', 'Отключённые'))),
                 ],
                 onChanged: (value) => setState(() => _state = value),
               ),
@@ -213,12 +282,18 @@ class _WindowsServicesState extends State<WindowsServices> {
       ),
       if (_busy) const LinearProgressIndicator(),
       if (_lastUpdated case final DateTime time)
-        Text(windowsUpdatedAt(time, t)),
+        Text(_error == null
+            ? windowsUpdatedAt(time, t)
+            : t('Previous data', 'Предыдущие данные') +
+                ' · ' +
+                windowsUpdatedAt(time, t)),
       if (_truncated) Text(t('Partial service list', 'Показана часть служб')),
       if (_error case final String error)
         Padding(
             padding: const EdgeInsets.all(8),
             child: SelectableText(error, maxLines: 5)),
+      if (rows.isEmpty && !_busy && _error == null && _lastUpdated != null)
+        Text(t('No matching services.', 'Подходящие службы отсутствуют.')),
       Expanded(
         child: ManagementTable(
           headings: [
@@ -249,34 +324,24 @@ class _WindowsServicesState extends State<WindowsServices> {
           },
           action: (index) {
             final row = rows[index];
-            final permitted = row['manageable'] != false &&
-                _allowed.contains(row['name'].toString().toLowerCase());
-            final reason = row['manageable'] == false
-                ? t('Protected service or unavailable configuration',
-                    'Защищённая служба или недоступна её конфигурация')
-                : t('Disabled by policy or requires an agent update',
-                    'Запрещено политикой или требуется обновление агента');
-            return Tooltip(
-                message: permitted
-                    ? t('Service actions', 'Действия со службой')
-                    : reason,
-                child: PopupMenuButton<String>(
-                  enabled: !_busy && permitted,
-                  onSelected: (action) => _confirm(row, action),
-                  itemBuilder: (context) => [
-                    for (final action in actions.entries)
-                      PopupMenuItem(
-                        value: action.key,
-                        enabled: switch (action.key) {
-                          'start' => row['status'] == 'Stopped' &&
-                              row['mode'] != 'Disabled',
-                          'stop' || 'restart' => row['status'] == 'Running',
-                          _ => true,
-                        },
-                        child: Text(action.value),
-                      ),
-                  ],
-                ));
+            return PopupMenuButton<String>(
+              enabled: !_busy,
+              onSelected: (action) {
+                if (action == 'properties') {
+                  _properties(row);
+                } else {
+                  _confirm(row, action);
+                }
+              },
+              itemBuilder: (context) => [
+                PopupMenuItem(
+                    value: 'properties',
+                    child: Text(t('Properties', 'Свойства'))),
+                for (final action in actions.entries)
+                  if (_error == null && _canAct(row, action.key))
+                    PopupMenuItem(value: action.key, child: Text(action.value)),
+              ],
+            );
           },
         ),
       ),

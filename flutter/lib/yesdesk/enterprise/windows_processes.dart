@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'corporate_session.dart';
 import 'windows_admin.dart';
@@ -24,6 +25,7 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
   List<Map> _rows = [];
   String _query = '';
   String _sort = 'cpu';
+  String _filter = 'managed';
   bool _ascending = false;
   late bool _auto = widget.admin.native;
   bool _truncated = false;
@@ -160,6 +162,30 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
     }
   }
 
+  Future<void> _details(Map row) {
+    final stop = row['stop_reason'] as String?;
+    final restart = row['restart_reason'] as String?;
+    return showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(row['name']?.toString() ?? 'PID ${row['pid']}'),
+        content: SingleChildScrollView(
+            child: SelectableText([
+          'PID ${row['pid']}',
+          if (row['user'] != null) row['user'].toString(),
+          if (row['session'] != null)
+            '${t('Session', 'Сеанс')} ${row['session']}',
+          if (row['path'] != null) row['path'].toString(),
+          '${t('Started', 'Запуск')} · ${_start(row['started_at']?.toString() ?? '')}',
+          if (stop != null)
+            '${t('End process', 'Завершить процесс')} · ${windowsAdminError(WindowsAdminFailure(stop), t)}',
+          if (restart != null)
+            '${t('Restart application', 'Перезапустить приложение')} · ${windowsAdminError(WindowsAdminFailure(restart), t)}',
+        ].join('\n'))),
+      ),
+    );
+  }
+
   String _start(String value) {
     final parts =
         RegExp(r'^([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})')
@@ -195,6 +221,12 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
   @override
   Widget build(BuildContext context) {
     final rows = _rows
+        .where((row) => switch (_filter) {
+              'managed' => row['started'] != null,
+              'user' => (row['session'] as num? ?? 0) > 0,
+              'system' => row['session'] == 0,
+              _ => true,
+            })
         .where((row) => row.entries.any((entry) =>
             entry.key != 'started' &&
             (entry.value?.toString().toLowerCase().contains(_query) ?? false)))
@@ -206,6 +238,7 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
       'cpu': 'CPU %',
       'ram': 'RAM',
       'user': t('User', 'Пользователь'),
+      'session': t('Session', 'Сеанс'),
       'path': t('Program path', 'Путь программы'),
       'started_at': t('Started', 'Запуск'),
     };
@@ -223,6 +256,26 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
                     setState(() => _query = value.trim().toLowerCase()),
                 decoration: InputDecoration(labelText: t('Search', 'Поиск')),
               ),
+            ),
+            DropdownButton<String>(
+              value: _filter,
+              items: [
+                DropdownMenuItem(
+                    value: 'managed',
+                    child: Text(t('Manageable', 'Управляемые'))),
+                DropdownMenuItem(
+                    value: 'all',
+                    child: Text(t('All processes', 'Все процессы'))),
+                if (widget.admin.native) ...[
+                  DropdownMenuItem(
+                      value: 'user',
+                      child: Text(t('User processes', 'Пользовательские'))),
+                  DropdownMenuItem(
+                      value: 'system',
+                      child: Text(t('System processes', 'Системные'))),
+                ],
+              ],
+              onChanged: (value) => setState(() => _filter = value!),
             ),
             DropdownButton<String>(
               value: _sort,
@@ -257,13 +310,19 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
       ),
       if (_busy) const LinearProgressIndicator(),
       if (_lastUpdated case final DateTime time)
-        Text(windowsUpdatedAt(time, t)),
+        Text(_error == null
+            ? windowsUpdatedAt(time, t)
+            : t('Previous data', 'Предыдущие данные') +
+                ' · ' +
+                windowsUpdatedAt(time, t)),
       if (_truncated)
         Text(t('Partial process list', 'Показана часть процессов')),
       if (_error case final String error)
         Padding(
             padding: const EdgeInsets.all(8),
             child: SelectableText(error, maxLines: 5)),
+      if (rows.isEmpty && !_busy && _error == null && _lastUpdated != null)
+        Text(t('No matching processes.', 'Подходящие процессы отсутствуют.')),
       Expanded(
         child: ManagementTable(
           headings: columns.values.toList(),
@@ -277,39 +336,41 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
               row['pid'] == 0 ? '—' : row['cpu']?.toString() ?? '—',
               ram == null ? '—' : (ram / (1 << 20)).toStringAsFixed(1) + ' MiB',
               row['user']?.toString() ?? '—',
+              row['session']?.toString() ?? '—',
               row['path']?.toString() ?? '—',
               _start(row['started_at']?.toString() ?? ''),
             ];
           },
           action: (index) {
             final row = rows[index];
-            final allowed = row['started'] != null;
-            final reason = (row['pid'] as num? ?? 0) <= 4
-                ? t('System process', 'Системный процесс')
-                : row['started_at'] != null && row['path'] != null
-                    ? t('Protected process', 'Защищённый процесс')
-                    : t('Required process data is unavailable',
-                        'Отсутствуют необходимые данные');
-            return Tooltip(
-              message: allowed
-                  ? t('Process actions', 'Действия с процессом')
-                  : reason,
-              child: PopupMenuButton<bool>(
-                enabled: !_busy && allowed,
-                onSelected: (restart) => _stop(row, restart: restart),
-                itemBuilder: (_) => [
-                  PopupMenuItem(
-                      value: false,
-                      child: Text(t('End process', 'Завершить процесс'))),
-                  PopupMenuItem(
-                      value: true,
-                      enabled: row['restartable'] == true,
-                      child: Text(row['restartable'] == true
-                          ? t('Restart application', 'Перезапустить приложение')
-                          : t('Restart unavailable for this application',
-                              'Перезапуск этого приложения недоступен'))),
-                ],
-              ),
+            final actions = {
+              'details': t('Details', 'Сведения'),
+              'pid': t('Copy PID', 'Копировать PID'),
+              if (row['path'] != null)
+                'path': t('Copy path', 'Копировать путь'),
+              if (row['started'] != null && _error == null)
+                'stop': t('End process', 'Завершить процесс'),
+              if (row['started'] != null &&
+                  row['restartable'] == true &&
+                  _error == null)
+                'restart': t('Restart application', 'Перезапустить приложение'),
+            };
+            return PopupMenuButton<String>(
+              enabled: !_busy,
+              onSelected: (action) async {
+                if (action == 'details') {
+                  await _details(row);
+                } else if (action == 'pid' || action == 'path') {
+                  await Clipboard.setData(
+                      ClipboardData(text: row[action].toString()));
+                } else {
+                  await _stop(row, restart: action == 'restart');
+                }
+              },
+              itemBuilder: (_) => [
+                for (final action in actions.entries)
+                  PopupMenuItem(value: action.key, child: Text(action.value)),
+              ],
             );
           },
         ),

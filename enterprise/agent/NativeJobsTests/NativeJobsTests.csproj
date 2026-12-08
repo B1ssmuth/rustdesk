@@ -8,6 +8,7 @@
   <ItemGroup>
     <Compile Include="../WindowsAgent/NativeJobs.cs" Link="NativeJobs.cs" />
     <Compile Include="../WindowsAgent/NativeOperations.cs" Link="NativeOperations.cs" />
+    <Compile Include="../WindowsAgent/Wts.cs" Link="Wts.cs" />
     <PackageReference Include="System.Management" Version="8.0.0" />
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="8.0.0" />
   </ItemGroup>

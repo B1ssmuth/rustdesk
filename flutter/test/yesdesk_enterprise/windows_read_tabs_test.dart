@@ -9,7 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 String _english(String en, String _) => en;
 
 void main() {
-  testWidgets('a disabled power policy leaves both actions visible',
+  testWidgets('a disabled power policy explains why actions are unavailable',
       (tester) async {
     final admin = WindowsAdmin(
       'directory-row',
@@ -24,13 +24,10 @@ void main() {
       home: Scaffold(body: WindowsPower(admin: admin, text: _english)),
     ));
     await tester.pumpAndSettle();
-    for (final label in ['Restart', 'Shut down']) {
-      final action = tester.widget<TextButton>(
-        find.ancestor(of: find.text(label), matching: find.byType(TextButton)),
-      );
-      expect(action.onPressed, isNull);
-    }
-    expect(find.byTooltip('Disabled by Management policy'), findsNWidgets(2));
+    expect(find.text('Restart'), findsNothing);
+    expect(find.text('Shut down'), findsNothing);
+    expect(find.text('Power actions disabled by Management policy'),
+        findsOneWidget);
   });
 
   testWidgets(
@@ -112,6 +109,11 @@ void main() {
     await tester.tap(find.text('Processes'));
     await tester.pumpAndSettle();
     expect(posts, ['process_list']);
+    expect(find.text('Fixture process'), findsNothing);
+    await tester.tap(find.text('Manageable'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('All processes').last);
+    await tester.pumpAndSettle();
     expect(find.text('Fixture process'), findsOneWidget);
     expect(find.text('99'), findsNothing);
     expect(

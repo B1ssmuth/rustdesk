@@ -1,11 +1,16 @@
 using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text.Json.Serialization;
 
 static class Wts
 {
     internal sealed record Session(int SessionId, string Sid, string Username,
-        DateTimeOffset LogonAt, string Transport, string State);
+        DateTimeOffset LogonAt, string Transport, string State)
+    {
+        [JsonIgnore]
+        public DateTimeOffset? LastInputAt { get; init; }
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Entry { public int Id; public IntPtr Name; public int State; }
@@ -112,7 +117,11 @@ static class Wts
                         _ => "other"
                     };
                     sessions.Add(new(entry.Id, sid.Value, name,
-                        DateTimeOffset.FromFileTime(info.LogonTime).ToUniversalTime(), transport, state));
+                        DateTimeOffset.FromFileTime(info.LogonTime).ToUniversalTime(), transport, state)
+                    {
+                        LastInputAt = info.LastInputTime >= info.LogonTime && info.LastInputTime <= DateTime.MaxValue.ToFileTimeUtc()
+                            ? DateTimeOffset.FromFileTime(info.LastInputTime).ToUniversalTime() : null,
+                    });
                 }
             }
             return sessions.Count <= 128 ? sessions : null;

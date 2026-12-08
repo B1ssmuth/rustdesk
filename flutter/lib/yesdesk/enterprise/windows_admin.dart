@@ -39,6 +39,9 @@ class WindowsAdmin {
     }
   }
 
+  Future<Map> powerStatus(String jobId) async =>
+      await request('$_nativePath/jobs/$jobId') as Map;
+
   Future<Map<String, dynamic>> _runNative(String operation,
       Map<String, dynamic> arguments, bool Function()? active) async {
     if (deviceId == null) throw const WindowsAdminFailure('agent_unsupported');
@@ -52,6 +55,8 @@ class WindowsAdmin {
         'service_start',
         'service_stop',
         'service_restart',
+        'service_pause',
+        'service_continue',
         'service_mode',
         'power_restart',
         'power_shutdown',
@@ -69,7 +74,12 @@ class WindowsAdmin {
           if (result is! Map) {
             throw const WindowsAdminFailure('invalid_response');
           }
-          return {...Map<String, dynamic>.from(result), 'result_audited': true};
+          return {
+            ...Map<String, dynamic>.from(result),
+            'result_audited': true,
+            if (operation == 'power_restart' || operation == 'power_shutdown')
+              'job_id': queued['id'],
+          };
         case 'failed':
           final result = status['result'];
           final code = result is Map ? result['code'] : null;
@@ -338,6 +348,11 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
       'job_unconfirmed' => text(
           'No execution result. Check the target before repeating.',
           'Результат не получен. Проверьте рабочую станцию перед повтором.'),
+      'service_state' => text('The service state changed. Refresh the list.',
+          'Состояние службы изменилось. Обновите список.'),
+      'service_dependents' => text(
+          'Other running services depend on this service.',
+          'От этой службы зависят другие работающие службы.'),
       'protected' => text('Windows protects this process or service.',
           'Процесс или служба защищены.'),
       'not_found' => text('The requested object is unavailable.',
@@ -371,8 +386,9 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
           'Процесс завершился или сменился. Обновите список.'),
       'process_protected' =>
         text('The process is protected.', 'Процесс защищён от завершения.'),
-      'timeout' => text('WinRM did not respond in time.',
-          'WinRM не ответил вовремя. Проверьте состояние операции перед повтором.'),
+      'timeout' => text(
+          'The operation timed out. Check its state before retrying.',
+          'Истекло время ожидания. Проверьте состояние операции перед повтором.'),
       'invalid_response' => text(
           'The workstation returned an invalid response.',
           'Рабочая станция вернула некорректный ответ.'),

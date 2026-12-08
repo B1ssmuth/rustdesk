@@ -1264,12 +1264,12 @@ impl TerminalServiceProxy {
         let remaining = || PIPE_CONNECTION_TIMEOUT_MS.saturating_sub(started.elapsed().as_millis() as u32);
         let mut input_pipe = wait_for_pipe_connection(
             input_pipe_handle,
-            &input_pipe_name,
+            helper_process_guard.as_raw(), helper_pid, true,
             remaining(),
         )?;
         let mut output_pipe = wait_for_pipe_connection(
             output_pipe_handle,
-            &output_pipe_name,
+            helper_process_guard.as_raw(), helper_pid, false,
             remaining(),
         )?;
 

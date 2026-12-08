@@ -21,7 +21,7 @@ ServiceBase.Run(new AgentService());
 
 sealed class AgentService : ServiceBase
 {
-    internal const string Version = "4.5.6";
+    internal const string Version = "4.5.7";
     private const string CorporateSessionKey = @"SOFTWARE\YES Apart\YES Desk\CorporateSession";
     private static readonly string Root = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "YESDeskAgent");
@@ -187,9 +187,11 @@ sealed class AgentService : ServiceBase
                     var nativeMetrics = body.RootElement.TryGetProperty("native_windows_version", out var version)
                         && version.ValueKind == JsonValueKind.Number && version.TryGetInt32(out var nativeVersion)
                         && nativeVersion == 1;
+                    var programSizes = body.RootElement.TryGetProperty("software_program_sizes", out var sizes)
+                        && sizes.ValueKind == JsonValueKind.True;
                     nextMonitoring = Environment.TickCount64 + await ReportMonitoringAsync(
                         client, config, guid, token, long.Parse(machine[2]), machine[4], softwareIdentity,
-                        installerEvents, nativeMetrics, stop.Token);
+                        installerEvents, nativeMetrics, programSizes, stop.Token);
                 }
                 if (verifiedIdentity is not null)
                     native = (Endpoint(config, $"{guid}/native-windows/"), guid, token);
@@ -251,7 +253,7 @@ sealed class AgentService : ServiceBase
 
     private async Task<int> ReportMonitoringAsync(HttpClient client, Config config, Guid guid,
         string token, long ramBytes, string manufacturer, bool softwareIdentity, bool installerEvents, bool nativeMetrics,
-        CancellationToken cancel)
+        bool programSizes, CancellationToken cancel)
     {
         try
         {
@@ -260,7 +262,7 @@ sealed class AgentService : ServiceBase
             UsageEvent[] batch;
             lock (sessionLock) batch = usageEvents.ToArray();
             var scanPrograms = Environment.TickCount64 >= nextProgramScan;
-            var report = Monitoring.Collect(guid, ramBytes, manufacturer, batch, scanPrograms, Json, nativeMetrics);
+            var report = Monitoring.Collect(guid, ramBytes, manufacturer, batch, scanPrograms, Json, nativeMetrics, programSizes);
             var payload = JsonSerializer.SerializeToNode(report, Json)!.AsObject();
             if (!nativeMetrics) payload.Remove("network_interfaces");
             if (!softwareIdentity)

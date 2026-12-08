@@ -53,7 +53,13 @@ Denied(() => NativeOperations.Execute(Decode(Issue(operation: "process_restart",
 Denied(() => NativeOperations.Execute(Decode(Issue(operation: "process_restart",
     arguments: JsonSerializer.SerializeToElement(new { pid = 42, started = "20260101000000000000",
         executable = "must never be accepted" })))));
-Console.WriteLine("14 native agent protocol and operation-boundary checks passed.");
+Denied(() => NativeOperations.Execute(Decode(Issue(operation: "power_shutdown",
+    arguments: JsonSerializer.SerializeToElement(new { seconds = 301 })))));
+Denied(() => NativeOperations.Execute(Decode(Issue(operation: "diagnostics",
+    arguments: JsonSerializer.SerializeToElement(new { category = "network", query = "unexpected" })))));
+Denied(() => NativeOperations.Execute(Decode(Issue(operation: "diagnostics",
+    arguments: JsonSerializer.SerializeToElement(new { category = "unknown" })))));
+Console.WriteLine("17 native agent protocol and operation-boundary checks passed.");
 
 
 if (NativeOperations.ProcessField<uint?>(() => throw new Win32Exception(5)) != null ||

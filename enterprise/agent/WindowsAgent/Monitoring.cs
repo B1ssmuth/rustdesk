@@ -8,7 +8,7 @@ using System.Text.Json;
 internal static class Monitoring
 {
     internal static object Collect(Guid machineGuid, long ramBytes, string manufacturer,
-        object usageEvents, bool scanPrograms, JsonSerializerOptions json, bool nativeMetrics)
+        object usageEvents, bool scanPrograms, JsonSerializerOptions json, bool nativeMetrics, bool programSizes)
     {
         var uptimeSeconds = Environment.TickCount64 / 1000;
         var os = Read(() => Wmi("SELECT FreePhysicalMemory,LastBootUpTime FROM Win32_OperatingSystem",
@@ -20,7 +20,7 @@ internal static class Monitoring
             ?? DateTimeOffset.UtcNow.AddSeconds(-uptimeSeconds);
         var cpu = Read(() => Wmi("SELECT PercentProcessorTime FROM Win32_PerfFormattedData_PerfOS_Processor WHERE Name='_Total'",
             "PercentProcessorTime").FirstOrDefault()?[0]);
-        var programs = scanPrograms ? Read(InstalledPrograms) : null;
+        var programs = scanPrograms ? Read(() => InstalledPrograms(programSizes)) : null;
         return new
         {
             MachineGuid = machineGuid,
@@ -69,7 +69,9 @@ internal static class Monitoring
     }
 
     private sealed record ProgramEntry(string Name, string? Version, string? Publisher,
-        string? InstalledOn, string RegistryView, Guid? ProductCode);
+        string? InstalledOn, string RegistryView, Guid? ProductCode,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        long? EstimatedBytes);
 
     private static ProgramEntry[]? BoundedPrograms(ProgramEntry[]? programs, JsonSerializerOptions json,
         out bool truncated)
@@ -91,7 +93,7 @@ internal static class Monitoring
         return result.ToArray();
     }
 
-    private static ProgramEntry[] InstalledPrograms()
+    private static ProgramEntry[] InstalledPrograms(bool programSizes)
     {
         const string uninstall = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
         var entries = new List<ProgramEntry>();
@@ -116,7 +118,9 @@ internal static class Monitoring
                             ? installed.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : null,
                         view == RegistryView.Registry64 ? "64" : "32",
                         program.GetValue("WindowsInstaller") is 1 && Guid.TryParse(key, out var productCode)
-                            ? productCode : null);
+                            ? productCode : null,
+                        programSizes && program.GetValue("EstimatedSize") is int kib && kib >= 0
+                            ? kib * 1024L : null);
                 });
                 if (entry is not null) entries.Add(entry);
             }

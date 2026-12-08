@@ -14,6 +14,7 @@ import 'corporate_session.dart';
 import 'corporate_audit_labels.dart';
 import 'device_monitoring.dart';
 import 'windows_admin.dart';
+import 'windows_diagnostics.dart';
 import 'windows_power.dart';
 import 'software_workspace.dart';
 import 'windows_events.dart';
@@ -387,7 +388,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     final security = _session.hasPermission('windows_security');
     return DefaultTabController(
         key: ValueKey((_rowKey(row), audit, windows != null)),
-        length: windowsIndex + (windows == null ? 0 : 3),
+        length: windowsIndex + (windows == null ? 0 : 4),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -423,6 +424,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                 Tab(text: t('Windows events', 'Журналы Windows')),
               if (windows != null) Tab(text: t('Processes', 'Процессы')),
               if (windows != null) Tab(text: t('Services', 'Службы')),
+              if (windows != null) Tab(text: t('Diagnostics', 'Диагностика')),
             ]),
             Expanded(
                 child: TabBarView(children: [
@@ -554,6 +556,13 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                   visible: widget.visible,
                   builder: (active) =>
                       WindowsServices(admin: windows, text: t, active: active),
+                ),
+                WindowsReadTab(
+                  key: ValueKey((_rowKey(row), 'diagnostics')),
+                  index: windowsIndex + 3,
+                  visible: widget.visible,
+                  builder: (active) => WindowsDiagnostics(
+                      admin: windows, text: t, active: active),
                 ),
               ],
             ])),

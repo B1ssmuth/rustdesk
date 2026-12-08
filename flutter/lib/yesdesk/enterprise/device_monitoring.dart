@@ -26,6 +26,8 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
   late Future<dynamic> _snapshot = widget.load();
   String _search = '';
   String _sort = 'name';
+  String _installer = 'all';
+  Map? _lastSnapshot;
   bool _ascending = true;
 
   String t(String en, String ru) => widget.text(en, ru);
@@ -125,6 +127,8 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         'version': t('Version', 'Версия'),
         'publisher': t('Publisher', 'Издатель'),
         'installed_on': t('Installation date', 'Дата установки'),
+        'installer': t('Installer', 'Установщик'),
+        'estimated_bytes': t('Estimated size', 'Оценка размера'),
         'registry_view':
             t('Registry view (bit)', 'Разрядность по ветке реестра'),
       };
@@ -145,7 +149,12 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       );
       if (path == null) return;
       final lines = [
-        _columns.values.map(cell).join(','),
+        [
+          for (final column in _columns.entries)
+            cell(column.key == 'estimated_bytes'
+                ? t('Estimated size (bytes)', 'Оценка размера (байты)')
+                : column.value),
+        ].join(','),
         for (final row in rows)
           _columns.keys.map((key) => cell(row[key])).join(','),
       ];
@@ -166,14 +175,23 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           child: Text(
               t('No software inventory.', 'Нет данных об установленном ПО.')));
     }
-    final rows = programs.whereType<Map>().where((entry) {
+    final rows = programs
+        .whereType<Map>()
+        .map((entry) => {
+              ...entry,
+              'installer': entry['product_code'] != null ? 'MSI' : '—',
+            })
+        .where((entry) {
+      if (_installer != 'all' && entry['installer'] != _installer) return false;
       return entry.values.any((value) =>
           value?.toString().toLowerCase().contains(_search) ?? false);
     }).toList()
       ..sort((a, b) {
-        final comparison = _value(a[_sort])
-            .toLowerCase()
-            .compareTo(_value(b[_sort]).toLowerCase());
+        final left = a[_sort];
+        final right = b[_sort];
+        final comparison = left is num && right is num
+            ? left.compareTo(right)
+            : _value(left).toLowerCase().compareTo(_value(right).toLowerCase());
         return _ascending ? comparison : -comparison;
       });
     return Column(children: [
@@ -189,6 +207,19 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
             setState(() => _search = value.trim().toLowerCase()),
       ),
       Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
+        DropdownButton<String>(
+          value: _installer,
+          items: [
+            DropdownMenuItem(
+                value: 'all',
+                child: Text(t('All installers', 'Все установщики'))),
+            const DropdownMenuItem(value: 'MSI', child: Text('MSI')),
+            DropdownMenuItem(
+                value: '—',
+                child: Text(t('Unknown installer', 'Тип неизвестен'))),
+          ],
+          onChanged: (value) => setState(() => _installer = value!),
+        ),
         DropdownButton<String>(
           value: _sort,
           items: [
@@ -213,8 +244,13 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         child: ManagementTable(
           headings: _columns.values.toList(),
           rowCount: rows.length,
-          cells: (index) =>
-              [for (final key in _columns.keys) _value(rows[index][key])],
+          cells: (index) => [
+            for (final key in _columns.keys)
+              if (key == 'estimated_bytes' && rows[index][key] is num)
+                '${((rows[index][key] as num) / (1 << 20)).toStringAsFixed(1)} MiB'
+              else
+                _value(rows[index][key]),
+          ],
         ),
       ),
     ]);
@@ -224,13 +260,17 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
   Widget build(BuildContext context) => FutureBuilder<dynamic>(
         future: _snapshot,
         builder: (_, state) {
-          final snapshot = state.data as Map?;
+          if (state.hasData) _lastSnapshot = state.data as Map;
+          final snapshot = _lastSnapshot;
           final metrics = snapshot?['metrics'] as Map?;
           return Column(children: [
             ListTile(
               dense: true,
               title: Text(state.hasError
-                  ? t('Could not load data', 'Не удалось загрузить данные')
+                  ? snapshot == null
+                      ? t('Could not load data', 'Не удалось загрузить данные')
+                      : t('Refresh failed. Showing previous data.',
+                          'Обновление не удалось. Показаны предыдущие данные.')
                   : metrics == null
                       ? t('No agent measurements', 'Нет замеров агента')
                       : snapshot?['fresh'] == true
@@ -246,7 +286,9 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
               trailing: IconButton(
                 tooltip: t('Refresh', 'Обновить'),
                 icon: const Icon(Icons.refresh),
-                onPressed: () => setState(() => _snapshot = widget.load()),
+                onPressed: state.connectionState == ConnectionState.waiting
+                    ? null
+                    : () => setState(() => _snapshot = widget.load()),
               ),
             ),
             if (state.connectionState == ConnectionState.waiting)

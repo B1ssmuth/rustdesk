@@ -57,7 +57,7 @@ use windows::{
         },
         Storage::FileSystem::{
             CreateFileW, ReadFile, WriteFile, FILE_ALL_ACCESS, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED,
-            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
             OPEN_EXISTING,
         },
         System::{
@@ -68,10 +68,10 @@ use windows::{
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
             Pipes::{
-                ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+                ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
             },
             Threading::{
-                CreateEventW, CreateProcessAsUserW, ResumeThread, WaitForSingleObject, CREATE_NO_WINDOW,
+                CreateEventW, CreateProcessAsUserW, ResumeThread, WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW,
                 CREATE_SUSPENDED,
                 CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
                 STARTUPINFOW,
@@ -392,7 +392,7 @@ pub fn get_user_sid_from_token(user_token: UserToken) -> Result<Vec<u8>> {
 ///   are stored in `TRUSTEE_W.ptstrName` fields. These pointers are only used during
 ///   the `SetEntriesInAclW` call, which occurs before either buffer goes out of scope.
 /// - The returned ACL pointer is allocated by Windows and must be freed with `LocalFree`.
-pub fn create_restricted_dacl(user_sid: &[u8]) -> Result<*mut c_void> {
+fn create_restricted_dacl(user_sid: &[u8], client_access: u32) -> Result<*mut c_void> {
     // Create SYSTEM SID (well-known SID: S-1-5-18)
     // SAFETY: This buffer must outlive the TRUSTEE_W structures that reference it
     let mut system_sid_buffer = vec![0u8; 64]; // Max SID size
@@ -424,8 +424,8 @@ pub fn create_restricted_dacl(user_sid: &[u8]) -> Result<*mut c_void> {
         ptstrName: PWSTR::from_raw(system_sid_buffer.as_ptr() as *mut u16),
     };
 
-    // Entry 1: User - full access
-    explicit_access[1].grfAccessPermissions = FILE_ALL_ACCESS.0;
+    // Entry 1: User - only the client end of this pipe
+    explicit_access[1].grfAccessPermissions = client_access;
     explicit_access[1].grfAccessMode = SET_ACCESS;
     explicit_access[1].grfInheritance = ACE_FLAGS(0); // No inheritance for pipes
                                                       // SAFETY: When TrusteeForm is TRUSTEE_IS_SID, ptstrName is interpreted as a PSID
@@ -470,7 +470,7 @@ pub fn create_restricted_dacl(user_sid: &[u8]) -> Result<*mut c_void> {
 ///
 /// # Arguments
 /// * `pipe_name` - The name of the pipe to create
-/// * `for_input` - True if service writes to this pipe (helper reads), false otherwise
+/// * `read_by_server` - True if the service reads and the helper writes
 /// * `user_token` - Required user token for creating restricted DACL
 ///
 /// # Security
@@ -481,9 +481,15 @@ pub fn create_restricted_dacl(user_sid: &[u8]) -> Result<*mut c_void> {
 ///
 /// This function requires a valid user_token and will fail if DACL creation fails,
 /// rather than falling back to a less secure NULL DACL.
+// SYNCHRONIZE plus FILE_READ_DATA or FILE_WRITE_DATA. GENERIC_WRITE
+// also requests FILE_CREATE_PIPE_INSTANCE on named pipes.
+fn pipe_client_access(read: bool) -> u32 {
+    0x0010_0000 | if read { 0x0001 } else { 0x0002 }
+}
+
 pub fn create_named_pipe_server(
     pipe_name: &str,
-    for_input: bool,
+    read_by_server: bool,
     user_token: UserToken,
 ) -> Result<HANDLE> {
     let mut descriptor = SECURITY_DESCRIPTOR::default();
@@ -495,7 +501,7 @@ pub fn create_named_pipe_server(
     let user_sid = get_user_sid_from_token(user_token)
         .context("Failed to get user SID from token for pipe DACL")?;
     let acl_ptr =
-        create_restricted_dacl(&user_sid).context("Failed to create restricted DACL for pipe")?;
+        create_restricted_dacl(&user_sid, pipe_client_access(!read_by_server)).context("Failed to create restricted DACL for pipe")?;
 
     // Set DACL on security descriptor
     unsafe {
@@ -518,7 +524,7 @@ pub fn create_named_pipe_server(
         .chain(std::iter::once(0))
         .collect();
 
-    let access_mode = if for_input {
+    let access_mode = if read_by_server {
         FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED.0)
     } else {
         FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED.0)
@@ -658,19 +664,49 @@ impl Write for ServerPipe {
 }
 
 pub fn wait_for_pipe_connection(
-    pipe_handle: OwnedHandle, _pipe_name: &str, timeout_ms: u32,
+    pipe_handle: OwnedHandle, helper: HANDLE, helper_pid: u32, read_by_helper: bool,
+    timeout_ms: u32,
 ) -> Result<ServerPipe> {
-    let event = pipe_event().context("pipe_connect")?;
+    let stage = if read_by_helper { "pipe_input" } else { "pipe_output" };
+    let event = pipe_event().context(stage)?;
     let mut operation = OVERLAPPED { hEvent: event.as_raw(), ..Default::default() };
     let handle = pipe_handle.as_raw();
     match unsafe { ConnectNamedPipe(handle, Some(&mut operation)) }.map_err(win32_io) {
-        Ok(()) => {},
-        Err(error) if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED.0 as i32) => {},
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED.0 as i32) => {}
         Err(error) if error.raw_os_error() == Some(ERROR_IO_PENDING.0 as i32) => {
-            complete(handle, event.as_raw(), &operation, timeout_ms).context("pipe_connect")?;
+            let wait = unsafe { WaitForMultipleObjects(&[event.as_raw(), helper], false, timeout_ms) };
+            if wait != WAIT_OBJECT_0 {
+                let wait_error = std::io::Error::last_os_error();
+                unsafe {
+                    let _ = CancelIoEx(handle, Some(&operation));
+                    let _ = GetOverlappedResult(handle, &operation, &mut 0, true);
+                }
+                if wait.0 == WAIT_OBJECT_0.0 + 1 {
+                    let mut code = 0;
+                    unsafe { WinGetExitCodeProcess(helper, &mut code) }
+                        .map_err(win32_io).context("helper_exit")?;
+                    return Err(std::io::Error::from_raw_os_error(code as i32)).context("helper_exit");
+                }
+                let error = if wait == WAIT_TIMEOUT {
+                    std::io::Error::from_raw_os_error(1460)
+                } else {
+                    wait_error
+                };
+                return Err(error).context(stage);
+            }
+            unsafe { GetOverlappedResult(handle, &operation, &mut 0, false) }
+                .map_err(win32_io).context(stage)?;
         }
-        Err(error) => return Err(error).context("pipe_connect"),
+        Err(error) => return Err(error).context(stage),
     }
+    let mut client = 0;
+    unsafe { GetNamedPipeClientProcessId(handle, &mut client) }
+        .map_err(win32_io).context(stage)?;
+    if client != helper_pid {
+        return Err(std::io::Error::from_raw_os_error(5)).context(stage);
+    }
+    log::info!("Terminal helper pid={helper_pid} stage={stage} status=ok");
     Ok(ServerPipe(pipe_handle))
 }
 
@@ -680,7 +716,9 @@ pub fn startup_error(error: &hbb_common::anyhow::Error) -> (&'static str, i32) {
     }).unwrap_or(0);
     let stage = match error.to_string().as_str() {
         "pipe_create" => "pipe_create",
-        "pipe_connect" => "pipe_connect",
+        "pipe_input" => "pipe_input",
+        "pipe_output" => "pipe_output",
+        "helper_exit" => "helper_exit",
         "helper_create" => "helper_create",
         "helper_environment" => "helper_environment",
         "helper_job" => "helper_job",
@@ -862,7 +900,7 @@ pub fn is_helper_process_running(handle: HANDLE) -> bool {
 /// Run terminal helper process
 /// Args: --terminal-helper <input_pipe_name> <output_pipe_name> <rows> <cols> <terminal_id>
 pub fn run_terminal_helper(args: &[String]) -> Result<()> {
-    if args.len() < 5 {
+    if !(5..=6).contains(&args.len()) {
         return Err(anyhow!(
             "Usage: --terminal-helper <input_pipe> <output_pipe> <rows> <cols> <terminal_id>"
         ));
@@ -888,8 +926,8 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     );
 
     // Open named pipes (created by the service)
-    let input_pipe = open_pipe(input_pipe_name, true)?;
-    let mut output_pipe = open_pipe(output_pipe_name, false)?;
+    let input_pipe = open_pipe(input_pipe_name, true).context("pipe_input")?;
+    let mut output_pipe = open_pipe(output_pipe_name, false).context("pipe_output")?;
 
     // Create ConPTY and shell
     let pty_size = PtySize {
@@ -1141,11 +1179,7 @@ fn open_pipe(pipe_name: &str, for_read: bool) -> Result<File> {
         .chain(std::iter::once(0))
         .collect();
 
-    let access = if for_read {
-        FILE_GENERIC_READ.0
-    } else {
-        FILE_GENERIC_WRITE.0
-    };
+    let access = pipe_client_access(for_read);
 
     let handle = unsafe {
         CreateFileW(
@@ -1159,13 +1193,6 @@ fn open_pipe(pipe_name: &str, for_read: bool) -> Result<File> {
         )
     };
 
-    match handle {
-        Ok(h) => Ok(unsafe { File::from_raw_handle(h.0 as _) }),
-        Err(e) => Err(anyhow!(
-            "Failed to open {} pipe '{}': {}",
-            if for_read { "input" } else { "output" },
-            pipe_name,
-            e
-        )),
-    }
+    handle.map(|h| unsafe { File::from_raw_handle(h.0 as _) })
+        .map_err(win32_io).map_err(Into::into)
 }

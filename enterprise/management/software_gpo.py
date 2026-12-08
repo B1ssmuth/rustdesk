@@ -357,6 +357,7 @@ def install_routes(app, Db, User, require, audit):
         policy = live_scope(domain, scope)
         return {key: policy[key] for key in ("name", "version", "acl", "linked", "gpsi")} | {
             "computers": len(policy["targets"]),
+            "members": [host for _, host in policy["targets"]],
         }
 
     @app.post(PREFIX + "/preview")

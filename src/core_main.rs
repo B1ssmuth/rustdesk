@@ -642,7 +642,9 @@ pub fn core_main() -> Option<Vec<String>> {
             {
                 let helper_args: Vec<String> = args[1..].to_vec();
                 if let Err(e) = crate::server::terminal_helper::run_terminal_helper(&helper_args) {
-                    log::error!("Terminal helper failed: {}", e);
+                    let (stage, code) = crate::server::terminal_helper::startup_error(&e);
+                    log::error!("Terminal helper stage={stage} code={code}");
+                    std::process::exit(if code == 0 { 1 } else { code });
                 }
             }
             return None;
