@@ -769,12 +769,23 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
     @app.post("/v2/workspace/ad/{computer_id}/windows/{operation}")
     def authorize_windows(computer_id: UUID,
                           operation: Literal["events_system", "events_application", "events_security",
-                                             "process_list", "process_stop"],
+                                             "process_list", "process_stop", "service_list",
+                                             "service_start", "service_stop", "service_restart",
+                                             "service_mode"],
                           db: Db, user: Annotated[dict, Depends(account)],
-                          pid: Annotated[int | None, Query(ge=1, le=2147483647)] = None):
-        if (operation == "process_stop") != (pid is not None):
-            raise HTTPException(422, "Process ID required for process termination only")
+                          pid: Annotated[int | None, Query(ge=1, le=2147483647)] = None,
+                          service: Annotated[str | None, Query(pattern=r"^[a-zA-Z0-9_.\- ]{1,128}$")] = None,
+                          mode: Literal["Automatic", "Manual", "Disabled"] | None = None):
+        service_change = operation.startswith("service_") and operation != "service_list"
+        if ((operation == "process_stop") != (pid is not None)
+                or service_change != (service is not None)
+                or (operation == "service_mode") != (mode is not None)):
+            raise HTTPException(422, "Invalid Windows operation parameters")
+        service_names = {name.strip().lower() for name in
+                         os.environ.get("YESDESK_WINDOWS_SERVICE_NAMES", "").split(",") if name.strip()}
         detail = f":pid={pid}" if pid is not None else ""
+        if service is not None:
+            detail = f":service={service}" + (f":mode={mode}" if mode else "")
         row = db.execute(
             """SELECT lower(rtrim(a.dns_name,'.')) AS host,
                       (SELECT (array_agg(d.id))[1] FROM devices d WHERE d.enabled
@@ -794,6 +805,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
 
         if (user["role"] != "admin" or not user.get("ad_mfa") or not sid
                 or not listed("YESDESK_WINDOWS_ADMIN_SIDS")
+                or (service_change and service.lower() not in service_names)
                 or (operation == "events_security" and not listed("YESDESK_WINDOWS_SECURITY_SIDS"))):
             write_audit(db, user["username"], f"windows_{operation}", target, f"denied{detail}")
             db.commit()
@@ -802,7 +814,10 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                             r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", row["host"] or ""):
             raise HTTPException(404, "Domain computer unavailable")
         write_audit(db, user["username"], f"windows_{operation}", target, f"authorized{detail}")
-        return {"host": row["host"], "sid": sid}
+        result = {"host": row["host"], "sid": sid}
+        if operation == "service_list":
+            result["services"] = sorted(service_names)
+        return result
 
     @app.get("/v2/devices/{device_id}/monitoring")
     def monitoring(device_id: UUID, db: Db, user: Annotated[dict, Depends(admin)],

@@ -24,6 +24,9 @@ class WindowsAdmin {
         method: 'POST',
         query: {
           if (operation == 'process_stop') 'pid': arguments['pid'].toString(),
+          if (arguments['service'] case final String service)
+            'service': service,
+          if (arguments['mode'] case final String mode) 'mode': mode,
         }) as Map;
     final host = _encoded(auth['host'] as String);
     final sid = _encoded(auth['sid'] as String);
@@ -71,7 +74,10 @@ $script
     if (result[0] != 0) {
       throw ProcessException('powershell.exe', [], result[2] as String);
     }
-    return jsonDecode(result[1] as String) as Map<String, dynamic>;
+    return {
+      ...jsonDecode(result[1] as String) as Map<String, dynamic>,
+      if (operation == 'service_list') 'allowed': auth['services'],
+    };
   }
 
   static String _encoded(String value) => base64Encode(utf8.encode(value));

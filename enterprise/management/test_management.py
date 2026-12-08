@@ -87,6 +87,19 @@ class ContractTests(unittest.TestCase):
             self.assertEqual(client.post(process, headers=headers, params={"pid": 42}).status_code, 200)
             self.assertEqual(db.execute.call_args.args[1],
                              ("windows_process_stop", str(device_id), "authorized:pid=42", "operator"))
+            service = f"/v2/workspace/ad/{ad_id}/windows/service_"
+            with patch.dict(os.environ, {"YESDESK_WINDOWS_SERVICE_NAMES": "ExampleAgent"}):
+                result = client.post(service + "list", headers=headers)
+                self.assertEqual(result.json()["services"], ["exampleagent"])
+                self.assertEqual(client.post(service + "stop", headers=headers,
+                                             params={"service": "WinRM"}).status_code, 403)
+                self.assertEqual(client.post(service + "start", headers=headers,
+                                             params={"service": "ExampleAgent"}).status_code, 200)
+                self.assertEqual(client.post(service + "mode", headers=headers, params={
+                    "service": "ExampleAgent", "mode": "Manual",
+                }).status_code, 200)
+                self.assertEqual(db.execute.call_args.args[1], ("windows_service_mode", str(device_id),
+                                 "authorized:service=ExampleAgent:mode=Manual", "operator"))
             identity.return_value["ad_mfa"] = False
             self.assertEqual(client.post(path + "system", headers=headers).status_code, 403)
             identity.return_value.update(role="support", ad_mfa=True)
