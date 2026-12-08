@@ -2,13 +2,16 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'corporate_session.dart';
 import 'windows_admin.dart';
 import 'management_table.dart';
 
 class WindowsProcesses extends StatefulWidget {
-  const WindowsProcesses({super.key, required this.admin, required this.text});
+  const WindowsProcesses(
+      {super.key, required this.admin, required this.text, this.active = true});
 
   final WindowsAdmin admin;
+  final bool active;
   final String Function(String, String) text;
 
   @override
@@ -17,7 +20,7 @@ class WindowsProcesses extends StatefulWidget {
 
 class _WindowsProcessesState extends State<WindowsProcesses> {
   static const _asset = 'yesdesk-windows-processes.ps1';
-  late final Timer _timer;
+  Timer? _timer;
   List<Map> _rows = [];
   String _query = '';
   String _sort = 'cpu';
@@ -26,41 +29,74 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
   bool _truncated = false;
   bool _busy = false;
   bool _confirming = false;
+  int _readFailures = 0;
   String? _error;
+  DateTime? _lastUpdated;
+
+  bool get _active => mounted && widget.active;
 
   String t(String en, String ru) => widget.text(en, ru);
 
   @override
   void initState() {
     super.initState();
-    _load();
+    _activate();
+  }
+
+  @override
+  void didUpdateWidget(covariant WindowsProcesses oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active != widget.active) _activate();
+  }
+
+  void _activate() {
+    _timer?.cancel();
+    _timer = null;
+    if (!widget.active) return;
+    if (_lastUpdated == null && _error == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_active) _load();
+      });
+    }
     _timer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (_auto && !_confirming) _load();
+      if (_active && _auto && !_confirming) _load();
     });
   }
 
   @override
   void dispose() {
-    _timer.cancel();
+    _timer?.cancel();
     super.dispose();
   }
 
   Future<void> _load() async {
-    if (_busy) return;
+    if (_busy || !_active) return;
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      final result = await widget.admin.run('process_list', _asset);
+      final result =
+          await widget.admin.read('process_list', _asset, () => _active);
       if (mounted) {
         setState(() {
-          _rows = (result['rows'] as List).cast<Map>();
+          _rows = windowsResultRows(result);
+          _lastUpdated = DateTime.now();
+          _readFailures = 0;
           _truncated = result['truncated'] == true;
         });
       }
     } catch (error) {
-      if (mounted) setState(() => _error = windowsAdminError(error, t));
+      if (mounted) {
+        setState(() {
+          _error = windowsAdminError(error, t);
+          if (_error != null) _readFailures++;
+          if (_readFailures >= 3 ||
+              (error is CorporateApiError && error.statusCode == 429)) {
+            _auto = false;
+          }
+        });
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -86,7 +122,7 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
       ),
     );
     _confirming = false;
-    if (!mounted || confirmed != true) return;
+    if (!_active || confirmed != true) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -203,12 +239,17 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
             FilterChip(
               label: Text(t('Auto refresh', 'Автообновление')),
               selected: _auto,
-              onSelected: (value) => setState(() => _auto = value),
+              onSelected: (value) => setState(() {
+                _auto = value;
+                _readFailures = 0;
+              }),
             ),
           ],
         ),
       ),
       if (_busy) const LinearProgressIndicator(),
+      if (_lastUpdated case final DateTime time)
+        Text(windowsUpdatedAt(time, t)),
       if (_truncated)
         Text(t('Partial process list', 'Показана часть процессов')),
       if (_error case final String error)

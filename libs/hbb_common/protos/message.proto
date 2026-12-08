@@ -894,6 +894,8 @@ message OpenTerminal {
   int32 terminal_id = 1;  // 0 for default terminal
   uint32 rows = 2;
   uint32 cols = 3;
+  string windows_shell = 4;
+  string windows_password = 5;
 }
 
 message ResizeTerminal {

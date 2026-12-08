@@ -420,11 +420,14 @@ pub(super) async fn redeem(
     {
         return Err(GrantContextMismatch);
     }
-    let active = ActiveGrant {
+    #[allow(unused_mut)]
+    let mut active = ActiveGrant {
         device: trust.device,
         yesdesk_id: trust.yesdesk_id,
         operator: claims.sub.clone(),
         mode: claims.mode,
+        #[cfg(windows)]
+        terminal_admitted: false,
         grant: grant.to_owned(),
         windows_session: claims.windows_session.clone(),
         management_key: trust.management_key,
@@ -433,10 +436,14 @@ pub(super) async fn redeem(
             .build()
             .map_err(|_| EndpointRedemptionUnavailable)?,
     };
-    let operator_name = active.operator_name(transport).await.map_err(|denial| {
+    let (operator_name, _terminal_admitted) = active.operator_identity(transport).await.map_err(|denial| {
         log::warn!("Corporate grant {} failed at identity: {:?}", claims.jti, denial);
         denial
     })?;
+    #[cfg(windows)]
+    {
+        active.terminal_admitted = _terminal_admitted && claims.managed == Some(true);
+    }
     #[cfg(windows)]
     let console = if claims.mode == Mode::Consent {
         let remaining = claims
@@ -510,6 +517,8 @@ pub(super) struct ActiveGrant {
     yesdesk_id: String,
     operator: String,
     mode: Mode,
+    #[cfg(windows)]
+    pub(super) terminal_admitted: bool,
     grant: String,
     windows_session: Option<String>,
     management_key: sign::PublicKey,
@@ -529,6 +538,13 @@ fn log_endpoint_http_failure(purpose: &str, error: &reqwest::Error) -> Corporate
     CorporateDenial::EndpointRedemptionUnavailable
 }
 
+#[cfg(windows)]
+#[derive(Deserialize)]
+pub(super) struct TerminalIdentity {
+    pub(super) sid: String,
+    pub(super) login: String,
+}
+
 impl ActiveGrant {
     pub(super) async fn check(
         &self,
@@ -544,12 +560,31 @@ impl ActiveGrant {
         redemption_status(response.status())
     }
 
-    async fn operator_name(&self, transport: &Transport) -> Result<String, CorporateDenial> {
+    #[cfg(windows)]
+    pub(super) async fn terminal_identity(
+        &self, transport: &Transport,
+    ) -> Result<TerminalIdentity, CorporateDenial> {
+        let purpose = "terminal-open";
+        let response = self.request(transport, purpose)?
+            .send()
+            .await
+            .map_err(|error| log_endpoint_http_failure(purpose, &error))?;
+        match response.status().as_u16() {
+            200 => response.json::<TerminalIdentity>().await
+                .map_err(|_| CorporateDenial::EndpointRedemptionUnavailable),
+            403 | 409 => Err(CorporateDenial::EndpointRedemptionDenied),
+            _ => Err(CorporateDenial::EndpointRedemptionUnavailable),
+        }
+    }
+
+    async fn operator_identity(&self, transport: &Transport) -> Result<(String, bool), CorporateDenial> {
         use CorporateDenial::*;
         #[derive(Deserialize)]
         struct Identity {
             login: String,
             display_name: String,
+            #[serde(default)]
+            windows_terminal: bool,
         }
 
         let response = self
@@ -569,14 +604,14 @@ impl ActiveGrant {
                 if !valid {
                     return Err(EndpointRedemptionUnavailable);
                 }
-                Ok(if identity.login == identity.display_name {
+                Ok((if identity.login == identity.display_name {
                     identity.login
                 } else {
                     format!("{} · {}", identity.display_name, identity.login)
-                })
+                }, identity.windows_terminal))
             }
             // The previous Management API has no identity lookup.
-            404 | 405 => Ok(self.operator.clone()),
+            404 | 405 => Ok((self.operator.clone(), false)),
             403 | 409 => Err(EndpointRedemptionDenied),
             _ => Err(EndpointRedemptionUnavailable),
         }

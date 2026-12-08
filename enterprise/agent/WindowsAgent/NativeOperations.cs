@@ -56,6 +56,11 @@ static class NativeOperations
         return value >= minimum && value <= maximum ? value : throw new InvalidDataException();
     }
 
+    internal static bool IsKnownOperation(string operation) => operation is
+        "process_list" or "process_stop" or "service_list" or "service_start" or "service_stop" or
+        "service_restart" or "service_mode" or "events_system" or "events_application" or
+        "events_security" or "power_restart" or "power_shutdown";
+
     internal static object Execute(NativeJobs.Job job) => job.Operation switch
     {
         "process_list" => Processes(Arguments(job.Arguments)),
@@ -91,51 +96,116 @@ static class NativeOperations
                    StringComparison.OrdinalIgnoreCase) || YesDeskBinary.IsMatch(path);
     }
 
+    private static bool MissingProcessData(Exception error) =>
+        error is ManagementException or COMException or UnauthorizedAccessException or
+            InvalidOperationException or ArgumentException or FormatException or OverflowException or
+            InvalidCastException or Win32Exception;
+
+    internal static T? ProcessField<T>(Func<T?> read)
+    {
+        try { return read(); }
+        catch (Exception error) when (MissingProcessData(error)) { return default; }
+    }
+
+    private static uint? ProcessNumber(ManagementObject row, string property) =>
+        ProcessField<uint?>(() => row[property] is { } value ? Convert.ToUInt32(value) : null);
+
+    private static string? Owner(ManagementObject entry) => ProcessField(() =>
+    {
+        using var owner = entry.InvokeMethod("GetOwner", null,
+            new InvokeMethodOptions { Timeout = TimeSpan.FromSeconds(1) });
+        if (owner?["ReturnValue"] is not { } status || Convert.ToUInt32(status) != 0 ||
+            owner["User"] is not string user || string.IsNullOrWhiteSpace(user))
+            return null;
+        return owner["Domain"] is string domain && domain.Length > 0 ? domain + "\\" + user : user;
+    });
+
     private static object Processes(JsonElement _)
     {
         var usage = new Dictionary<uint, double>();
-        using (var cpuQuery = Query("SELECT IDProcess,PercentProcessorTime FROM Win32_PerfFormattedData_PerfProc_Process"))
-        using (var counters = cpuQuery.Get())
-            foreach (ManagementObject item in counters)
-                using (item)
-                    usage[Convert.ToUInt32(item["IDProcess"])] = Math.Clamp(
-                        Convert.ToDouble(item["PercentProcessorTime"]) / Environment.ProcessorCount, 0, 100);
-
-        using var query = Query("SELECT ProcessId,Name,SessionId,ExecutablePath,WorkingSetSize,CreationDate FROM Win32_Process");
-        using var entries = query.Get();
-        var rows = new List<object>();
         var timer = Stopwatch.StartNew();
-        var truncated = false;
-        foreach (ManagementObject entry in entries)
+        try
         {
-            using (entry)
+            using var cpuQuery = Query("SELECT IDProcess,PercentProcessorTime FROM Win32_PerfFormattedData_PerfProc_Process");
+            using var counters = cpuQuery.Get();
+            foreach (ManagementObject item in counters)
             {
-                if (rows.Count == 512 || timer.Elapsed > TimeSpan.FromSeconds(10))
+                using (item)
                 {
-                    truncated = true;
-                    break;
+                    if (timer.Elapsed > WmiTimeout) break;
+                    var pid = ProcessNumber(item, "IDProcess");
+                    var percent = ProcessField<double?>(() => item["PercentProcessorTime"] is { } value
+                        ? Convert.ToDouble(value) : null);
+                    if (pid.HasValue && percent is { } sample && double.IsFinite(sample))
+                        usage[pid.Value] = Math.Clamp(sample / Environment.ProcessorCount, 0, 100);
                 }
-                var pid = Convert.ToUInt32(entry["ProcessId"]);
-                var file = entry["ExecutablePath"] as string;
-                string? user = null;
+            }
+        }
+        catch (Exception error) when (MissingProcessData(error)) { }
+
+        var rows = new List<object>();
+        var truncated = false;
+        try
+        {
+            // The complete WMI object is needed for GetOwner on Windows providers
+            // that omit method information from projected objects.
+            using var query = Query("SELECT * FROM Win32_Process");
+            using var entries = query.Get();
+            foreach (ManagementObject entry in entries)
+            {
+                using (entry)
+                {
+                    if (rows.Count == 512 || timer.Elapsed > TimeSpan.FromSeconds(16))
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    if (ProcessNumber(entry, "ProcessId") is not { } pid) continue;
+                    var file = ProcessField(() => entry["ExecutablePath"] as string);
+                    var started = ProcessField(() => entry["CreationDate"] is string creation
+                        ? Stamp(ManagementDateTimeConverter.ToDateTime(creation)) : null);
+                    var session = ProcessNumber(entry, "SessionId");
+                    var mayStop = pid > 4 && session is > 0 &&
+                        ProcessField<bool?>(() => !ProtectedFile(file)) == true;
+                    rows.Add(new
+                    {
+                        pid, name = Bound(ProcessField(() => entry["Name"] as string), 256),
+                        path = Bound(file, 512),
+                        user = Bound(timer.Elapsed < TimeSpan.FromSeconds(12) ? Owner(entry) : null, 256),
+                        cpu = usage.TryGetValue(pid, out var value) ? Math.Round(value, 1) : (double?)null,
+                        ram = ProcessField<ulong?>(() => entry["WorkingSetSize"] is { } memory
+                            ? Convert.ToUInt64(memory) : null),
+                        started_at = started,
+                        started = mayStop ? started : null,
+                    });
+                }
+            }
+        }
+        catch (Exception error) when (MissingProcessData(error))
+        {
+            truncated = true;
+            if (rows.Count == 0)
+            {
+                // Enumeration itself can fail when WMI is unavailable. Use the
+                // local process list without issuing any termination targets.
+                var processes = Process.GetProcesses();
                 try
                 {
-                    using var owner = entry.InvokeMethod("GetOwner", null,
-                        new InvokeMethodOptions { Timeout = TimeSpan.FromSeconds(1) });
-                    if (Convert.ToUInt32(owner?["ReturnValue"] ?? 1) == 0)
-                        user = $@"{owner?["Domain"]}\{owner?["User"]}";
+                    foreach (var process in processes.Take(512))
+                    {
+                        rows.Add(new
+                        {
+                            pid = process.Id, name = ProcessField(() => process.ProcessName),
+                            path = (string?)null, user = (string?)null,
+                            cpu = (double?)null, ram = ProcessField<long?>(() => process.WorkingSet64),
+                            started_at = ProcessField(() => Stamp(process.StartTime)), started = (string?)null,
+                        });
+                    }
                 }
-                catch (ManagementException) { }
-                var creation = entry["CreationDate"] as string;
-                var started = creation is null ? null : Stamp(ManagementDateTimeConverter.ToDateTime(creation));
-                rows.Add(new
+                finally
                 {
-                    pid, name = Bound(entry["Name"] as string, 256), path = Bound(file, 512), user = Bound(user, 256),
-                    cpu = usage.TryGetValue(pid, out var value) ? Math.Round(value, 1) : (double?)null,
-                    ram = Convert.ToUInt64(entry["WorkingSetSize"]),
-                    started_at = started,
-                    started = pid > 4 && Convert.ToUInt32(entry["SessionId"]) > 0 && !ProtectedFile(file) ? started : null,
-                });
+                    foreach (var process in processes) process.Dispose();
+                }
             }
         }
         return new { rows, truncated };

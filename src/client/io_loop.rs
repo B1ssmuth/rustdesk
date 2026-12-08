@@ -632,6 +632,7 @@ impl<T: InvokeUiSession> Remote<T> {
     fn corporate_ui_data(data: &Data, tools: bool) -> bool {
         match data {
             Data::Close => true,
+            Data::Message(msg) if matches!(&msg.union, Some(message::Union::TerminalAction(_))) => true,
             Data::Message(msg) => crate::server::corporate_desktop_message(msg, tools),
             Data::SendFiles(_) | Data::RemoveDirAll(_) | Data::ConfirmDeleteFiles(_)
             | Data::SetNoConfirm(_) | Data::RemoveDir(_) | Data::RemoveFile(_)
@@ -2109,7 +2110,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(message::Union::TerminalResponse(response)) => {
                     use hbb_common::message_proto::terminal_response::Union;
                     if let Some(Union::Opened(opened)) = &response.union {
-                        if opened.success && !opened.service_id.is_empty() {
+                        if self.handler.lc.read().unwrap().corporate.is_none()
+                            && opened.success && !opened.service_id.is_empty() {
                             let mut lc = self.handler.lc.write().unwrap();
                             let key = lc.get_key_terminal_service_id().to_owned();
                             lc.set_option(key, opened.service_id.clone());

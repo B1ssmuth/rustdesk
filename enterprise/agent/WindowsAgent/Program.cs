@@ -21,7 +21,7 @@ ServiceBase.Run(new AgentService());
 
 sealed class AgentService : ServiceBase
 {
-    internal const string Version = "4.5.4";
+    internal const string Version = "4.5.5";
     private const string CorporateSessionKey = @"SOFTWARE\YES Apart\YES Desk\CorporateSession";
     private static readonly string Root = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "YESDeskAgent");
@@ -233,7 +233,7 @@ sealed class AgentService : ServiceBase
         {
             try
             {
-                if (!await NativeJobs.PollAsync(client, connection.Url, connection.Device, connection.Token, cancel))
+                if (!await NativeJobs.PollAsync(client, connection.Url, connection.Device, connection.Token, cancel, WriteStatus))
                     break;
             }
             catch (Exception error) when (!cancel.IsCancellationRequested &&

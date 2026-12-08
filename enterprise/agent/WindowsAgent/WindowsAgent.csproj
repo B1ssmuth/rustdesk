@@ -4,7 +4,7 @@
     <TargetFramework>net8.0-windows</TargetFramework>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <AssemblyName>YesDeskAgent</AssemblyName>
-    <Version>4.5.4</Version>
+    <Version>4.5.5</Version>
     <Company>YES iTech</Company>
     <Product>YES Desk Windows Agent</Product>
     <Copyright>© 2026 YES iTech</Copyright>

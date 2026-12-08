@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
+import '../date_time.dart';
 import 'corporate_session.dart';
 import 'managed_workspace.dart' show WorkspaceApi;
 
@@ -29,7 +30,7 @@ class WindowsAdmin {
   String get _nativePath => '/v2/devices/$deviceId/native-windows';
 
   Future<Map> agentStatus() async {
-    if (deviceId == null) return {'status': 'unsupported'};
+    if (deviceId == null) return {'status': 'uninstalled'};
     try {
       return await request(_nativePath) as Map;
     } on CorporateApiError catch (error) {
@@ -38,9 +39,10 @@ class WindowsAdmin {
     }
   }
 
-  Future<Map<String, dynamic>> _runNative(
-      String operation, Map<String, dynamic> arguments) async {
+  Future<Map<String, dynamic>> _runNative(String operation,
+      Map<String, dynamic> arguments, bool Function()? active) async {
     if (deviceId == null) throw const WindowsAdminFailure('agent_unsupported');
+    if (active?.call() == false) throw const WindowsAdminFailure('cancelled');
     final queued = await request('$_nativePath/jobs', method: 'POST', body: {
       'operation': operation,
       'arguments': arguments,
@@ -57,17 +59,20 @@ class WindowsAdmin {
     final path = '$_nativePath/jobs/' + (queued['id'] as String);
     final waiting = Stopwatch()..start();
     while (waiting.elapsed < const Duration(seconds: 95)) {
+      if (active?.call() == false) throw const WindowsAdminFailure('cancelled');
       final status = await request(path) as Map;
       switch (status['state']) {
         case 'completed':
         case 'scheduled':
-          return {
-            ...(status['result'] as Map<String, dynamic>),
-            'result_audited': true
-          };
+          final result = status['result'];
+          if (result is! Map) {
+            throw const WindowsAdminFailure('invalid_response');
+          }
+          return {...Map<String, dynamic>.from(result), 'result_audited': true};
         case 'failed':
-          throw WindowsAdminFailure(
-              (status['result'] as Map)['code'] as String);
+          final result = status['result'];
+          final code = result is Map ? result['code'] : null;
+          throw WindowsAdminFailure(code is String ? code : 'operation_failed');
         case 'cancelled':
           throw const WindowsAdminFailure('job_revoked');
         case 'expired':
@@ -81,6 +86,9 @@ class WindowsAdmin {
           throw const WindowsAdminFailure('invalid_response');
       }
     }
+    if (active?.call() == false) {
+      throw const WindowsAdminFailure('cancelled');
+    }
     try {
       await request(path, method: 'DELETE');
     } catch (_) {
@@ -89,9 +97,17 @@ class WindowsAdmin {
     throw const WindowsAdminFailure('job_unconfirmed');
   }
 
+  Future<Map<String, dynamic>> read(
+      String operation, String asset, bool Function() active,
+      [Map<String, dynamic> arguments = const {}]) {
+    return native
+        ? _runNative(operation, arguments, active)
+        : run(operation, asset, arguments);
+  }
+
   Future<Map<String, dynamic>> run(String operation, String asset,
       [Map<String, dynamic> arguments = const {}]) async {
-    if (native) return _runNative(operation, arguments);
+    if (native) return _runNative(operation, arguments, null);
     final systemRoot = Platform.environment['SystemRoot'];
     if (!Platform.isWindows || systemRoot == null) {
       throw const WindowsAdminFailure('platform');
@@ -347,8 +363,9 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
         text('The process is protected.', 'Процесс защищён от завершения.'),
       'timeout' => text('WinRM did not respond in time.',
           'WinRM не ответил вовремя. Проверьте состояние операции перед повтором.'),
-      'invalid_response' => text('WinRM returned an invalid response.',
-          'WinRM вернул некорректный ответ.'),
+      'invalid_response' => text(
+          'The workstation returned an invalid response.',
+          'Рабочая станция вернула некорректный ответ.'),
       _ => text('Windows did not complete the operation.',
           'Windows не подтвердила выполнение операции.'),
     };
@@ -364,10 +381,17 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
 
 class WindowsCredentialDialog extends StatefulWidget {
   const WindowsCredentialDialog(
-      {super.key, required this.host, required this.login, required this.text});
+      {super.key,
+      required this.host,
+      required this.login,
+      required this.text,
+      this.explanation,
+      this.showLogin = true});
 
   final String host;
   final String login;
+  final String? explanation;
+  final bool showLogin;
   final String Function(String, String) text;
 
   @override
@@ -390,7 +414,7 @@ class _WindowsCredentialDialogState extends State<WindowsCredentialDialog> {
 
   void _submit() {
     final login = _login.text.trim();
-    if (login.isNotEmpty && _password.text.isNotEmpty) {
+    if ((!widget.showLogin || login.isNotEmpty) && _password.text.isNotEmpty) {
       final result = (login: login, password: _password.text);
       _password.clear();
       Navigator.pop(context, result);
@@ -404,13 +428,19 @@ class _WindowsCredentialDialogState extends State<WindowsCredentialDialog> {
           width: 360,
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             Text(widget.host),
-            TextField(
-              controller: _login,
-              autocorrect: false,
-              decoration: InputDecoration(
-                  labelText:
-                      widget.text('Domain account', 'Доменная учётная запись')),
-            ),
+            if (widget.explanation case final String explanation)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Text(explanation),
+              ),
+            if (widget.showLogin)
+              TextField(
+                controller: _login,
+                autocorrect: false,
+                decoration: InputDecoration(
+                    labelText: widget.text(
+                        'Domain account', 'Доменная учётная запись')),
+              ),
             TextField(
               autofocus: true,
               controller: _password,
@@ -435,3 +465,52 @@ class _WindowsCredentialDialogState extends State<WindowsCredentialDialog> {
         ],
       );
 }
+
+/// Preserves the last result as the card switches tabs.
+class WindowsReadTab extends StatefulWidget {
+  const WindowsReadTab({
+    super.key,
+    required this.index,
+    required this.visible,
+    required this.builder,
+  });
+
+  final int index;
+  final bool visible;
+  final Widget Function(bool) builder;
+
+  @override
+  State<WindowsReadTab> createState() => _WindowsReadTabState();
+}
+
+class _WindowsReadTabState extends State<WindowsReadTab>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    final controller = DefaultTabController.of(context);
+    return AnimatedBuilder(
+      animation: Listenable.merge([controller, controller.animation!]),
+      builder: (context, _) => widget.builder(widget.visible &&
+          controller.index == widget.index &&
+          !controller.indexIsChanging &&
+          controller.offset.abs() < 0.001),
+    );
+  }
+}
+
+List<Map> windowsResultRows(Map<String, dynamic> response) {
+  final rows = response['rows'];
+  if (rows is! List || rows.any((row) => row is! Map)) {
+    throw const WindowsAdminFailure('invalid_response');
+  }
+  return List<Map>.from(rows);
+}
+
+String windowsUpdatedAt(DateTime time, String Function(String, String) text) =>
+    text('Last updated', 'Последнее обновление') +
+    ' · ' +
+    formatYesDeskTime(time.toUtc().toIso8601String(), seconds: true);

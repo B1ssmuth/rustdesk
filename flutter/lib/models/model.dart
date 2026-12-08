@@ -152,6 +152,14 @@ class FfiModel with ChangeNotifier {
     }
     desktopRecovery.value = RemoteSessionRecovery.awaitingPeer;
     ffi.qualityMonitorModel.resetSamples();
+    for (final model in ffi.terminalModels.values.toList()) {
+      if (model.corporate) {
+        model.handleTerminalResponse({
+          'type': 'closed',
+          'terminal_id': model.terminalId,
+        });
+      }
+    }
   }
 
   RxBool waitForImageDialogShow = true.obs;
@@ -1242,6 +1250,7 @@ class FfiModel with ChangeNotifier {
       Map<String, dynamic> features = json.decode(evt['features']);
       _pi.features.privacyMode = features['privacy_mode'] == true;
       _pi.features.sessionFileManager = features['session_file_manager'] == true;
+      _pi.features.terminal = features['terminal'] == true;
       if (!isCache) {
         handleResolutions(peerId, evt["resolutions"]);
       }
@@ -3809,6 +3818,14 @@ class FFI {
   void routeTerminalResponse(Map<String, dynamic> evt) {
     final int terminalId = TerminalModel.getTerminalIdFromEvt(evt);
 
+    if (terminalId == 0 && evt['type'] == 'error' &&
+        evt['message'] == 'yesdesk_terminal_revoked') {
+      for (final model in _terminalModels.values.toList()) {
+        if (model.corporate) model.handleTerminalResponse(evt);
+      }
+      return;
+    }
+
     // Route to specific terminal model if it exists
     final model = _terminalModels[terminalId];
     if (model != null) {
@@ -3878,6 +3895,7 @@ class Resolution {
 class Features {
   bool privacyMode = false;
   bool sessionFileManager = false;
+  bool terminal = false;
 }
 
 const kInvalidDisplayIndex = -1;

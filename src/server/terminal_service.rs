@@ -604,6 +604,8 @@ pub struct TerminalSession {
     // Handle to helper process for termination when session closes
     #[cfg(target_os = "windows")]
     helper_process_handle: Option<SendableHandle>,
+    #[cfg(windows)]
+    helper_job: Option<OwnedHandle>,
 }
 
 impl TerminalSession {
@@ -629,6 +631,8 @@ impl TerminalSession {
             is_helper_mode: false,
             #[cfg(target_os = "windows")]
             helper_process_handle: None,
+            #[cfg(windows)]
+            helper_job: None,
         }
     }
 
@@ -641,6 +645,13 @@ impl TerminalSession {
     fn stop(&mut self) {
         self.state = SessionState::Closed;
         self.exiting.store(true, Ordering::SeqCst);
+
+        // Closing the job terminates all corporate helper descendants.
+        // Do not feed a newline into a revoked terminal's pending input.
+        #[cfg(windows)]
+        let corporate = self.helper_job.take().is_some();
+        #[cfg(not(windows))]
+        let corporate = false;
 
         // Drop the input channel to signal writer thread to exit
         if let Some(input_tx) = self.input_tx.take() {
@@ -656,8 +667,10 @@ impl TerminalSession {
             #[cfg(not(target_os = "windows"))]
             let final_msg = b"\r\n".to_vec();
 
-            if let Err(e) = input_tx.send(final_msg) {
-                log::warn!("Failed to send final newline to the terminal: {}", e);
+            if !corporate {
+                if let Err(e) = input_tx.send(final_msg) {
+                    log::warn!("Failed to send final newline to the terminal: {}", e);
+                }
             }
             drop(input_tx);
         }
@@ -906,6 +919,11 @@ impl TerminalServiceProxy {
         open: &OpenTerminal,
     ) -> Result<Option<TerminalResponse>> {
         let mut response = TerminalResponse::new();
+        if !open.windows_shell.is_empty() && (service.sessions.len() >= 8 ||
+            service.sessions.contains_key(&open.terminal_id)) {
+            return Err(anyhow!("Windows terminal capacity or duplicate ID"));
+        }
+
 
         // When the client requests a terminal_id that doesn't exist but there are
         // surviving persistent sessions, remap the lowest-ID session to the requested
@@ -1236,6 +1254,7 @@ impl TerminalServiceProxy {
             open.terminal_id,
             open.rows as u16,
             open.cols as u16,
+            &open.windows_shell,
         )?;
 
         // Use HelperProcessGuard for RAII cleanup - terminates process on error
@@ -1368,6 +1387,7 @@ impl TerminalServiceProxy {
         };
         session.is_helper_mode = true;
         session.helper_process_handle = Some(SendableHandle::new(helper_raw_handle));
+        session.helper_job = helper_process_info.job;
 
         let mut opened = TerminalOpened::new();
         opened.terminal_id = open.terminal_id;

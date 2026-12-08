@@ -15,6 +15,10 @@ class TerminalModel with ChangeNotifier {
   final String id; // peer id
   final FFI parent;
   final int terminalId;
+  final bool corporate;
+  ByteConversionSink? _decoder;
+  String? terminalStatus;
+  Timer? _openingTimeout;
   late final Terminal terminal;
   late final TerminalController terminalController;
 
@@ -51,21 +55,36 @@ class TerminalModel with ChangeNotifier {
     if (_terminalOpened) {
       // Send user input to remote terminal
       try {
-        await bind.sessionSendTerminalInput(
-          sessionId: parent.sessionId,
-          terminalId: terminalId,
-          data: data,
-        );
+        var offset = 0;
+        while (offset < data.length && _terminalOpened) {
+          var end = offset + 16384;
+          if (!corporate || end >= data.length) {
+            end = data.length;
+          } else if ((data.codeUnitAt(end) & 0xFC00) == 0xDC00) {
+            end--;
+          }
+          await bind.sessionSendTerminalInput(
+            sessionId: parent.sessionId,
+            terminalId: terminalId,
+            data: data.substring(offset, end),
+          );
+          offset = end;
+        }
       } catch (e) {
         debugPrint('[TerminalModel] Error sending terminal input: $e');
       }
-    } else {
+    } else if (!corporate) {
       debugPrint('[TerminalModel] Terminal not opened yet, buffering input');
       _inputBuffer.add(data);
     }
   }
 
-  TerminalModel(this.parent, [this.terminalId = 0]) : id = parent.id {
+  TerminalModel(this.parent, [this.terminalId = 0, this.corporate = false])
+      : id = parent.id {
+    if (corporate) {
+      _decoder = const Utf8Decoder(allowMalformed: true).startChunkedConversion(
+          StringConversionSink.from(_TerminalOutput(_writeToTerminal)));
+    }
     terminal = Terminal(maxLines: 10000);
     terminalController = TerminalController();
 
@@ -93,8 +112,8 @@ class TerminalModel with ChangeNotifier {
             await bind.sessionResizeTerminal(
               sessionId: parent.sessionId,
               terminalId: terminalId,
-              rows: h,
-              cols: w,
+              rows: corporate ? h.clamp(1, 300).toInt() : h,
+              cols: corporate ? w.clamp(1, 500).toInt() : w,
             );
           } catch (e) {
             debugPrint('[TerminalModel] Error resizing terminal: $e');
@@ -159,12 +178,38 @@ class TerminalModel with ChangeNotifier {
     }
   }
 
+  Future<void> openCorporateTerminal(String shell, String password) async {
+    terminalStatus = translate('Connecting...');
+    _openingTimeout = Timer(const Duration(seconds: 25), () {
+      if (_disposed) return;
+      _handleTerminalError({'message': 'yesdesk_terminal_start_failed'});
+      unawaited(closeTerminal());
+    });
+    try {
+      await bind.sessionOpenCorporateTerminal(
+        sessionId: parent.sessionId,
+        terminalId: terminalId,
+        rows: terminal.viewHeight > 0
+            ? terminal.viewHeight.clamp(1, 300).toInt()
+            : 24,
+        cols: terminal.viewWidth > 0
+            ? terminal.viewWidth.clamp(1, 500).toInt()
+            : 80,
+        shell: shell,
+        password: password,
+      );
+    } catch (_) {
+      if (!_disposed)
+        _handleTerminalError({'message': 'yesdesk_terminal_start_failed'});
+    }
+  }
+
   Future<void> sendVirtualKey(String data) async {
     return _handleInput(data);
   }
 
   Future<void> closeTerminal() async {
-    if (_terminalOpened) {
+    if (_terminalOpened || corporate) {
       try {
         await bind
             .sessionCloseTerminal(
@@ -184,7 +229,7 @@ class TerminalModel with ChangeNotifier {
         // Continue with cleanup even if close fails
       }
       _terminalOpened = false;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
   }
 
@@ -242,7 +287,9 @@ class TerminalModel with ChangeNotifier {
     final int evtTerminalId = getTerminalIdFromEvt(evt);
 
     // Only handle events for this terminal
-    if (evtTerminalId != terminalId) {
+    if (_disposed ||
+        (evtTerminalId != terminalId &&
+            !(corporate && evtTerminalId == 0 && type == 'error'))) {
       debugPrint(
           '[TerminalModel] Ignoring event for terminal $evtTerminalId (not mine)');
       return;
@@ -272,8 +319,17 @@ class TerminalModel with ChangeNotifier {
     debugPrint(
         '[TerminalModel] Terminal opened response: success=$success, message=$message, service_id=$serviceId');
 
+    _openingTimeout?.cancel();
     if (success) {
       _terminalOpened = true;
+      if (corporate) {
+        terminalStatus = translate('Connected');
+        if (terminal.viewHeight > 0 && terminal.viewWidth > 0) {
+          unawaited(_syncCorporateSize());
+        }
+        notifyListeners();
+        return;
+      }
 
       // On reconnect ("Reconnected to existing terminal"), server may replay recent output.
       // If this TerminalView instance is reused (not rebuilt), duplicate lines can appear.
@@ -306,8 +362,23 @@ class TerminalModel with ChangeNotifier {
               'persistent_sessions': persistentSessions,
             }));
       }
+    } else if (corporate) {
+      _handleTerminalError({'message': 'yesdesk_terminal_start_failed'});
     } else {
       _writeToTerminal('Failed to open terminal: $message\r\n');
+    }
+  }
+
+  Future<void> _syncCorporateSize() async {
+    try {
+      await bind.sessionResizeTerminal(
+        sessionId: parent.sessionId,
+        terminalId: terminalId,
+        rows: terminal.viewHeight.clamp(1, 300).toInt(),
+        cols: terminal.viewWidth.clamp(1, 500).toInt(),
+      );
+    } catch (error) {
+      debugPrint('[TerminalModel] Could not update terminal size: $error');
     }
   }
 
@@ -333,6 +404,12 @@ class TerminalModel with ChangeNotifier {
 
     if (data != null) {
       try {
+        if (corporate) {
+          if (!_terminalOpened) return;
+          if (data is String) _decoder?.add(base64Decode(data));
+          if (data is List) _decoder?.add(List<int>.from(data));
+          return;
+        }
         String text = '';
         if (data is String) {
           // Try to decode as base64 first
@@ -409,13 +486,34 @@ class TerminalModel with ChangeNotifier {
 
   void _handleTerminalClosed(Map<String, dynamic> evt) {
     final int exitCode = evt['exit_code'] ?? 0;
-    _writeToTerminal('\r\nTerminal closed with exit code: $exitCode\r\n');
+    _openingTimeout?.cancel();
+    if (corporate) {
+      terminalStatus = translate('Disconnected');
+      _decoder?.close();
+      _decoder = null;
+    } else {
+      _writeToTerminal('\r\nTerminal closed with exit code: $exitCode\r\n');
+    }
     _terminalOpened = false;
     notifyListeners();
   }
 
   void _handleTerminalError(Map<String, dynamic> evt) {
     final String message = evt['message'] ?? 'Unknown error';
+    if (corporate) {
+      _openingTimeout?.cancel();
+      _terminalOpened = false;
+      terminalStatus = translate(switch (message) {
+        'yesdesk_terminal_denied' ||
+        'yesdesk_terminal_directory' ||
+        'yesdesk_terminal_windows' ||
+        'yesdesk_terminal_revoked' =>
+          message,
+        _ => 'yesdesk_terminal_start_failed',
+      });
+      notifyListeners();
+      return;
+    }
     _writeToTerminal('\r\nTerminal error: $message\r\n');
   }
 
@@ -423,6 +521,8 @@ class TerminalModel with ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _openingTimeout?.cancel();
+    _decoder = null;
     // Clear buffers to free memory
     _inputBuffer.clear();
     _pendingOutputChunks.clear();
@@ -430,4 +530,15 @@ class TerminalModel with ChangeNotifier {
     // Terminal cleanup is handled server-side when service closes
     super.dispose();
   }
+}
+
+class _TerminalOutput implements Sink<String> {
+  const _TerminalOutput(this.write);
+  final void Function(String) write;
+
+  @override
+  void add(String data) => write(data);
+
+  @override
+  void close() {}
 }

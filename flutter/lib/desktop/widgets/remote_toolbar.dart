@@ -28,6 +28,7 @@ import './popup_menu.dart';
 import './kb_layout_type_chooser.dart';
 import 'package:flutter_hbb/utils/scale.dart';
 import 'package:flutter_hbb/common/widgets/custom_scale_base.dart';
+import 'package:flutter_hbb/yesdesk/remote/corporate_terminal.dart';
 import 'package:flutter_hbb/yesdesk/remote/session_bar.dart';
 import 'package:flutter_hbb/yesdesk/remote/session_state.dart';
 import 'package:flutter_hbb/yesdesk/theme.dart';
@@ -633,6 +634,15 @@ class _YesDeskRemoteToolbarState extends State<YesDeskRemoteToolbar> {
               connectWithSessionToken(context, id, ffi, isFileTransfer: true);
             }
           },
+        ),
+      if (!isWeb && model.corporateConnection && peer.features.terminal)
+        SessionBarAction(
+          label: translate('yesdesk_terminal_windows_title'),
+          icon: Icons.terminal,
+          onPressed: () => showDialog<void>(
+            context: context,
+            builder: (_) => CorporateTerminal(ffi: ffi, translate: translate),
+          ),
         ),
       if (supportsViewMode && (model.keyboard || model.viewOnly))
         SessionBarAction(

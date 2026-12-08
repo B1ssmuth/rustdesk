@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
@@ -166,7 +167,12 @@ def install_routes(app, Db, Cred, windows_agent_device):
             raise HTTPException(404, "Device unavailable")
         if row["ready"] and managed_ad.device_lease(db, device_id, row["agent_hash"]):
             return {"status": "ready", "power": os.getenv("YESDESK_AGENT_POWER_ENABLED") == "1"}
-        return {"status": "offline" if row["seen_at"] or row["agent_version"] == "4.5.4" else "unsupported", "power": False}
+        version = re.fullmatch(r"([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})", row["agent_version"] or "")
+        supports_native = bool(version and tuple(map(int, version.groups())) >= (4, 5, 4))
+        status = ("uninstalled" if row["agent_hash"] is None else
+                  "offline" if row["seen_at"] or supports_native else
+                  "unsupported")
+        return {"status": status, "power": False}
 
     @app.post(PREFIX + "/jobs", status_code=201)
     def queue(device_id: UUID, payload: JobRequest, db: Db, cred: Cred):
@@ -185,6 +191,18 @@ def install_routes(app, Db, Cred, windows_agent_device):
         if not device or not managed_ad.device_lease(db, device_id, device["agent_hash"]):
             raise HTTPException(409, "Native agent unavailable")
         expire(db, device_id)
+        session_hash = local_session_hash(cred.credentials)
+        if payload.operation not in MUTATIONS:
+            existing = db.execute(
+                """SELECT id,state,result FROM native_windows_jobs
+                   WHERE device_id=%s AND agent_hash=%s AND session_hash=%s AND username=%s
+                     AND operation=%s AND arguments=%s AND state IN ('queued','running')
+                   ORDER BY expires_at LIMIT 1""",
+                (device_id, device["agent_hash"], session_hash, user["username"],
+                 payload.operation, Jsonb(payload.arguments)),
+            ).fetchone()
+            if existing:
+                return summary(existing)
         if db.execute(
             """SELECT count(*) AS pending FROM native_windows_jobs
                WHERE device_id=%s AND state IN ('queued','running','scheduled')""", (device_id,),
@@ -197,7 +215,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
                (id,device_id,agent_hash,username,operator_sid,session_hash,operation,arguments,state,expires_at)
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'queued',clock_timestamp()+interval '30 seconds')
                RETURNING *""",
-            (uuid4(), device_id, device["agent_hash"], user["username"], sid, local_session_hash(cred.credentials),
+            (uuid4(), device_id, device["agent_hash"], user["username"], sid, session_hash,
              payload.operation, Jsonb(payload.arguments)),
         ).fetchone()
         audit(db, row, "queued")

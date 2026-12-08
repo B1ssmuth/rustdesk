@@ -13,9 +13,11 @@ class WindowsEvents extends StatefulWidget {
     required this.admin,
     required this.text,
     required this.canReadSecurity,
+    this.active = true,
   });
 
   final WindowsAdmin admin;
+  final bool active;
   final bool canReadSecurity;
   final String Function(String, String) text;
 
@@ -35,8 +37,20 @@ class _WindowsEventsState extends State<WindowsEvents> {
   bool _busy = false;
   bool _loaded = false;
   String? _error;
+  DateTime? _lastUpdated;
+
+  bool get _active => mounted && widget.active;
 
   String t(String en, String ru) => widget.text(en, ru);
+
+  @override
+  void didUpdateWidget(covariant WindowsEvents oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.canReadSecurity && _channel == 'Security') {
+      _channel = 'System';
+      _clear();
+    }
+  }
 
   @override
   void dispose() {
@@ -46,17 +60,19 @@ class _WindowsEventsState extends State<WindowsEvents> {
   }
 
   Future<Map<String, dynamic>> _read(Map<String, dynamic> filters) =>
-      widget.admin.run('events_${_channel.toLowerCase()}',
-          'yesdesk-windows-events.ps1', filters);
+      widget.admin.read('events_${_channel.toLowerCase()}',
+          'yesdesk-windows-events.ps1', () => _active, filters);
 
   void _clear() {
     _rows.clear();
+    _lastUpdated = null;
     _more = false;
     _loaded = false;
     _error = null;
   }
 
   Future<void> _load({bool append = false}) async {
+    if (_busy || !_active) return;
     final id = int.tryParse(_eventId.text.trim());
     if (!append &&
         _eventId.text.trim().isNotEmpty &&
@@ -64,34 +80,38 @@ class _WindowsEventsState extends State<WindowsEvents> {
       setState(() => _error = t('Invalid Event ID.', 'Неверный Event ID.'));
       return;
     }
+    final dates = _dates;
+    final filters = append
+        ? _filters
+        : <String, dynamic>{
+            'source': _source.text.trim(),
+            'eventId': id,
+            'level': _level < 0 ? null : _level,
+            if (dates != null) ...{
+              'since': dates.start.toUtc().toIso8601String(),
+              'until':
+                  DateTime(dates.end.year, dates.end.month, dates.end.day + 1)
+                      .toUtc()
+                      .toIso8601String(),
+            },
+          };
     setState(() {
       _busy = true;
       _error = null;
-      if (!append) {
-        _clear();
-        final dates = _dates;
-        _filters = {
-          'source': _source.text.trim(),
-          'eventId': id,
-          'level': _level < 0 ? null : _level,
-          if (dates != null) ...{
-            'since': dates.start.toUtc().toIso8601String(),
-            'until':
-                DateTime(dates.end.year, dates.end.month, dates.end.day + 1)
-                    .toUtc()
-                    .toIso8601String(),
-          },
-        };
-      }
     });
+    final channel = _channel;
     try {
       final result = await _read({
-        ..._filters,
+        ...filters,
         if (append) 'before': _rows.last['record'],
       });
-      if (!mounted) return;
+      if (!mounted || channel != _channel) return;
+      final rows = _eventRows(result);
       setState(() {
-        _rows.addAll((result['rows'] as List).cast<Map>());
+        if (!append) _rows.clear();
+        _filters = filters;
+        _rows.addAll(rows);
+        _lastUpdated = DateTime.now();
         _more = result['more'] == true;
         _loaded = true;
       });
@@ -102,15 +122,22 @@ class _WindowsEventsState extends State<WindowsEvents> {
     }
   }
 
+  List<Map> _eventRows(Map<String, dynamic> result) => [
+        for (final row in windowsResultRows(result))
+          {...row, 'eventId': row['eventId'] ?? row['event_id']},
+      ];
+
   Future<void> _details(Map row) async {
+    if (_busy || !_active) return;
     setState(() {
       _busy = true;
       _error = null;
     });
+    final channel = _channel;
     try {
       final result = await _read({'record': row['record']});
-      if (!mounted) return;
-      final rows = (result['rows'] as List).cast<Map>();
+      if (!_active || channel != _channel) return;
+      final rows = _eventRows(result);
       final event = rows.singleOrNull;
       if (event == null ||
           ['time', 'source', 'eventId']
@@ -292,6 +319,8 @@ class _WindowsEventsState extends State<WindowsEvents> {
           ),
         ),
         if (_busy) const LinearProgressIndicator(),
+        if (_lastUpdated case final DateTime time)
+          Text(windowsUpdatedAt(time, t)),
         if (_error case final String error)
           Padding(
             padding: const EdgeInsets.all(8),

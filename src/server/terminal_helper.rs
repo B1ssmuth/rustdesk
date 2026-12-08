@@ -62,12 +62,18 @@ use windows::{
         },
         System::{
             Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
+                JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            },
             Pipes::{
-                ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+                ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
             },
             Threading::{
-                CreateEventW, CreateProcessAsUserW, WaitForSingleObject, CREATE_NO_WINDOW,
-                CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+                CreateEventW, CreateProcessAsUserW, ResumeThread, WaitForSingleObject, CREATE_NO_WINDOW,
+                CREATE_SUSPENDED,
+                CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
                 STARTUPINFOW,
             },
             IO::{GetOverlappedResult, OVERLAPPED},
@@ -141,12 +147,12 @@ pub const HELPER_GRACEFUL_EXIT_TIMEOUT_MS: u64 = 500;
 
 /// Information about a launched helper process.
 /// Contains both the process handle and PID for tracking and status checks.
-#[derive(Debug)]
 pub struct HelperProcessInfo {
     /// Process handle for termination and waiting
     pub handle: HANDLE,
     /// Process ID for logging and status display
     pub pid: u32,
+    pub job: Option<OwnedHandle>,
 }
 
 /// Wrapper for Windows HANDLE that implements Send.
@@ -179,6 +185,9 @@ unsafe impl Send for SendableHandle {}
 /// RAII wrapper for Windows HANDLE that automatically closes the handle on drop.
 /// This ensures proper resource cleanup even when errors occur or code paths diverge.
 pub struct OwnedHandle(HANDLE);
+
+// HANDLEs are transferable between threads and the wrapper owns the close.
+unsafe impl Send for OwnedHandle {}
 
 impl OwnedHandle {
     /// Create a new OwnedHandle from a raw HANDLE.
@@ -538,7 +547,7 @@ pub fn create_named_pipe_server(
         CreateNamedPipeW(
             PCWSTR::from_raw(wide_name.as_ptr()),
             access_mode,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1, // max instances
             PIPE_BUFFER_SIZE,
             PIPE_BUFFER_SIZE,
@@ -678,15 +687,35 @@ pub fn launch_terminal_helper_with_token(
     terminal_id: i32,
     rows: u16,
     cols: u16,
+    shell: &str,
 ) -> Result<HelperProcessInfo> {
+    if !matches!(shell, "" | "cmd" | "powershell") {
+        return Err(anyhow!("Invalid Windows shell"));
+    }
+    let job = if !shell.is_empty() {
+        let handle = OwnedHandle::new(unsafe { CreateJobObjectW(None, PCWSTR::null()) }?);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        unsafe {
+            SetInformationJobObject(
+                handle.as_raw(),
+                JobObjectExtendedLimitInformation,
+                &limits as *const _ as _,
+                std::mem::size_of_val(&limits) as u32,
+            )?;
+        }
+        Some(handle)
+    } else {
+        None
+    };
     let exe_path =
         std::env::current_exe().map_err(|e| anyhow!("Failed to get current exe path: {}", e))?;
 
     // Build command line arguments (without exe path to avoid escaping issues)
     // lpApplicationName will contain the exe path separately
     let cmd_args = format!(
-        "--terminal-helper {} {} {} {} {}",
-        input_pipe_name, output_pipe_name, rows, cols, terminal_id
+        "--terminal-helper {} {} {} {} {} {}",
+        input_pipe_name, output_pipe_name, rows, cols, terminal_id, shell
     );
 
     log::debug!("Launching terminal helper for terminal {}", terminal_id);
@@ -715,27 +744,26 @@ pub fn launch_terminal_helper_with_token(
         CreateEnvironmentBlock(
             &mut environment,
             Some(HANDLE(user_token.as_raw() as _)),
-            true,
+            job.is_none(),
         )
     }
     .is_ok();
-
-    // Use RAII guard to ensure cleanup even on error paths
     let _env_guard = if env_ok && !environment.is_null() {
         Some(EnvironmentBlockGuard { ptr: environment })
+    } else if job.is_some() {
+        return Err(anyhow!("Windows operator environment unavailable"));
     } else {
-        if !env_ok {
-            log::warn!("Failed to create environment block, using default");
-        }
+        log::warn!("Failed to create environment block, using default");
         None
     };
 
-    let creation_flags = CREATE_NO_WINDOW
-        | if env_ok {
-            CREATE_UNICODE_ENVIRONMENT
-        } else {
-            PROCESS_CREATION_FLAGS(0)
-        };
+    let mut creation_flags = CREATE_NO_WINDOW;
+    if env_ok {
+        creation_flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
+    if job.is_some() {
+        creation_flags |= CREATE_SUSPENDED;
+    }
 
     // Use lpApplicationName to pass exe path separately from command line
     // This avoids potential issues with special characters in the exe path
@@ -762,17 +790,21 @@ pub fn launch_terminal_helper_with_token(
         return Err(anyhow!("Failed to launch terminal helper: {}", e));
     }
 
-    // Close thread handle - we only need the process handle for tracking
-    // Ignore result: CloseHandle failure here is non-critical since process is already launched
-    unsafe {
-        let _ = CloseHandle(pi.hThread);
+    let process = HelperProcessGuard::new(pi.hProcess, pi.dwProcessId);
+    let thread = OwnedHandle::new(pi.hThread);
+    if let Some(job) = &job {
+        unsafe { AssignProcessToJobObject(job.as_raw(), process.as_raw()) }?;
+        if unsafe { ResumeThread(thread.as_raw()) } == u32::MAX {
+            return Err(anyhow!("Could not resume the Windows terminal helper"));
+        }
     }
 
     log::info!("Terminal helper launched with PID {}", pi.dwProcessId);
     // Return process info for tracking
     Ok(HelperProcessInfo {
-        handle: pi.hProcess,
+        handle: process.disarm(),
         pid: pi.dwProcessId,
+        job,
     })
 }
 
@@ -828,10 +860,31 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     let pty_system = portable_pty::native_pty_system();
     let pty_pair = pty_system.openpty(pty_size).context("Failed to open PTY")?;
 
-    let shell = get_default_shell();
-    log::debug!("Using shell: {}", shell);
-
-    let cmd = CommandBuilder::new(&shell);
+    let cmd = match args.get(5).map(String::as_str) {
+        None => CommandBuilder::new(get_default_shell()),
+        Some(shell @ ("cmd" | "powershell")) => {
+            use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+            let mut directory = [0u16; 260];
+            let length = unsafe {
+                winapi::um::sysinfoapi::GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32)
+            } as usize;
+            if length == 0 || length >= directory.len() {
+                return Err(anyhow!("Windows system directory unavailable"));
+            }
+            let directory = PathBuf::from(OsString::from_wide(&directory[..length]));
+            if shell == "cmd" {
+                let mut cmd = CommandBuilder::new(directory.join("cmd.exe"));
+                cmd.args(["/D", "/Q", "/K", "chcp 65001 >nul"]);
+                cmd
+            } else {
+                let mut cmd = CommandBuilder::new(directory.join(r"WindowsPowerShell\v1.0\powershell.exe"));
+                cmd.args(["-NoLogo", "-NoProfile", "-NoExit", "-Command",
+                    "[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)"]);
+                cmd
+            }
+        }
+        _ => return Err(anyhow!("Invalid Windows shell")),
+    };
     let mut child = pty_pair
         .slave
         .spawn_command(cmd)

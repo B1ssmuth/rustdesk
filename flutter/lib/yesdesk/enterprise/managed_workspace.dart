@@ -19,7 +19,6 @@ import 'software_workspace.dart';
 import 'windows_events.dart';
 import 'windows_processes.dart';
 import 'windows_services.dart';
-import 'windows_terminal.dart';
 
 typedef WorkspaceApi = Future<dynamic> Function(String path,
     {Map<String, String>? query, String method, Map<String, dynamic>? body});
@@ -93,8 +92,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   bool _showCardTab = false;
   String? _notice;
   bool _treeVisible = true;
-  String _windowsMode = 'native';
-  bool get _winrmHttps => _windowsMode == 'https';
   bool _launching = false;
   bool _legacyWorkspace = false;
   int? _softwareTab;
@@ -381,31 +378,16 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     final id = row['yesdesk_id'] as String?;
     final deviceId = row['device_id'];
     final adId = row['ad_id'];
-    final host = row['dns_name'] as String?;
-    final windows = Platform.isWindows && adId is String
+    final windows = adId is String
         ? WindowsAdmin(adId, request,
-            deviceId: deviceId as String?,
-            native: _windowsMode == 'native',
-            credentialHost: _winrmHttps ? host : null,
-            promptCredential: _winrmHttps
-                ? () => showDialog<WindowsCredential>(
-                    context: context,
-                    builder: (_) => WindowsCredentialDialog(
-                        host: host ?? '',
-                        login: _session.profile?['login'] as String? ?? '',
-                        text: t))
-                : null)
+            deviceId: deviceId as String?, native: true)
         : null;
     final audit = _session.canReadAudit;
-    final terminal =
-        windows != null && _session.hasPermission('windows_terminal');
+    final windowsIndex = audit ? 5 : 4;
     final security = _session.hasPermission('windows_security');
     return DefaultTabController(
-        key: ValueKey((_rowKey(row), audit, terminal)),
-        length: 4 +
-            (audit ? 1 : 0) +
-            (windows == null ? 0 : 3) +
-            (terminal ? 1 : 0),
+        key: ValueKey((_rowKey(row), audit, windows != null)),
+        length: windowsIndex + (windows == null ? 0 : 3),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -431,23 +413,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                       ),
                     ]),
             ),
-            if (windows != null)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: DropdownButton<String>(
-                  value: _windowsMode,
-                  onChanged: (value) => setState(() => _windowsMode = value!),
-                  items: [
-                    DropdownMenuItem(
-                        value: 'native',
-                        child: Text(t('YES Desk Agent', 'Агент YES Desk'))),
-                    const DropdownMenuItem(
-                        value: 'kerberos', child: Text('WinRM Kerberos')),
-                    const DropdownMenuItem(
-                        value: 'https', child: Text('WinRM HTTPS')),
-                  ],
-                ),
-              ),
             TabBar(isScrollable: true, tabs: [
               Tab(text: t('Overview', 'Обзор')),
               Tab(text: t('Usage history', 'История использования')),
@@ -458,7 +423,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                 Tab(text: t('Windows events', 'Журналы Windows')),
               if (windows != null) Tab(text: t('Processes', 'Процессы')),
               if (windows != null) Tab(text: t('Services', 'Службы')),
-              if (terminal) Tab(text: t('Terminal', 'Терминал')),
             ]),
             Expanded(
                 child: TabBarView(children: [
@@ -491,10 +455,12 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                 _detail(t('Last seen', 'Последняя связь'), lastSeen),
                 if (windows != null && windows.native)
                   WindowsPower(
-                      key: ValueKey(deviceId), admin: windows, text: t),
+                      key: ValueKey((_rowKey(row), 'agent-power')),
+                      admin: windows,
+                      text: t),
                 if (row['agent_registered'] == true)
                   TextFormField(
-                      key: ValueKey(row['device_id']),
+                      key: ValueKey((_rowKey(row), 'device-group')),
                       initialValue: row['group_name'] as String,
                       maxLength: 80,
                       onFieldSubmitted: (value) =>
@@ -564,21 +530,32 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               else if (audit)
                 Center(
                     child: Text(t('No device audit', 'Нет аудита устройства'))),
-              if (windows != null)
-                WindowsEvents(
-                    key: ValueKey((security, _windowsMode)),
-                    admin: windows,
-                    text: t,
-                    canReadSecurity: security),
-              if (windows != null)
-                WindowsProcesses(
-                    key: ValueKey(_windowsMode), admin: windows, text: t),
-              if (windows != null)
-                WindowsServices(
-                    key: ValueKey(_windowsMode), admin: windows, text: t),
-              if (windows != null && terminal)
-                WindowsTerminal(
-                    admin: windows, labels: SshStrings(widget.language)),
+              if (windows != null) ...[
+                WindowsReadTab(
+                  key: ValueKey((_rowKey(row), 'events')),
+                  index: windowsIndex,
+                  visible: widget.visible,
+                  builder: (active) => WindowsEvents(
+                      admin: windows,
+                      text: t,
+                      canReadSecurity: security,
+                      active: active),
+                ),
+                WindowsReadTab(
+                  key: ValueKey((_rowKey(row), 'processes')),
+                  index: windowsIndex + 1,
+                  visible: widget.visible,
+                  builder: (active) =>
+                      WindowsProcesses(admin: windows, text: t, active: active),
+                ),
+                WindowsReadTab(
+                  key: ValueKey((_rowKey(row), 'services')),
+                  index: windowsIndex + 2,
+                  visible: widget.visible,
+                  builder: (active) =>
+                      WindowsServices(admin: windows, text: t, active: active),
+                ),
+              ],
             ])),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),

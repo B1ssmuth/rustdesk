@@ -321,6 +321,7 @@ class ManagedAccessTests(unittest.TestCase):
         self.assertEqual(queue("power_shutdown", confirmed=True).status_code, 403)
 
         job = enqueue()
+        self.assertEqual(enqueue(), job, "queued reads share the same job")
         wrong_endpoint = f"/v2/devices/{uuid4()}/native-windows/jobs/{job}"
         self.assertEqual(cli.get(wrong_endpoint, headers=auth).status_code, 404)
         bundle = poll()
@@ -331,6 +332,7 @@ class ManagedAccessTests(unittest.TestCase):
         self.assertEqual((task["id"], task["device_id"], task["operator_sid"], task["nonce"]),
                          (job, device_id, OPERATOR_SID, nonce))
         self.assertEqual(task["operation"], "process_list")
+        self.assertEqual(enqueue(), job, "running reads share the same job")
         self.assertIsNone(poll())
         self.assertEqual(cli.delete(route + "/jobs/" + job, headers=auth).status_code, 409)
         report = agent_route + "/jobs/" + job + "/result"
@@ -348,6 +350,17 @@ class ManagedAccessTests(unittest.TestCase):
             db.execute("UPDATE native_windows_jobs SET expires_at=now()-interval '1 second' WHERE id=%s", (job,))
         self.assertIsNone(poll())
         self.assertEqual(cli.get(route + "/jobs/" + job, headers=auth).json()["state"], "expired")
+
+        with patch.dict(os.environ, {"YESDESK_WINDOWS_SERVICE_NAMES": "Example"}):
+            service_job = enqueue("service_list")
+            self.assertIsNotNone(poll())
+            service = dict(name="Example", display="Example service", description="Fixture",
+                           status="Running", mode="Automatic")
+            self.assertEqual(cli.post(agent_route + f"/jobs/{service_job}/result", headers=agent, json={
+                "nonce": nonce, "outcome": "completed", "data": {"rows": [service], "truncated": False},
+            }).status_code, 200)
+            result = cli.get(route + f"/jobs/{service_job}", headers=auth).json()["result"]
+            self.assertEqual(result, {"rows": [service], "truncated": False, "allowed": ["example"]})
 
         with patch.dict(os.environ, {"YESDESK_AGENT_POWER_ENABLED": "1"}):
             power = enqueue("power_restart", confirmed=True)
@@ -370,6 +383,14 @@ class ManagedAccessTests(unittest.TestCase):
             observed = cli.get(route + "/jobs/" + power, headers=auth).json()
             self.assertEqual(observed["state"], "completed")
             self.assertTrue(observed["result"]["restart_observed"])
+
+        distinct = [enqueue("events_system", arguments={"eventId": event_id})
+                    for event_id in range(8)]
+        self.assertEqual(len(set(distinct)), 8)
+        self.assertEqual(queue().status_code, 429)
+        self.assertEqual(enqueue("events_system", arguments={"eventId": 0}), distinct[0])
+        for item in distinct:
+            self.assertEqual(cli.delete(route + "/jobs/" + item, headers=auth).json()["state"], "cancelled")
 
         job = enqueue()
         permission = member.return_value
@@ -616,6 +637,24 @@ class ManagedAccessTests(unittest.TestCase):
             redeem = proof("redeem", nonce, token)
             self.assertEqual(cli.post(grants + "/redeem", json=redeem).status_code, 204)
             self.assertEqual(cli.post(grants + "/redeem", json=redeem).status_code, 403)
+
+            def terminal(purpose, nonce=nonce, token=token, **kwargs):
+                return cli.post(grants + "/" + purpose, json=proof(purpose, nonce, token, **kwargs))
+
+            self.assertEqual(terminal("terminal-open").status_code, 403)
+            member.return_value.add("windows_terminal")
+            try:
+                self.assertEqual(terminal("terminal-open").json(), {"sid": OPERATOR_SID, "login": "fixture@mcm.ru"})
+                self.assertEqual(terminal("terminal-status").status_code, 204)
+                self.assertEqual(terminal("terminal-started").status_code, 204)
+                self.assertEqual(terminal("terminal-closed").status_code, 204)
+                self.assertEqual(terminal("terminal-open", switched_nonce, switched_token).status_code, 403)
+                self.assertEqual(terminal("terminal-open", switched_nonce, switched_token,
+                                          windows_session=session).status_code, 200)
+            finally:
+                member.return_value.discard("windows_terminal")
+            self.assertEqual(terminal("terminal-status").status_code, 403)
+            self.assertEqual(terminal("status").status_code, 204)
 
             unused_nonce, unused_token, unused_claims = issue_grant()
             with psycopg.connect(database_url()) as db:

@@ -344,5 +344,12 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("password-hidden-tip", "Permanent password is set (hidden)."),
         ("preset-password-in-use-tip", "Preset password is currently in use."),
         ("yesdesk_password_approval_required", "The approval mode requires a password."),
+        ("yesdesk_terminal_windows_title", "Windows terminal"),
+        ("yesdesk_terminal_windows_explanation", "The remote PC must verify your Windows identity and permissions. Enter the password for the same domain account you used to sign in to YES Desk."),
+        ("yesdesk_terminal_denied", "Terminal access denied. Check the windows_terminal permission and the remote PC policy."),
+        ("yesdesk_terminal_directory", "Management could not verify access. Check connectivity to Management and AD."),
+        ("yesdesk_terminal_windows", "Windows could not verify your account SID and local administrator rights. Check the domain account and password."),
+        ("yesdesk_terminal_revoked", "The terminal has closed because authorization could not be verified."),
+        ("yesdesk_terminal_start_failed", "Windows terminal could not start."),
     ].iter().cloned().collect();
 }

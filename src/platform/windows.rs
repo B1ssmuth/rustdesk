@@ -2948,6 +2948,76 @@ pub fn get_logon_user_token(user: &str, pwd: &str) -> ResultType<HANDLE> {
     }
 }
 
+pub struct CorporateTerminalToken(usize);
+
+impl CorporateTerminalToken {
+    pub fn into_raw(mut self) -> usize {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for CorporateTerminalToken {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { CloseHandle(self.0 as HANDLE) };
+        }
+    }
+}
+
+/// Obtain a primary token for the AD operator, with the permissions Windows granted.
+pub fn corporate_terminal_token(user: &str, password: &str, sid: &str) -> ResultType<CorporateTerminalToken> {
+    let Some((name, domain)) = user.split_once('@') else {
+        bail!("A qualified Windows login is required");
+    };
+    if name.is_empty() || domain.is_empty() || domain.contains('@') ||
+        user.len() > 256 || password.is_empty() || password.len() > 1024 ||
+        user.contains(['\0', '\\']) || password.contains('\0') {
+        bail!("Invalid Windows credentials");
+    }
+
+    let name = wide_string(user);
+    let mut parts = sid.strip_prefix("S-1-5-21-")
+        .ok_or_else(|| anyhow!("An AD user SID is required"))?.split('-');
+    let mut expected = vec![1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0];
+    for _ in 0..4 {
+        let part = parts.next().ok_or_else(|| anyhow!("Invalid AD SID"))?.parse::<u32>()?;
+        expected.extend_from_slice(&part.to_le_bytes());
+    }
+    if parts.next().is_some() {
+        bail!("Invalid AD SID");
+    }
+
+    let mut secret = wide_string(password);
+    let mut token: HANDLE = null_mut();
+    let result = unsafe {
+        LogonUserW(
+            name.as_ptr(),
+            std::ptr::null(),
+            secret.as_ptr(),
+            LOGON32_LOGON_INTERACTIVE,
+            LOGON32_PROVIDER_DEFAULT,
+            &mut token,
+        )
+    };
+    for unit in &mut secret {
+        unsafe { std::ptr::write_volatile(unit, 0) };
+    }
+    if result == FALSE || token.is_null() {
+        bail!("Windows sign-in failed");
+    }
+
+    let handle = token as usize;
+    let verified = crate::server::terminal_helper::get_user_sid_from_token(
+        crate::terminal_service::UserToken::new(handle),
+    ).is_ok_and(|actual| actual == expected)
+        && is_user_token_admin(token).unwrap_or(false);
+    if !verified {
+        unsafe { CloseHandle(token) };
+        bail!("Windows SID or administrator rights did not match");
+    }
+    Ok(CorporateTerminalToken(handle))
+}
+
 // Ensure the token returned is a primary token.
 // If the provided token is an impersonation token, it duplicates it to a primary token.
 // If the provided token is already a primary token, it returns it as is.

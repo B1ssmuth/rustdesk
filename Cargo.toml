@@ -1,6 +1,6 @@
 [package]
 name = "rustdesk"
-version = "4.5.4"
+version = "4.5.5"
 authors = ["yesdesk <i.bogdanov@yesapart.com>"]
 edition = "2021"
 build= "build.rs"
@@ -131,6 +131,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Threading",

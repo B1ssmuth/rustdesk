@@ -240,7 +240,8 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         action = f"session_grant_{purpose}"
         # JWT exp is the redemption deadline. Status requires a consumed grant,
         # a fresh endpoint proof, and a still-authorized session below.
-        active = purpose == "status"
+        terminal = purpose in ("terminal-open", "terminal-status", "terminal-started", "terminal-closed")
+        active = purpose == "status" or terminal
         if proof.mode == "unattended" and not unattended:
             deny(db, "unverified", action, device_id, "unattended_disabled")
         context = claims_context(device_id, proof)
@@ -261,11 +262,16 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         if (claims.get("windows_session") != proof.windows_session or
                 any(claims[field] != expected for field, expected in context.items())):
             deny(db, claims["sub"], action, grant_id, "context_mismatch")
+        if terminal and (proof.mode != "unattended" or claims.get("managed") is not True):
+            deny(db, claims["sub"], action, grant_id, "mode_denied")
         if pilot_device is not None and device_id != pilot_device:
             deny(db, claims["sub"], action, grant_id, "outside_pilot")
         # Verify the bound endpoint before triggering a directory lookup.
         digest = token_hash(proof.grant)
         verified_ad = False
+        permissions = ()
+        if terminal and managed_ad.rollout() == "off":
+            deny(db, claims["sub"], action, grant_id, "managed_grant_required")
         managed_unattended = proof.mode == "unattended" and managed_ad.rollout() != "off"
         anchor = db.execute(
             """SELECT i.sid FROM corporate_session_grants g
@@ -294,6 +300,8 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
             verified_ad = "workstations" in permissions
             if not verified_ad:
                 deny(db, claims["sub"], action, grant_id, "entitlement_revoked")
+            if terminal and "windows_terminal" not in permissions:
+                deny(db, claims["sub"], action, grant_id, "terminal_entitlement_revoked")
         db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
         row = db.execute("SELECT * FROM corporate_session_grants WHERE id=%s FOR UPDATE", (grant_id,)).fetchone()
         if (not row or row["certificate_fingerprint"] is not None or row["revoked_at"] or
@@ -309,20 +317,24 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
                                      public_key=bytes(enrolled["public_key"]))
         if not rights or (proof.mode == "unattended" and claims.get("yesdesk_id") != rights["yesdesk_id"]):
             deny(db, claims["sub"], action, grant_id, "entitlement_revoked")
-        return claims, grant_id
+        return claims, grant_id, permissions
 
     @app.post("/v2/devices/{device_id}/session-grants/identity")
     def identity(device_id: UUID, proof: Redemption, db: Db):
-        claims, _ = validate(device_id, proof, db, "identity")
-        return db.execute(
+        claims, _, permissions = validate(device_id, proof, db, "identity")
+        identity = db.execute(
             """SELECT COALESCE(i.login,a.username) AS login,a.display_name
                FROM local_accounts a LEFT JOIN local_ad_identities i USING(username)
                WHERE a.username=%s""", (claims["sub"],),
         ).fetchone()
 
+        if identity and claims.get("managed") is True and "windows_terminal" in permissions:
+            identity["windows_terminal"] = True
+        return identity
+
     @app.post("/v2/devices/{device_id}/session-grants/redeem", status_code=204, response_class=Response)
     def redeem(device_id: UUID, proof: Redemption, db: Db):
-        claims, grant_id = validate(device_id, proof, db, "redeem")
+        claims, grant_id, _ = validate(device_id, proof, db, "redeem")
         action = "session_grant_redeem"
         consumed = db.execute(
             """UPDATE corporate_session_grants SET consumed_at=clock_timestamp()
@@ -342,6 +354,37 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         if proof.mode != "unattended":
             deny(db, "unverified", "session_grant_status", device_id, "mode_denied")
         validate(device_id, proof, db, "status")
+        return Response(status_code=204)
+
+    @app.post("/v2/devices/{device_id}/session-grants/terminal-open")
+    def terminal_open(device_id: UUID, proof: Redemption, db: Db):
+        claims, grant_id, _ = validate(device_id, proof, db, "terminal-open")
+        operator = db.execute(
+            "SELECT sid,login FROM local_ad_identities WHERE username=%s", (claims["sub"],)
+        ).fetchone()
+        if not operator or not operator["login"]:
+            deny(db, claims["sub"], "session_grant_terminal-open", grant_id, "entitlement_revoked")
+        write_audit(db, claims["sub"], "session_grant_terminal-open", grant_id, "authorized")
+        db.commit()
+        return {"sid": operator["sid"], "login": f"{operator['login']}@{managed_ad.DOMAIN}"}
+
+    @app.post("/v2/devices/{device_id}/session-grants/terminal-status", status_code=204, response_class=Response)
+    def terminal_status(device_id: UUID, proof: Redemption, db: Db):
+        validate(device_id, proof, db, "terminal-status")
+        return Response(status_code=204)
+
+    @app.post("/v2/devices/{device_id}/session-grants/terminal-started", status_code=204, response_class=Response)
+    def terminal_started(device_id: UUID, proof: Redemption, db: Db):
+        claims, grant_id, _ = validate(device_id, proof, db, "terminal-started")
+        write_audit(db, claims["sub"], "session_grant_terminal-started", grant_id, "started")
+        db.commit()
+        return Response(status_code=204)
+
+    @app.post("/v2/devices/{device_id}/session-grants/terminal-closed", status_code=204, response_class=Response)
+    def terminal_closed(device_id: UUID, proof: Redemption, db: Db):
+        claims, grant_id, _ = validate(device_id, proof, db, "terminal-closed")
+        write_audit(db, claims["sub"], "session_grant_terminal-closed", grant_id, "closed")
+        db.commit()
         return Response(status_code=204)
 
     @app.delete("/v2/session-grants/{grant_id}", status_code=204, response_class=Response)

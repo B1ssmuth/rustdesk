@@ -784,13 +784,23 @@ impl<T: InvokeUiSession> Session<T> {
 
     // Terminal methods
     pub fn open_terminal(&self, terminal_id: i32, rows: u32, cols: u32) {
+        self.send_open_terminal(OpenTerminal {terminal_id, rows, cols, ..Default::default()});
+    }
+
+    pub fn open_corporate_terminal(&self, terminal_id: i32, rows: u32, cols: u32,
+        shell: String, password: String) {
+        if self.lc.read().unwrap().corporate.is_some() {
+            self.send_open_terminal(OpenTerminal {
+                terminal_id, rows, cols, windows_shell: shell,
+                windows_password: password,
+                ..Default::default()
+            });
+        }
+    }
+
+    fn send_open_terminal(&self, open: OpenTerminal) {
         let mut action = TerminalAction::new();
-        action.set_open(OpenTerminal {
-            terminal_id,
-            rows,
-            cols,
-            ..Default::default()
-        });
+        action.set_open(open);
         let mut msg_out = Message::new();
         msg_out.set_terminal_action(action);
         self.send(Data::Message(msg_out));

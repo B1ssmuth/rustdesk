@@ -4,9 +4,11 @@ import 'windows_admin.dart';
 import 'management_table.dart';
 
 class WindowsServices extends StatefulWidget {
-  const WindowsServices({super.key, required this.admin, required this.text});
+  const WindowsServices(
+      {super.key, required this.admin, required this.text, this.active = true});
 
   final WindowsAdmin admin;
+  final bool active;
   final String Function(String, String) text;
 
   @override
@@ -19,8 +21,13 @@ class _WindowsServicesState extends State<WindowsServices> {
   Set<String> _allowed = {};
   String _query = '';
   String? _state;
+  String _sort = 'display';
+  bool _ascending = true;
   bool _truncated = false;
   String? _error;
+  DateTime? _lastUpdated;
+
+  bool get _active => mounted && widget.active;
   bool _busy = false;
 
   String t(String en, String ru) => widget.text(en, ru);
@@ -28,11 +35,26 @@ class _WindowsServicesState extends State<WindowsServices> {
   @override
   void initState() {
     super.initState();
-    _run('service_list');
+    _activate();
+  }
+
+  @override
+  void didUpdateWidget(covariant WindowsServices oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active != widget.active) _activate();
+  }
+
+  void _activate() {
+    if (!widget.active) return;
+    if (_lastUpdated == null && _error == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_active) _run('service_list');
+      });
+    }
   }
 
   Future<void> _run(String operation, [Map<String, dynamic>? args]) async {
-    if (_busy) return;
+    if (_busy || !_active) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -50,18 +72,17 @@ class _WindowsServicesState extends State<WindowsServices> {
               'Служба изменена. Не удалось записать результат в аудит.'));
         }
       }
-      if (!mounted || (args != null && widget.admin.promptCredential != null))
+      if (!_active || (args != null && widget.admin.promptCredential != null))
         return;
-      final response = await widget.admin.run('service_list', _asset);
+      final response =
+          await widget.admin.read('service_list', _asset, () => _active);
       if (!mounted) return;
       setState(() {
-        _rows = (response['rows'] as List).cast<Map>()
-          ..sort((a, b) => a['display']
-              .toString()
-              .toLowerCase()
-              .compareTo(b['display'].toString().toLowerCase()));
+        _rows = windowsResultRows(response);
         _truncated = response['truncated'] == true;
-        _allowed = (response['allowed'] as List).cast<String>().toSet();
+        final allowed = response['allowed'];
+        _allowed = allowed is List ? allowed.whereType<String>().toSet() : {};
+        _lastUpdated = DateTime.now();
         if (!_rows.any((row) => row['status'] == _state)) _state = null;
       });
     } catch (error) {
@@ -98,7 +119,7 @@ class _WindowsServicesState extends State<WindowsServices> {
         ],
       ),
     );
-    if (!mounted || confirmed != true) return;
+    if (!_active || confirmed != true) return;
     final mode = ['Automatic', 'Manual', 'Disabled'].contains(action);
     await _run(mode ? 'service_mode' : 'service_$action', {
       'service': row['name'],
@@ -123,7 +144,12 @@ class _WindowsServicesState extends State<WindowsServices> {
             '${row['name']} ${row['display']} ${row['description']}'
                 .toLowerCase()
                 .contains(_query))
-        .toList();
+        .toList()
+      ..sort((left, right) {
+        final a = (left[_sort]?.toString() ?? '').toLowerCase();
+        final b = (right[_sort]?.toString() ?? '').toLowerCase();
+        return _ascending ? a.compareTo(b) : b.compareTo(a);
+      });
     final actions = _actions;
     return Column(children: [
       Padding(
@@ -155,6 +181,26 @@ class _WindowsServicesState extends State<WindowsServices> {
                 ],
                 onChanged: (value) => setState(() => _state = value),
               ),
+              DropdownButton<String>(
+                value: _sort,
+                items: [
+                  DropdownMenuItem(
+                      value: 'display', child: Text(t('Name', 'Название'))),
+                  DropdownMenuItem(
+                      value: 'name', child: Text(t('Service', 'Служба'))),
+                  DropdownMenuItem(
+                      value: 'status', child: Text(t('State', 'Состояние'))),
+                  DropdownMenuItem(
+                      value: 'mode', child: Text(t('Startup', 'Тип запуска'))),
+                ],
+                onChanged: (value) => setState(() => _sort = value!),
+              ),
+              IconButton(
+                tooltip: t('Reverse sort', 'Обратная сортировка'),
+                onPressed: () => setState(() => _ascending = !_ascending),
+                icon: Icon(
+                    _ascending ? Icons.arrow_upward : Icons.arrow_downward),
+              ),
               IconButton(
                 onPressed: _busy ? null : () => _run('service_list'),
                 tooltip: t('Refresh', 'Обновить'),
@@ -163,6 +209,8 @@ class _WindowsServicesState extends State<WindowsServices> {
             ]),
       ),
       if (_busy) const LinearProgressIndicator(),
+      if (_lastUpdated case final DateTime time)
+        Text(windowsUpdatedAt(time, t)),
       if (_truncated) Text(t('Partial service list', 'Показана часть служб')),
       if (_error case final String error)
         Padding(

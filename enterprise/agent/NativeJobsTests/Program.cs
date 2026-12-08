@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -48,3 +49,11 @@ Denied(() => NativeOperations.Execute(Decode(Issue(operation: "process_stop",
 Denied(() => NativeOperations.Execute(Decode(Issue(operation: "service_stop",
     arguments: JsonSerializer.SerializeToElement(new { service = "invalid' name" })))));
 Console.WriteLine("12 native agent protocol and operation-boundary checks passed.");
+
+
+if (NativeOperations.ProcessField<uint?>(() => throw new Win32Exception(5)) != null ||
+    NativeOperations.ProcessField<string>(() => throw new InvalidOperationException()) != null ||
+    NativeOperations.ProcessField<ulong?>(() => throw new FormatException()) != null ||
+    NativeOperations.ProcessField<uint?>(() => 42) != 42)
+    throw new Exception("Inaccessible fields must not affect other process data");
+Console.WriteLine("Partial process fields passed.");

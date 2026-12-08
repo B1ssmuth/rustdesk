@@ -36,6 +36,16 @@ const _actions = {
   ),
   'session_grant_redeem': ('Grant redemption', 'Применение допуска'),
   'session_grant_status': ('Grant validation', 'Проверка допуска'),
+  'session_grant_terminal-open': (
+    'Terminal authorization',
+    'Допуск к терминалу'
+  ),
+  'session_grant_terminal-status': (
+    'Terminal authorization check',
+    'Проверка допуска к терминалу'
+  ),
+  'session_grant_terminal-started': ('Terminal launch', 'Запуск терминала'),
+  'session_grant_terminal-closed': ('Terminal closed', 'Завершение терминала'),
   'session_grant_revoke': ('Grant revocation', 'Отзыв допуска'),
   'connection_consent': ('Attended connection', 'Подключение с подтверждением'),
   'connection_unattended': (
@@ -100,7 +110,13 @@ const _outcomes = {
   'completed': ('Completed', 'Выполнено'),
   'unconfirmed': ('Unconfirmed', 'Результат не подтверждён'),
   'confirmed': ('Confirmed', 'Подтверждено'),
+  'terminal_entitlement_revoked': (
+    'Terminal access revoked',
+    'Полномочия терминала отозваны'
+  ),
+  'mode_denied': ('Connection mode denied', 'Режим подключения не разрешён'),
   'started': ('Started', 'Начато'),
+  'closed': ('Closed', 'Завершено'),
   'issued': ('Issued', 'Выдан'),
   'consumed': ('Redeemed', 'Применён'),
   'revoked': ('Revoked', 'Отозван'),

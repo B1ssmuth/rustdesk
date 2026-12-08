@@ -68,10 +68,11 @@ class _WindowsPowerState extends State<WindowsPower> {
           }
           final info = state.data;
           final label = switch (info?['status']) {
-            'ready' => t('Agent ready', 'Агент готов'),
+            'ready' => t('Agent online', 'Агент на связи'),
             'offline' => t('Agent offline', 'Агент не в сети'),
-            'unsupported' => t('Native agent unavailable',
-                'Управление через агент недоступно'),
+            'unsupported' =>
+              t('Agent update required', 'Требуется обновление агента'),
+            'uninstalled' => t('Agent not installed', 'Агент не установлен'),
             _ => t('Could not check the agent', 'Не удалось проверить агента'),
           };
           return Column(

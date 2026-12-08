@@ -40,12 +40,34 @@ void main() {
     ]);
   });
 
+  test('a hidden read stops polling an already issued native job', () async {
+    var visible = true;
+    final methods = <String>[];
+    final admin = WindowsAdmin(
+      'directory-row',
+      (path, {query, String method = 'GET', body}) async {
+        methods.add(method);
+        if (method == 'POST') return {'id': 'job'};
+        visible = false;
+        return {'state': 'running'};
+      },
+      deviceId: 'target',
+      native: true,
+    );
+    await expectLater(
+      admin.read('service_list', 'unused', () => visible),
+      throwsA(isA<WindowsAdminFailure>()
+          .having((failure) => failure.code, 'code', 'cancelled')),
+    );
+    expect(methods, ['POST', 'GET']);
+  });
+
   test('missing agent never falls back to WinRM', () async {
     final admin = WindowsAdmin('directory-row', (_,
         {query, String method = 'GET', body}) {
       fail('A computer without a native agent must not dispatch.');
     }, native: true);
-    expect(await admin.agentStatus(), {'status': 'unsupported'});
+    expect(await admin.agentStatus(), {'status': 'uninstalled'});
     await expectLater(admin.run('process_list', 'unused'),
         throwsA(isA<WindowsAdminFailure>()));
   });

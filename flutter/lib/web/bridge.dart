@@ -1955,6 +1955,18 @@ class RustdeskImpl {
         ]));
   }
 
+  Future<void> sessionOpenCorporateTerminal({
+    required UuidValue sessionId,
+    required int terminalId,
+    required int rows,
+    required int cols,
+    required String shell,
+    required String password,
+    dynamic hint,
+  }) async {
+    throw UnsupportedError('Corporate Windows terminals require the native client');
+  }
+
   Future<void> sessionSendTerminalInput(
       {required UuidValue sessionId,
       required int terminalId,

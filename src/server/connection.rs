@@ -233,6 +233,8 @@ pub struct Connection {
     corporate_attempt: Option<super::corporate_grant::Attempt>,
     corporate_grant_id: Option<String>,
     corporate_active: Option<Arc<corporate_grant::ActiveGrant>>,
+    #[cfg(windows)]
+    corporate_terminals: HashSet<i32>,
     corporate_tools: bool,
     #[cfg(windows)]
     corporate_desktop_switch: Option<Instant>,
@@ -435,6 +437,8 @@ impl Connection {
             corporate_active: None,
             corporate_tools: false,
             #[cfg(windows)]
+            corporate_terminals: HashSet::new(),
+            #[cfg(windows)]
             corporate_desktop_switch: None,
             #[cfg(windows)]
             corporate_input: Arc::default(),
@@ -611,6 +615,7 @@ impl Connection {
         }
 
         let mut corporate_status: Option<tokio::task::JoinHandle<Result<(), CorporateDenial>>> = None;
+        let mut terminal_status: Option<tokio::task::JoinHandle<Result<(), CorporateDenial>>> = None;
         loop {
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
@@ -920,6 +925,23 @@ impl Connection {
                     #[allow(unused_mut)]
                     let mut msg = value;
 
+                    if conn.corporate_grant_id.is_some()
+                        && conn.terminal_generic_service.is_none()
+                        && matches!(&msg.union, Some(message::Union::TerminalResponse(_)))
+                    {
+                        continue;
+                    }
+                    #[cfg(windows)]
+                    if let Some(message::Union::TerminalResponse(response)) = &msg.union {
+                        if let Some(terminal_response::Union::Closed(closed)) = &response.union {
+                            if conn.corporate_terminals.remove(&closed.terminal_id) {
+                                conn.audit_corporate_terminal_close();
+                                if conn.corporate_terminals.is_empty() {
+                                    conn.close_corporate_terminal();
+                                }
+                            }
+                        }
+                    }
                     if latency > 1000 {
                         match &msg.union {
                             Some(message::Union::AudioFrame(_)) => {
@@ -996,6 +1018,19 @@ impl Connection {
                         break;
                     }
                 },
+                _terminal_check = async {
+                    match terminal_status.as_mut() {
+                        Some(task) => task.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    terminal_status = None;
+                    #[cfg(windows)]
+                    if !matches!(_terminal_check, Ok(Ok(()))) {
+                        conn.close_corporate_terminal();
+                        conn.send_corporate_terminal_error(0, "yesdesk_terminal_revoked").await;
+                    }
+                },
                 _ = second_timer.tick() => {
                     if corporate_status.is_none() {
                         if let (Some(grant), Some(transport)) =
@@ -1007,6 +1042,25 @@ impl Connection {
                                     .unwrap_or(Err(CorporateDenial::EndpointRedemptionUnavailable))
                             }));
                         }
+                    }
+                    #[cfg(windows)]
+                    if terminal_status.is_none() && !conn.corporate_terminals.is_empty()
+                        && conn.corporate_terminal_supported()
+                    {
+                        if let (Some(grant), Some(transport)) =
+                            (conn.corporate_active.clone(), conn.corporate_channel_binding.clone())
+                        {
+                            terminal_status = Some(tokio::spawn(async move {
+                                timeout(2_000, grant.check(&transport, "terminal-status"))
+                                    .await
+                                    .unwrap_or(Err(CorporateDenial::EndpointRedemptionUnavailable))
+                            }));
+                        }
+                    } else if conn.corporate_grant_id.is_some() && conn.terminal_generic_service.is_some()
+                        && !conn.corporate_terminal_supported()
+                    {
+                        conn.close_corporate_terminal();
+                        conn.send_corporate_terminal_error(0, "yesdesk_terminal_revoked").await;
                     }
                     #[cfg(windows)]
                     if conn.corporate_active.is_some()
@@ -1070,6 +1124,9 @@ impl Connection {
         }
 
         if let Some(task) = corporate_status {
+            task.abort();
+        }
+        if let Some(task) = terminal_status {
             task.abort();
         }
         if conn.corporate_grant_id.is_some() && !conn.closed {
@@ -1765,7 +1822,12 @@ impl Connection {
         pi.features = Some(Features {
             privacy_mode: self.corporate_grant_id.is_none() && privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            terminal: self.corporate_grant_id.is_none() && terminal,
+            terminal: terminal && (self.corporate_grant_id.is_none() || {
+                #[cfg(windows)]
+                { self.corporate_terminal_supported() }
+                #[cfg(not(windows))]
+                { false }
+            }),
             session_file_manager: self.supports_session_file_manager(),
             ..Default::default()
         })
@@ -2391,7 +2453,7 @@ impl Connection {
         }
     }
 
-    async fn on_message(&mut self, msg: Message) -> bool {
+    async fn on_message(&mut self, #[allow(unused_mut)] mut msg: Message) -> bool {
         if self.corporate_grant_id.is_some() {
             match self.corporate_desktop_ready() {
                 Ok(true) => {}
@@ -2404,6 +2466,11 @@ impl Connection {
                     self.close_corporate_desktop().await;
                     return false;
                 }
+            }
+            #[cfg(windows)]
+            if let Some(message::Union::TerminalAction(action)) = msg.union.as_mut() {
+                self.handle_corporate_terminal_action(action).await;
+                return true;
             }
             if !corporate_desktop_message(&msg, self.corporate_tools) {
                 // Never route a late login or grant into the ordinary login path.
@@ -2528,6 +2595,10 @@ impl Connection {
                     if let Some(o) = self.options_in_login.as_ref() {
                         self.terminal_persistent =
                             o.terminal_persistent.enum_value() == Ok(BoolOption::Yes);
+                    }
+                    if terminal.service_id.starts_with("corporate-") {
+                        self.send_login_error("Terminal service unavailable.").await;
+                        return false;
                     }
                     self.terminal_service_id = terminal.service_id;
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -3502,7 +3573,12 @@ impl Connection {
                 }
                 Some(message::Union::TerminalAction(action)) => {
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    allow_err!(self.handle_terminal_action(action).await);
+                    if self.terminal && !matches!(&action.union,
+                        Some(terminal_action::Union::Open(open)) if !open.windows_shell.is_empty()
+                            || !open.windows_password.is_empty())
+                    {
+                        allow_err!(self.handle_terminal_action(action).await);
+                    }
                     #[cfg(any(target_os = "android", target_os = "ios"))]
                     log::warn!("Terminal action received but not supported on this platform");
                 }
@@ -4685,6 +4761,10 @@ impl Connection {
             return;
         }
         self.closed = true;
+        #[cfg(windows)]
+        if self.corporate_grant_id.is_some() {
+            self.close_corporate_terminal();
+        }
         if let Some(grant_id) = &self.corporate_grant_id {
             #[cfg(windows)]
             self.corporate_input.store(CORPORATE_INPUT_CLOSED, Ordering::Release);
@@ -5235,6 +5315,178 @@ impl Connection {
         self.terminal_generic_service = Some(s);
     }
 
+    #[cfg(windows)]
+    fn corporate_terminal_supported(&self) -> bool {
+        use hbb_common::rendezvous_proto::control_permissions::Permission;
+        let denied = self.control_permissions.as_ref().and_then(|policy| {
+            crate::get_control_permission(policy.permissions, Permission::terminal)
+        }) == Some(false);
+        // Keep the endpoint's terminal policy independent of the desktop input mode.
+        !denied && self.corporate_active.as_ref().is_some_and(|grant| grant.terminal_admitted)
+            && self.is_remote()
+            && self.stream.is_secured()
+            && Config::get_option(keys::OPTION_ENABLE_TERMINAL) != "N"
+            && portable_pty::win::check_support().is_ok()
+    }
+
+    #[cfg(windows)]
+    async fn send_corporate_terminal_error(&mut self, terminal_id: i32, reason: &str) {
+        let mut response = TerminalResponse::new();
+        response.set_error(TerminalError { terminal_id, message: reason.to_owned(), ..Default::default() });
+        let mut msg = Message::new();
+        msg.set_terminal_response(response);
+        self.send(msg).await;
+    }
+
+    #[cfg(windows)]
+    fn audit_corporate_terminal_close(&self) {
+        if let (Some(grant), Some(transport)) =
+            (self.corporate_active.clone(), self.corporate_channel_binding.clone())
+        {
+            tokio::spawn(async move {
+                let _ = timeout(2_000, grant.check(&transport, "terminal-closed")).await;
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    fn close_corporate_terminal(&mut self) {
+        if let Some(service) = self.terminal_generic_service.take() {
+            service.join();
+        }
+        if let Some(TerminalUserToken::CurrentLogonUser(token)) = self.terminal_user_token.take() {
+            unsafe { allow_err!(CloseHandle(HANDLE(token.as_raw() as _))) };
+        }
+        self.terminal_service_id.clear();
+        if !self.corporate_terminals.is_empty() {
+            self.corporate_terminals.clear();
+            self.audit_corporate_terminal_close();
+        }
+    }
+
+    #[cfg(windows)]
+    async fn handle_corporate_terminal_action(&mut self, action: &mut TerminalAction) {
+        use terminal_action::Union;
+        match &mut action.union {
+            Some(Union::Open(open)) => {
+                let id = open.terminal_id;
+                if !self.corporate_terminal_supported()
+                    || id <= 0 || !matches!(open.windows_shell.as_str(), "cmd" | "powershell")
+                    || !(1..=300).contains(&open.rows) || !(1..=500).contains(&open.cols)
+                {
+                    self.send_corporate_terminal_error(id, "yesdesk_terminal_denied").await;
+                    return;
+                }
+                let (Some(grant), Some(transport)) =
+                    (self.corporate_active.clone(), self.corporate_channel_binding.clone())
+                else {
+                    return;
+                };
+                let identity = match timeout(2_000, grant.terminal_identity(&transport)).await {
+                    Ok(Ok(identity)) => identity,
+                    Ok(Err(CorporateDenial::EndpointRedemptionDenied)) => {
+                        self.send_corporate_terminal_error(id, "yesdesk_terminal_denied").await;
+                        return;
+                    }
+                    _ => {
+                        self.send_corporate_terminal_error(id, "yesdesk_terminal_directory").await;
+                        return;
+                    }
+                };
+                let mut password = std::mem::take(&mut open.windows_password);
+                let logon = tokio::task::spawn_blocking(move || {
+                    let token = crate::platform::corporate_terminal_token(
+                        &identity.login, &password, &identity.sid,
+                    );
+                    // No managed copy of the password is retained by the worker.
+                    unsafe {
+                        for byte in password.as_mut_vec() {
+                            std::ptr::write_volatile(byte, 0);
+                        }
+                    }
+                    token
+                });
+                let Ok(Ok(Ok(token))) = timeout(4_000, logon).await else {
+                    self.send_corporate_terminal_error(id, "yesdesk_terminal_windows").await;
+                    return;
+                };
+                if !matches!(timeout(2_000, grant.check(&transport, "terminal-status")).await, Ok(Ok(()))) {
+                    self.send_corporate_terminal_error(id, "yesdesk_terminal_denied").await;
+                    return;
+                }
+                let handle = token.into_raw();
+                let has_service = self.terminal_generic_service.is_some();
+                let user_token = terminal_service::UserToken::new(handle);
+                if !has_service {
+                    self.terminal_persistent = false;
+                    self.terminal_service_id = format!("corporate-{}", terminal_service::generate_service_id());
+                    self.terminal_user_token = Some(TerminalUserToken::CurrentLogonUser(
+                        user_token.clone(),
+                    ));
+                    self.init_terminal_service().await;
+                }
+                // The service only receives the shell identifier and PTY dimensions.
+                let mut clean = TerminalAction::new();
+                clean.set_open(OpenTerminal {
+                    terminal_id: id, rows: open.rows, cols: open.cols,
+                    windows_shell: open.windows_shell.clone(),
+                    ..Default::default()
+                });
+                let mut proxy = terminal_service::TerminalServiceProxy::new(
+                    self.terminal_service_id.clone(), Some(false), Some(user_token),
+                );
+                let response = proxy.handle_action(&clean);
+                if has_service {
+                    unsafe { allow_err!(CloseHandle(HANDLE(handle as _))) };
+                }
+                let Ok(Some(mut response)) = response else {
+                    self.send_corporate_terminal_error(id, "yesdesk_terminal_start_failed").await;
+                    return;
+                };
+                let Some(terminal_response::Union::Opened(opened)) = response.union.as_mut() else {
+                    self.send_corporate_terminal_error(id, "yesdesk_terminal_start_failed").await;
+                    return;
+                };
+                if !opened.success {
+                    self.send_corporate_terminal_error(id, "yesdesk_terminal_start_failed").await;
+                    return;
+                }
+                if !matches!(timeout(2_000, grant.check(&transport, "terminal-started")).await, Ok(Ok(()))) {
+                    self.close_corporate_terminal();
+                    self.send_corporate_terminal_error(0, "yesdesk_terminal_revoked").await;
+                    return;
+                }
+                opened.service_id.clear();
+                opened.persistent_sessions.clear();
+                self.corporate_terminals.insert(id);
+                let mut msg = Message::new();
+                msg.set_terminal_response(response);
+                self.send(msg).await;
+            }
+            Some(Union::Data(data)) if self.terminal_generic_service.is_some()
+                && self.corporate_terminal_supported()
+                && !data.compressed && data.data.len() <= 64 * 1024 => {
+                allow_err!(self.handle_terminal_action(action.clone()).await);
+            }
+            Some(Union::Resize(size)) if self.terminal_generic_service.is_some()
+                && self.corporate_terminal_supported()
+                && (1..=300).contains(&size.rows) && (1..=500).contains(&size.cols) => {
+                allow_err!(self.handle_terminal_action(action.clone()).await);
+            }
+            Some(Union::Close(close)) if self.terminal_generic_service.is_some() => {
+                let id = close.terminal_id;
+                allow_err!(self.handle_terminal_action(action.clone()).await);
+                if self.corporate_terminals.remove(&id) {
+                    self.audit_corporate_terminal_close();
+                    if self.corporate_terminals.is_empty() {
+                        self.close_corporate_terminal();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     async fn handle_terminal_action(&mut self, action: TerminalAction) -> ResultType<()> {
         debug_assert!(self.terminal_user_token.is_some());
@@ -5260,7 +5512,14 @@ impl Connection {
             Err(err) => {
                 let mut response = TerminalResponse::new();
                 let mut error = TerminalError::new();
-                error.message = format!("Failed to handle action: {}", err);
+                error.message = if self.corporate_grant_id.is_some() {
+                    if let Some(terminal_action::Union::Open(open)) = action.union.as_ref() {
+                        error.terminal_id = open.terminal_id;
+                    }
+                    "yesdesk_terminal_start_failed".to_owned()
+                } else {
+                    format!("Failed to handle action: {}", err)
+                };
                 response.set_error(error);
                 let mut msg_out = Message::new();
                 msg_out.set_terminal_response(response);
