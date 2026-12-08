@@ -117,7 +117,7 @@ def inspect_package(path, kind, version, architecture):
                         if line.startswith("Template:"))
     except (ValueError, KeyError, StopIteration):
         raise HTTPException(422, "Missing or invalid Windows Installer metadata") from None
-    if props.get("ProductVersion") != version or {
+    if not re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){2}", version) or props.get("ProductVersion") != version or {
         "intel": "x86", "x64": "x64", "arm64": "arm64",
     }.get(template) != architecture:
         raise HTTPException(422, "MSI version or architecture does not match")

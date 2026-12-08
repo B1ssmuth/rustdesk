@@ -47,6 +47,7 @@ internal static class Monitoring
                     : null))
                 .OfType<object>().Take(32).ToArray(),
             SoftwareScanned = programs is not null,
+            SoftwareIdentityVersion = programs is not null ? (int?)1 : null,
             Programs = BoundedPrograms(programs, json, out var truncated),
             ProgramsTruncated = truncated,
             UsageEvents = usageEvents,
@@ -54,7 +55,7 @@ internal static class Monitoring
     }
 
     private sealed record ProgramEntry(string Name, string? Version, string? Publisher,
-        string? InstalledOn, string RegistryView);
+        string? InstalledOn, string RegistryView, Guid? ProductCode);
 
     private static ProgramEntry[]? BoundedPrograms(ProgramEntry[]? programs, JsonSerializerOptions json,
         out bool truncated)
@@ -99,7 +100,9 @@ internal static class Monitoring
                         DateOnly.TryParseExact(date, "yyyyMMdd", CultureInfo.InvariantCulture,
                             DateTimeStyles.None, out var installed)
                             ? installed.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : null,
-                        view == RegistryView.Registry64 ? "64" : "32");
+                        view == RegistryView.Registry64 ? "64" : "32",
+                        program.GetValue("WindowsInstaller") is 1 && Guid.TryParse(key, out var productCode)
+                            ? productCode : null);
                 });
                 if (entry is not null) entries.Add(entry);
             }

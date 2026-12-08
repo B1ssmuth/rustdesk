@@ -5,7 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc libkrb5-dev
     && pip install --no-cache-dir -r requirements.txt \
     && apt-get purge -y --auto-remove gcc libkrb5-dev \
     && rm -rf /var/lib/apt/lists/*
-COPY --chmod=0444 app.py settings.py migrate.py provision.py local_auth.py ad_sync.py ad_login.py auto_enrollment.py enrollment_broker.py corporate_grants.py managed_ad.py managed_enrollment.py software_deployment.py *.sql ./
+COPY --chmod=0444 app.py settings.py migrate.py provision.py local_auth.py ad_sync.py ad_login.py auto_enrollment.py enrollment_broker.py corporate_grants.py managed_ad.py managed_enrollment.py software_deployment.py software_gpo.py *.sql ./
 ENV PYTHONDONTWRITEBYTECODE=1
 USER 65532:65532
 EXPOSE 8080

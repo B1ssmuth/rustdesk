@@ -76,6 +76,7 @@ class MonitoringDisk(Disk):
 
 
 class InstalledProgram(Payload):
+    product_code: UUID | None = None
     name: str = Field(min_length=1, max_length=256)
     version: str | None = Field(default=None, max_length=256)
     publisher: str | None = Field(default=None, max_length=256)
@@ -109,6 +110,7 @@ class WindowsMonitoring(Payload):
     programs: list[InstalledProgram] | None = Field(default=None, max_length=2048)
     programs_truncated: bool = False
     software_scanned: bool = False
+    software_identity_version: Literal[1] | None = None
     usage_events: list[WindowsUsageEvent] = Field(default_factory=list, max_length=256)
 
 
@@ -483,7 +485,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
         device_id = windows_agent_device(payload.machine_guid, db, cred)
         excluded = {"machine_guid", "usage_events", "software_scanned"}
         if not payload.software_scanned:
-            excluded.update({"programs", "programs_truncated", "client_version"})
+            excluded.update({"programs", "programs_truncated", "client_version", "software_identity_version"})
         metrics = payload.model_dump(mode="json", exclude=excluded)
         if payload.software_scanned:
             metrics["software_received_at"] = datetime.now(timezone.utc).isoformat()
@@ -551,7 +553,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
                        WHERE device_id=%s AND session_id=%s AND user_sid=%s AND logon_at=%s""",
                     (received, logoffs.get(key), device_id, *key),
                 )
-        return {"status": "ok"}
+        return {"status": "ok", "software_identity_version": 1}
 
     @app.post("/v1/agents/heartbeat")
     def heartbeat(payload: Hardware, db: Db, device: Annotated[UUID, Depends(agent)]):

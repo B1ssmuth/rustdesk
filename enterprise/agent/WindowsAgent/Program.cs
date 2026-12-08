@@ -172,8 +172,13 @@ sealed class AgentService : ServiceBase
                     await SyncCorporateIdentityAsync(client, config, guid, token, transport, stop.Token);
                 WriteDeploymentStatus("inventory_accepted", (int)response.StatusCode);
                 if (Environment.TickCount64 >= nextMonitoring)
+                {
+                    var softwareIdentity = body.RootElement.TryGetProperty("software_identity_version", out var capability)
+                        && capability.ValueKind == JsonValueKind.Number && capability.TryGetInt32(out var identityVersion)
+                        && identityVersion == 1;
                     nextMonitoring = Environment.TickCount64 + await ReportMonitoringAsync(
-                        client, config, guid, token, long.Parse(machine[2]), machine[4], stop.Token);
+                        client, config, guid, token, long.Parse(machine[2]), machine[4], softwareIdentity, stop.Token);
+                }
                 if (reportedFailure) WriteStatus("Inventory reporting recovered.");
                 reportedFailure = false;
                 delay = 30;
@@ -205,7 +210,7 @@ sealed class AgentService : ServiceBase
     }
 
     private async Task<int> ReportMonitoringAsync(HttpClient client, Config config, Guid guid,
-        string token, long ramBytes, string manufacturer, CancellationToken cancel)
+        string token, long ramBytes, string manufacturer, bool softwareIdentity, CancellationToken cancel)
     {
         try
         {
@@ -215,7 +220,14 @@ sealed class AgentService : ServiceBase
             lock (sessionLock) batch = usageEvents.ToArray();
             var scanPrograms = Environment.TickCount64 >= nextProgramScan;
             var report = Monitoring.Collect(guid, ramBytes, manufacturer, batch, scanPrograms, Json);
-            request.Content = JsonContent.Create(report, options: Json);
+            var payload = JsonSerializer.SerializeToNode(report, Json)!.AsObject();
+            if (!softwareIdentity)
+            {
+                payload.Remove("software_identity_version");
+                if (payload["programs"] is System.Text.Json.Nodes.JsonArray programs)
+                    foreach (var program in programs) program?.AsObject().Remove("product_code");
+            }
+            request.Content = JsonContent.Create(payload, options: Json);
             using var response = await client.SendAsync(request, cancel);
             if (response.IsSuccessStatusCode)
             {
