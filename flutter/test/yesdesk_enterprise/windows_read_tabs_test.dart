@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/corporate_session.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/windows_admin.dart';
+import 'package:flutter_hbb/yesdesk/enterprise/windows_diagnostics.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/windows_processes.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/windows_power.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/windows_services.dart';
@@ -9,6 +10,65 @@ import 'package:flutter_test/flutter_test.dart';
 String _english(String en, String _) => en;
 
 void main() {
+  testWidgets(
+      'RDP disconnect requires confirmation and dispatches the selected session',
+      (tester) async {
+    final posts = <Map>[];
+    final admin = WindowsAdmin(
+      'directory-row',
+      (path, {query, String method = 'GET', body}) async {
+        if (method == 'POST') {
+          final job = body as Map;
+          posts.add(job);
+          return {'id': job['operation']};
+        }
+        if (path.endsWith('native-windows')) {
+          return {'status': 'ready', 'extended': true};
+        }
+        return {
+          'state': 'completed',
+          'result': path.endsWith('diagnostics')
+              ? {
+                  'rows': [
+                    {
+                      'source': 'windows_session',
+                      'target': 'session-generation',
+                      'actions': ['session_disconnect'],
+                      'values': {'session_id': 3, 'username': 'fixture'},
+                    },
+                  ],
+                }
+              : {'changed': true},
+        };
+      },
+      deviceId: 'target',
+      native: true,
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+          body: WindowsDiagnostics(admin: admin, text: _english, active: true)),
+    ));
+    await tester.tap(find.text('Hardware'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Sessions').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Get data'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Disconnect RDP'));
+    await tester.pumpAndSettle();
+    expect(posts, hasLength(1));
+    expect(
+        find.textContaining('Windows session will stay open'), findsOneWidget);
+    await tester.tap(find.text('Confirm'));
+    await tester.pumpAndSettle();
+    expect(posts[1], {
+      'operation': 'session_disconnect',
+      'arguments': {'session': 3, 'target': 'session-generation'},
+      'confirmed': true,
+    });
+    expect(find.text('Windows confirmed the change.'), findsOneWidget);
+  });
+
   testWidgets('a disabled power policy explains why actions are unavailable',
       (tester) async {
     final admin = WindowsAdmin(

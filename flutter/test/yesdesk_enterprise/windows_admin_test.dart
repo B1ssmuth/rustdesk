@@ -40,6 +40,43 @@ void main() {
     ]);
   });
 
+  test('software removal keeps the result pending until refreshed inventory',
+      () async {
+    final admin = WindowsAdmin(
+      'directory-row',
+      (path, {query, String method = 'GET', body}) async {
+        if (method == 'POST') {
+          expect(body, {
+            'operation': 'software_remove',
+            'arguments': {
+              'target': 'candidate',
+              'candidate_job': 'inventory-job'
+            },
+            'confirmed': true,
+          });
+          return {'id': 'job'};
+        }
+        return {
+          'state': 'scheduled',
+          'result': {
+            'exit_code': 3010,
+            'removed': true,
+            'reboot_required': true
+          },
+        };
+      },
+      deviceId: 'target',
+      native: true,
+    );
+    final result = await admin.run('software_remove', '', {
+      'target': 'candidate',
+      'candidate_job': 'inventory-job',
+    });
+    expect(result['state'], 'scheduled');
+    expect(result['exit_code'], 3010);
+    expect(result['reboot_required'], isTrue);
+  });
+
   test('a hidden read stops polling an already issued native job', () async {
     var visible = true;
     final methods = <String>[];
