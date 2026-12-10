@@ -72,6 +72,17 @@ const _actions = {
     'Service startup mode',
     'Изменение типа запуска службы'
   ),
+  'windows_network_ping': ('Workstation ping', 'Ping с рабочей станции'),
+  'windows_network_dns': ('Workstation DNS', 'Проверка DNS с рабочей станции'),
+  'windows_print_cancel': ('Cancel print job', 'Отмена задания печати'),
+  'windows_session_notify': ('Notify user', 'Уведомление пользователя'),
+  'windows_session_disconnect': ('Disconnect RDP', 'Отключение RDP'),
+  'windows_session_logoff': ('Sign out user', 'Завершение сеанса пользователя'),
+  'windows_software_candidates': (
+    'Check removal options',
+    'Проверка возможности удаления'
+  ),
+  'windows_software_remove': ('Uninstall software', 'Удаление программы'),
   'windows_power_restart': (
     'Restart workstation',
     'Перезагрузка рабочей станции'

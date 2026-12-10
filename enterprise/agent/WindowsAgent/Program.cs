@@ -176,7 +176,11 @@ sealed class AgentService : ServiceBase
                 WriteDeploymentStatus("inventory_accepted", (int)response.StatusCode);
                 var softwareRefresh = body.RootElement.TryGetProperty("software_refresh_requested", out var refresh)
                     && refresh.ValueKind == JsonValueKind.True;
-                if (softwareRefresh) nextProgramScan = 0;
+                if (softwareRefresh)
+                {
+                    nextProgramScan = 0;
+                    nextMonitoring = 0;
+                }
                 if (Environment.TickCount64 >= nextMonitoring)
                 {
                     var softwareIdentity = body.RootElement.TryGetProperty("software_identity_version", out var capability)

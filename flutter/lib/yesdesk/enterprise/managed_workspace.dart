@@ -522,7 +522,15 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                         child: Text(
                             t('Installation history', 'История установки'))),
                   ]),
-                Expanded(child: _deviceInventory(deviceId, programs: true)),
+                Expanded(
+                  child: _deviceInventory(deviceId,
+                      programs: true,
+                      softwareAdmin:
+                          _session.canManageSoftware || _session.canReadAudit
+                              ? windows
+                              : null,
+                      canRemoveSoftware: _session.canManageSoftware),
+                ),
               ]),
               if (audit && deviceId != null)
                 _DeviceAudit(
@@ -592,7 +600,12 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
         .showSnackBar(SnackBar(content: Text(message)));
   }
 
-  Widget _deviceInventory(Object? deviceId, {required bool programs}) {
+  Widget _deviceInventory(
+    Object? deviceId, {
+    required bool programs,
+    WindowsAdmin? softwareAdmin,
+    bool canRemoveSoftware = false,
+  }) {
     if (deviceId == null) {
       return Center(
           child: Text(t('No inventory agent', 'Агент не зарегистрирован')));
@@ -601,6 +614,8 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
       key: ValueKey((deviceId, programs)),
       text: t,
       programs: programs,
+      softwareAdmin: softwareAdmin,
+      canRemoveSoftware: canRemoveSoftware,
       load: () => request('/v2/devices/$deviceId/monitoring',
           query: {if (programs) 'programs': 'true'}),
     );

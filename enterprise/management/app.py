@@ -508,6 +508,9 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
     def report_monitoring(payload: WindowsMonitoring, db: Db, cred: Credential):
         device_id = windows_agent_device(payload.machine_guid, db, cred)
         native_windows.observe_power(db, device_id, payload.booted_at)
+        if (payload.software_scanned and payload.software_identity_version == 1
+                and payload.programs is not None and not payload.programs_truncated):
+            native_windows.observe_software_removal(db, device_id, payload.programs)
         excluded = {"machine_guid", "usage_events", "software_scanned", "installer_events"}
         if not payload.software_scanned:
             excluded.update({"programs", "programs_truncated", "client_version", "software_identity_version"})

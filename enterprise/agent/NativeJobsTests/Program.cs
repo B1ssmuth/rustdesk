@@ -59,7 +59,28 @@ Denied(() => NativeOperations.Execute(Decode(Issue(operation: "diagnostics",
     arguments: JsonSerializer.SerializeToElement(new { category = "network", query = "unexpected" })))));
 Denied(() => NativeOperations.Execute(Decode(Issue(operation: "diagnostics",
     arguments: JsonSerializer.SerializeToElement(new { category = "unknown" })))));
-Console.WriteLine("17 native agent protocol and operation-boundary checks passed.");
+Denied(() => NativeOperations.Execute(Decode(Issue(operation: "software_remove",
+    arguments: JsonSerializer.SerializeToElement(new { target = new string('a', 64), command = "ignored" })))));
+Denied(() => NativeOperations.Execute(Decode(Issue(operation: "session_logoff",
+    arguments: JsonSerializer.SerializeToElement(new { session = 1, target = new string('a', 64), message = "ignored" })))));
+Denied(() => NativeOperations.Execute(Decode(Issue(operation: "print_cancel",
+    arguments: JsonSerializer.SerializeToElement(new { target = "not a verified target" })))));
+static void RefusedProbe(Action operation)
+{
+    try { operation(); }
+    catch (NativeFailure failure) when (failure.Code == "network_scope") { return; }
+    throw new Exception("Probe escaped its approved network scope");
+}
+RefusedProbe(() => NativeOperations.Execute(Decode(Issue(operation: "network_ping",
+    arguments: JsonSerializer.SerializeToElement(new { target = "192.0.2.19", scope = "10.10.0.0/16" })))));
+RefusedProbe(() => NativeOperations.Execute(Decode(Issue(operation: "network_dns",
+    arguments: JsonSerializer.SerializeToElement(new { target = "badcorp.test", scope = "corp.test" })))));
+var fixtureExe = Path.Combine("apps", "example.exe");
+if (!NativeOperations.BareCommand("example.exe", fixtureExe) ||
+    !NativeOperations.BareCommand("\"" + fixtureExe + "\"", fixtureExe) ||
+    NativeOperations.BareCommand("example.exe --install", fixtureExe))
+    throw new Exception("Restart must recover a bare executable without guessing arguments.");
+Console.WriteLine("23 native agent protocol and operation-boundary checks passed.");
 
 
 if (NativeOperations.ProcessField<uint?>(() => throw new Win32Exception(5)) != null ||

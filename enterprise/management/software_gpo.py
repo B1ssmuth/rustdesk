@@ -633,6 +633,49 @@ def target_status(db, job):
     return targets
 
 
+def decorate_device_programs(db, device_id, programs):
+    codes = {entry.get("product_code") for entry in programs if entry.get("product_code")}
+    if not codes:
+        return
+    records = db.execute(
+        """SELECT DISTINCT ON (original.msi_product_code) original.msi_product_code::text AS code,
+                  latest.version,
+                  EXISTS (SELECT 1 FROM software_jobs j
+                          JOIN software_job_targets t ON t.job_id=j.id
+                          JOIN ad_workstations a ON a.object_id=t.ad_id
+                          JOIN devices d ON d.id=%s AND d.computer_sid=a.computer_sid
+                          JOIN software_packages assigned ON assigned.id=j.package_id
+                          WHERE assigned.msi_product_code=original.msi_product_code
+                            AND j.state IN ('assigned','completed') AND j.operation IN ('install','upgrade')) AS gpsi_history
+           FROM software_packages original
+           JOIN software_products p ON p.id=original.product_id AND p.archived_at IS NULL
+           LEFT JOIN LATERAL (
+                SELECT candidate.version,
+                       (string_to_array(candidate.version,'.')::int[] || ARRAY[0,0])[1:3] AS sort_version
+                FROM software_packages candidate WHERE candidate.product_id=p.id
+                  AND candidate.kind='msi' AND candidate.approved_at IS NOT NULL
+                  AND candidate.architecture=original.architecture
+                  AND candidate.msi_upgrade_code=original.msi_upgrade_code
+                ORDER BY sort_version DESC LIMIT 1
+           ) latest ON true
+           WHERE original.kind='msi' AND original.msi_product_code=ANY(%s::uuid[])
+           ORDER BY original.msi_product_code,latest.sort_version DESC NULLS LAST""",
+        (device_id, list(codes)),
+    ).fetchall()
+    by_code = {row["code"]: row for row in records}
+    for entry in programs:
+        code = entry.get("product_code")
+        if code is None:
+            continue
+        row = by_code.get(code)
+        entry["in_catalog"] = row is not None
+        if row:
+            entry["gpsi_history"] = row["gpsi_history"]
+            installed, available = msi_version(entry.get("version")), msi_version(row["version"])
+            if installed and available and installed < available:
+                entry["catalog_update"] = row["version"]
+
+
 INVENTORY_BASE = """
 WITH installed AS (
     SELECT DISTINCT a.object_id AS ad_id,a.hostname,a.dns_name,a.hotel,a.ou_path,

@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 
 import '../date_time.dart';
 import 'management_table.dart';
+import 'windows_admin.dart';
+import 'windows_software_history.dart';
 
 class DeviceMonitoring extends StatefulWidget {
   const DeviceMonitoring({
@@ -12,11 +14,15 @@ class DeviceMonitoring extends StatefulWidget {
     required this.load,
     required this.text,
     this.programs = false,
+    this.softwareAdmin,
+    this.canRemoveSoftware = false,
   });
 
   final Future<dynamic> Function() load;
   final String Function(String, String) text;
   final bool programs;
+  final WindowsAdmin? softwareAdmin;
+  final bool canRemoveSoftware;
 
   @override
   State<DeviceMonitoring> createState() => _DeviceMonitoringState();
@@ -29,6 +35,10 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
   String _installer = 'all';
   Map? _lastSnapshot;
   bool _ascending = true;
+  bool _removalBusy = false;
+  String? _candidateJob;
+  List<Map> _candidates = [];
+  String? _removalNotice;
 
   String t(String en, String ru) => widget.text(en, ru);
   String _value(Object? value) => value?.toString() ?? '—';
@@ -128,6 +138,9 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         'publisher': t('Publisher', 'Издатель'),
         'installed_on': t('Installation date', 'Дата установки'),
         'installer': t('Installer', 'Установщик'),
+        'catalog': t('Catalog', 'Каталог'),
+        'catalog_update': t('Available update', 'Доступное обновление'),
+        'gpsi': t('Deployment', 'Развёртывание'),
         'estimated_bytes': t('Estimated size', 'Оценка размера'),
         'registry_view':
             t('Registry view (bit)', 'Разрядность по ветке реестра'),
@@ -168,6 +181,96 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
     }
   }
 
+  Future<void> _findRemovalOptions() async {
+    final admin = widget.softwareAdmin;
+    if (admin == null || _removalBusy) return;
+    setState(() {
+      _removalBusy = true;
+      _candidateJob = null;
+      _candidates = [];
+      _removalNotice = null;
+    });
+    try {
+      final result = await admin.read('software_candidates', '', () => mounted);
+      final rows = windowsResultRows(result);
+      if (!mounted) return;
+      setState(() {
+        _candidateJob = result['candidate_job'] as String?;
+        _candidates = rows;
+        if (rows.isEmpty) {
+          _removalNotice = t(
+              'No approved removal options were found on this workstation.',
+              'На рабочей станции нет разрешённых вариантов удаления.');
+        }
+      });
+    } catch (error) {
+      if (mounted) setState(() => _removalNotice = windowsAdminError(error, t));
+    } finally {
+      if (mounted) setState(() => _removalBusy = false);
+    }
+  }
+
+  Map? _removalOption(Map row) {
+    final matches = _candidates.where((candidate) =>
+        candidate['name'] == row['name'] &&
+        candidate['version'] == row['version'] &&
+        candidate['publisher'] == row['publisher'] &&
+        (candidate['kind'] == 'exe' ||
+            candidate['product_code'] == row['product_code']));
+    return matches.length == 1 ? matches.first : null;
+  }
+
+  Future<void> _remove(Map product) async {
+    final admin = widget.softwareAdmin;
+    final job = _candidateJob;
+    if (admin == null || job == null || _removalBusy) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(t('Uninstall program', 'Удалить программу')),
+        content: Text('${product['name']} · ${product['version']}\n'
+            '${t('Windows may require a restart.', 'Windows может потребовать перезагрузку.')}'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(t('Cancel', 'Отмена')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(t('Uninstall', 'Удалить')),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true || _removalBusy) return;
+    setState(() {
+      _removalBusy = true;
+      _candidateJob = null;
+      _candidates = [];
+      _removalNotice = null;
+    });
+    try {
+      final result = await admin.run('software_remove', '', {
+        'candidate_job': job,
+        'target': product['target'],
+      });
+      if (!mounted) return;
+      setState(() {
+        _removalNotice = softwareRemovalOutcome(result['state'], result, t);
+        _snapshot = widget.load();
+      });
+    } catch (error) {
+      if (mounted) setState(() => _removalNotice = windowsAdminError(error, t));
+    } finally {
+      if (mounted) setState(() => _removalBusy = false);
+    }
+  }
+
+  void _removalHistory(WindowsAdmin admin) => showDialog<void>(
+        context: context,
+        builder: (_) => WindowsSoftwareHistory(admin: admin, text: t),
+      );
+
   Widget _programs(Map metrics) {
     final programs = metrics['programs'] as List?;
     if (programs == null) {
@@ -179,7 +282,17 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         .whereType<Map>()
         .map((entry) => {
               ...entry,
-              'installer': entry['product_code'] != null ? 'MSI' : '—',
+              'catalog': entry['in_catalog'] == true
+                  ? t('In catalog', 'В каталоге')
+                  : null,
+              'gpsi': entry['gpsi_history'] == true
+                  ? t('GPSI history', 'История GPSI')
+                  : null,
+              'installer': entry['product_code'] != null
+                  ? 'MSI'
+                  : _removalOption(entry)?['kind'] == 'exe'
+                      ? 'EXE'
+                      : '—',
             })
         .where((entry) {
       if (_installer != 'all' && entry['installer'] != _installer) return false;
@@ -197,6 +310,19 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
     return Column(children: [
       Text(t('Programs registered for all users in Windows',
           'Программы, зарегистрированные в Windows для всех пользователей')),
+      if (widget.softwareAdmin case final WindowsAdmin admin)
+        Wrap(spacing: 8, children: [
+          if (widget.canRemoveSoftware)
+            TextButton(
+              onPressed: _removalBusy ? null : _findRemovalOptions,
+              child: Text(
+                  t('Check removal options', 'Проверить возможность удаления')),
+            ),
+          TextButton(
+            onPressed: () => _removalHistory(admin),
+            child: Text(t('Removal history', 'История удаления')),
+          ),
+        ]),
       if (metrics['programs_truncated'] == true)
         Text(t('The agent returned a partial inventory.',
             'Агент передал неполный список программ.')),
@@ -214,6 +340,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                 value: 'all',
                 child: Text(t('All installers', 'Все установщики'))),
             const DropdownMenuItem(value: 'MSI', child: Text('MSI')),
+            const DropdownMenuItem(value: 'EXE', child: Text('EXE')),
             DropdownMenuItem(
                 value: '—',
                 child: Text(t('Unknown installer', 'Тип неизвестен'))),
@@ -240,10 +367,24 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           child: Text(t('Export CSV', 'Экспорт CSV')),
         ),
       ]),
+      if (_removalBusy) const LinearProgressIndicator(),
+      if (_removalNotice != null) Text(_removalNotice!),
       Expanded(
         child: ManagementTable(
           headings: _columns.values.toList(),
           rowCount: rows.length,
+          action: _candidateJob == null
+              ? null
+              : (index) {
+                  final product = _removalOption(rows[index]);
+                  return product == null || _removalBusy
+                      ? const SizedBox.shrink()
+                      : IconButton(
+                          tooltip: t('Uninstall', 'Удалить'),
+                          onPressed: () => _remove(product),
+                          icon: const Icon(Icons.delete_outline),
+                        );
+                },
           cells: (index) => [
             for (final key in _columns.keys)
               if (key == 'estimated_bytes' && rows[index][key] is num)

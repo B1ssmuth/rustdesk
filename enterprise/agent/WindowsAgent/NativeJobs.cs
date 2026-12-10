@@ -58,6 +58,7 @@ static class NativeJobs
         string nonce, CancellationToken stop)
     {
         using var request = Request(new Uri(root, "poll"), token, JsonContent.Create(new { nonce }));
+        request.Headers.Add("X-Yesdesk-Native-Protocol", "2");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
         timeout.CancelAfter(TimeSpan.FromSeconds(6));
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);

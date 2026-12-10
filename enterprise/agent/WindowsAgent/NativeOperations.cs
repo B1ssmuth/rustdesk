@@ -4,6 +4,7 @@ using System.Diagnostics.Eventing.Reader;
 using System.Globalization;
 using System.Management;
 using System.Runtime.InteropServices;
+using System.Reflection.PortableExecutable;
 using System.ServiceProcess;
 using System.Security.Principal;
 using System.Text;
@@ -17,7 +18,7 @@ sealed class NativeFailure(string code) : Exception
     internal string Code { get; } = code;
 }
 
-static class NativeOperations
+static partial class NativeOperations
 {
     private static readonly Regex ServiceName = new(@"\A[a-zA-Z0-9_.\- ]{1,128}\z", RegexOptions.CultureInvariant);
     private static readonly Regex OperatorSid = new(@"\AS-1-[0-9]+(?:-[0-9]+){1,15}\z", RegexOptions.CultureInvariant);
@@ -64,7 +65,9 @@ static class NativeOperations
     internal static bool IsKnownOperation(string operation) => operation is
         "process_list" or "process_stop" or "process_restart" or "service_list" or "service_start" or "service_stop" or
         "service_restart" or "service_pause" or "service_continue" or "service_mode" or "events_system" or "events_application" or
-        "events_security" or "diagnostics" or "power_restart" or "power_shutdown";
+        "events_security" or "diagnostics" or "power_restart" or "power_shutdown" or
+        "network_ping" or "network_dns" or "print_cancel" or "session_notify" or
+        "session_disconnect" or "session_logoff" or "software_candidates" or "software_remove";
 
     internal static object Execute(NativeJobs.Job job) => job.Operation switch
     {
@@ -75,6 +78,12 @@ static class NativeOperations
             ChangeService(job.Operation, Arguments(job.Arguments, "service")),
         "service_mode" => ChangeService(job.Operation, Arguments(job.Arguments, "service", "mode")),
         "diagnostics" => Diagnostics(Arguments(job.Arguments, "category")),
+        "network_ping" or "network_dns" => NetworkProbe(job.Operation, Arguments(job.Arguments, "target", "scope")),
+        "print_cancel" => CancelPrint(Arguments(job.Arguments, "target"), job.Expires),
+        "session_notify" or "session_disconnect" or "session_logoff" =>
+            ChangeSession(job.Operation, Arguments(job.Arguments, "session", "target", "message"), job.Expires),
+        "software_candidates" => RemovalCandidates(Arguments(job.Arguments)),
+        "software_remove" => RemoveSoftware(Arguments(job.Arguments, "target"), job.Expires),
         "events_system" => Events("System", EventArgs(job.Arguments)),
         "events_application" => Events("Application", EventArgs(job.Arguments)),
         "events_security" => Events("Security", EventArgs(job.Arguments)),
@@ -93,13 +102,28 @@ static class NativeOperations
     private static string Stamp(DateTime value) =>
         value.ToUniversalTime().ToString("yyyyMMddHHmmssffffff", CultureInfo.InvariantCulture);
 
-    private static bool ProtectedFile(string? path)
+    private static bool ProtectedFile(string? path) =>
+        string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path) ||
+        IsWindowsPath(path) || YesDeskBinary.IsMatch(path) || SecurityService.IsMatch(path);
+
+    private static bool IsWindowsPath(string path)
     {
-        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return true;
         var system = Path.TrimEndingDirectorySeparator(
             Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.Windows)));
         return Path.GetFullPath(path).StartsWith(system + Path.DirectorySeparatorChar,
-                   StringComparison.OrdinalIgnoreCase) || YesDeskBinary.IsMatch(path) || SecurityService.IsMatch(path);
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsSystemExecutable(string path, string name) =>
+        path.Equals(Path.Combine(Environment.SystemDirectory, name), StringComparison.OrdinalIgnoreCase);
+
+    private static bool ProtectedProcessFile(string path)
+    {
+        if (!Path.IsPathFullyQualified(path) || YesDeskBinary.IsMatch(path) || SecurityService.IsMatch(path))
+            return true;
+        if (!IsWindowsPath(path)) return false;
+        return !new[] { "notepad.exe", "mspaint.exe", "write.exe", "calc.exe" }
+            .Any(name => IsSystemExecutable(path, name));
     }
 
     private static bool MissingProcessData(Exception error) =>
@@ -135,15 +159,21 @@ static class NativeOperations
 
     private static bool Restartable(string? path, string[] approved)
     {
-        if (ProtectedFile(path) || path is null || SecurityService.IsMatch(path) ||
-            !string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase))
+        if (path is not { Length: > 3 } || path[1] != ':' || !char.IsAsciiLetter(path[0]) ||
+            ProtectedProcessFile(path) || !Path.GetExtension(path).Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
+            !File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
             return false;
-        var full = Path.GetFullPath(path);
-        if (!new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 }
-            .Select(Environment.GetFolderPath).Where(folder => folder.Length != 0)
-            .Any(folder => full.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+        if (approved.Length != 0 && !approved.Contains(path, StringComparer.OrdinalIgnoreCase)) return false;
+        try
+        {
+            using var stream = File.OpenRead(path);
+            using var pe = new PEReader(stream);
+            return pe.PEHeaders.PEHeader?.Subsystem == Subsystem.WindowsGui;
+        }
+        catch (Exception error) when (error is IOException or BadImageFormatException or UnauthorizedAccessException)
+        {
             return false;
-        return approved.Contains(full, StringComparer.OrdinalIgnoreCase);
+        }
     }
 
     private static object Processes(JsonElement _)
@@ -203,7 +233,7 @@ static class NativeOperations
                             started = actual;
                             file = path;
                             session = actualSession;
-                            if (Restartable(path, approvedRestarts))
+                            if (ProcessField<bool?>(() => Restartable(path, approvedRestarts)) == true)
                             {
                                 var command = ProcessField(() => entry["CommandLine"] as string);
                                 restartReason = BareCommand(command, path!) && HasRestartContext(handle, actualSession)
@@ -276,19 +306,27 @@ static class NativeOperations
         started = Stamp(DateTime.FromFileTimeUtc(creation));
         if (expected is not null && started != expected) return "process_changed";
         if (!ProcessIdToSessionId(pid, out session) || session == 0 ||
-            !IsProcessCritical(handle, out var critical) || critical)
+            !IsProcessCritical(handle, out var critical) || critical ||
+            !GetProcessInformation(handle, 7, out var protection, sizeof(uint)) || protection != 0xffff_fffe)
             return "protected";
         var buffer = new char[32768];
         var size = buffer.Length;
         if (!QueryFullProcessImageName(handle, 0, buffer, ref size))
             return "windows_permission";
         path = new string(buffer, 0, size);
-        return ProtectedFile(path) ? "protected" : null;
+        return ProtectedProcessFile(path) ? "protected" : null;
     }
 
-    private static bool BareCommand(string? command, string path) =>
-        string.Equals(command?.Trim(), path, StringComparison.OrdinalIgnoreCase) && !path.Contains(' ') ||
-        string.Equals(command?.Trim(), "\"" + path + "\"", StringComparison.OrdinalIgnoreCase);
+    internal static bool BareCommand(string? command, string path)
+    {
+        if (string.IsNullOrWhiteSpace(command)) return false;
+        var executable = command.Trim();
+        if (executable.Length > 1 && executable[0] == '"' && executable[^1] == '"')
+            executable = executable[1..^1];
+        else if (executable.Any(char.IsWhiteSpace)) return false;
+        return executable.Equals(path, StringComparison.OrdinalIgnoreCase) ||
+            executable.Equals(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase);
+    }
 
     private static object Stop(JsonElement args, bool restart)
     {
@@ -363,7 +401,7 @@ static class NativeOperations
                         Desktop = @"winsta0\default",
                     };
                     Terminate(process);
-                    if (!CreateProcessAsUser(primary, path, new StringBuilder(""" + path + """),
+                    if (!CreateProcessAsUser(primary, path, new StringBuilder("\"" + path + "\""),
                         IntPtr.Zero, IntPtr.Zero, false, 0x400, environment,
                         Path.GetDirectoryName(path), ref startup, out var launched))
                         throw new NativeFailure("restart_launch_failed");
@@ -483,7 +521,26 @@ static class NativeOperations
         var executable = Executable.Match(Environment.ExpandEnvironmentVariables(image ?? ""));
         if (!executable.Success) return true;
         var path = executable.Groups[2].Value + executable.Groups[3].Value;
-        return ProtectedFile(path) || SecurityService.IsMatch(path);
+        if (!ProtectedFile(path))
+        {
+            using var hostedParameters = key.OpenSubKey("Parameters");
+            return hostedParameters?.GetValue("ServiceDll") is string module && ProtectedFile(module);
+        }
+        // These ordinary inbox services remain subject to SCM rights and dependency checks.
+        if (name.Equals("Spooler", StringComparison.OrdinalIgnoreCase) && IsSystemExecutable(path, "spoolsv.exe") ||
+            name.Equals("WSearch", StringComparison.OrdinalIgnoreCase) && IsSystemExecutable(path, "SearchIndexer.exe"))
+            return false;
+        if (!IsSystemExecutable(path, "svchost.exe")) return true;
+        var dll = name.ToLowerInvariant() switch
+        {
+            "audiosrv" => "Audiosrv.dll",
+            "audioendpointbuilder" => "AudioEndpointBuilder.dll",
+            "sysmain" => "sysmain.dll",
+            _ => null,
+        };
+        if (dll is null) return true;
+        using var parameters = key.OpenSubKey("Parameters");
+        return parameters?.GetValue("ServiceDll") is not string hosted || !IsSystemExecutable(hosted, dll);
     }
 
     private static string[] ServiceDependencies(ServiceController controller)
@@ -619,6 +676,14 @@ static class NativeOperations
                 rows = sessions.Select(session => new
                 {
                     source = "windows_session",
+                    target = SessionTarget(session),
+                    actions = session.State switch
+                    {
+                        "active" when session.Transport == "rdp" => new[] { "session_notify", "session_disconnect", "session_logoff" },
+                        "locked" when session.Transport == "rdp" => new[] { "session_disconnect", "session_logoff" },
+                        "active" => new[] { "session_notify", "session_logoff" },
+                        _ => new[] { "session_logoff" },
+                    },
                     values = new
                     {
                         session.SessionId, session.Username, session.Transport, session.State,
@@ -645,7 +710,7 @@ static class NativeOperations
             "network" => [
                 ("Win32_NetworkAdapter", "Name,MACAddress,NetConnectionStatus,Speed", "PhysicalAdapter=TRUE"),
                 ("Win32_NetworkAdapterConfiguration", "Description,MACAddress,IPAddress,IPSubnet,DefaultIPGateway,DNSServerSearchOrder,DHCPEnabled", "IPEnabled=TRUE"),
-                ("Win32_IP4RouteTable", "Destination,Mask,NextHop,Metric1", null),
+                ("MSFT_NetRoute", "DestinationPrefix,NextHop,InterfaceIndex,RouteMetric,AddressFamily", null),
                 ("MSFT_NetTCPConnection", "LocalAddress,LocalPort,RemoteAddress,RemotePort,State,OwningProcess", null),
             ],
             "disks" => [
@@ -656,11 +721,11 @@ static class NativeOperations
             "updates" => [("Win32_QuickFixEngineering", "HotFixID,Description,InstalledOn", null)],
             "printers" => [
                 ("Win32_Printer", "Name,DriverName,PortName,PrinterStatus,WorkOffline", null),
-                ("Win32_PrintJob", "Name,JobId,JobStatus,Status,TimeSubmitted", null),
             ],
             _ => throw new InvalidDataException(),
         };
         var rows = new List<object>();
+        var printerRows = new List<Dictionary<string, string?>>();
         var timer = Stopwatch.StartNew();
         var unavailable = new List<string>();
         var truncated = false;
@@ -679,7 +744,7 @@ static class NativeOperations
                 {
                     "Win32_Tpm" => @"\\.\root\cimv2\Security\MicrosoftTpm",
                     "Win32_EncryptableVolume" => @"\\.\root\cimv2\Security\MicrosoftVolumeEncryption",
-                    "MSFT_NetTCPConnection" => @"\\.\root\StandardCimv2",
+                    "MSFT_NetTCPConnection" or "MSFT_NetRoute" => @"\\.\root\StandardCimv2",
                     "MSFT_PhysicalDisk" => @"\\.\root\Microsoft\Windows\Storage",
                     _ => @"\\.\root\cimv2",
                 };
@@ -703,11 +768,49 @@ static class NativeOperations
                                 null => null,
                                 var value => Convert.ToString(value, CultureInfo.InvariantCulture),
                             }, 256));
+                        if (source.Class == "MSFT_NetTCPConnection" &&
+                            int.TryParse(values["OwningProcess"], out var ownerPid))
+                        {
+                            values["ProcessName"] = ProcessField(() =>
+                            {
+                                using var process = Process.GetProcessById(ownerPid);
+                                return Bound(process.ProcessName, 256);
+                            });
+                        }
+                        if (source.Class == "Win32_Printer") printerRows.Add(values);
                         rows.Add(new { source = source.Class, values });
                     }
                 }
             }
             catch (Exception error) when (MissingProcessData(error)) { unavailable.Add(source.Class); }
+        }
+        if (category == "printers")
+        {
+            try
+            {
+                var jobs = PrintJobs(out var partial);
+                truncated |= partial;
+                if (!partial)
+                {
+                    var counts = jobs.GroupBy(job => job.Printer, StringComparer.OrdinalIgnoreCase)
+                        .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase);
+                    foreach (var printer in printerRows)
+                        if (printer.TryGetValue("Name", out var name) && name is not null)
+                            printer["QueueCount"] = counts.GetValueOrDefault(name).ToString(CultureInfo.InvariantCulture);
+                }
+                var defaultPrinter = ProcessField(ReadDefaultPrinter);
+                foreach (var printer in printerRows)
+                    if (defaultPrinter is not null && printer.TryGetValue("Name", out var name) &&
+                        string.Equals(name, defaultPrinter, StringComparison.OrdinalIgnoreCase))
+                        printer["DefaultForActiveUser"] = "true";
+                rows.AddRange(jobs.Select(job => new
+                {
+                    source = "Win32_PrintJob",
+                    job.Target,
+                    values = new { name = job.Printer, job.JobId, job.Status, job.Submitted },
+                }));
+            }
+            catch (Exception error) when (MissingProcessData(error)) { unavailable.Add("Win32_PrintJob"); }
         }
         if (category is "updates" or "hardware")
         {
@@ -898,6 +1001,9 @@ static class NativeOperations
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool IsProcessCritical(SafeProcessHandle handle, [MarshalAs(UnmanagedType.Bool)] out bool critical);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessInformation(SafeProcessHandle handle, int informationClass, out uint data, uint length);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool QueryFullProcessImageName(SafeProcessHandle handle, int flags, [Out] char[] path, ref int length);

@@ -930,6 +930,10 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         ).fetchone()
         if row is None:
             raise HTTPException(404, "Device unavailable")
+        if programs and row["metrics"] and row["metrics"].get("programs"):
+            from software_gpo import decorate_device_programs
+
+            decorate_device_programs(db, device_id, row["metrics"]["programs"])
         write_audit(db, user["username"],
                     "read_device_programs" if programs else "read_device_monitoring", device_id, "allowed")
         return row

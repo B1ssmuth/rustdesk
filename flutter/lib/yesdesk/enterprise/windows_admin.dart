@@ -42,6 +42,10 @@ class WindowsAdmin {
   Future<Map> powerStatus(String jobId) async =>
       await request('$_nativePath/jobs/$jobId') as Map;
 
+  Future<Map> softwareHistory(int offset) async =>
+      await request('$_nativePath/software-history',
+          query: {'offset': offset.toString()}) as Map;
+
   Future<Map<String, dynamic>> _runNative(String operation,
       Map<String, dynamic> arguments, bool Function()? active) async {
     if (deviceId == null) throw const WindowsAdminFailure('agent_unsupported');
@@ -60,11 +64,18 @@ class WindowsAdmin {
         'service_mode',
         'power_restart',
         'power_shutdown',
+        'print_cancel',
+        'session_notify',
+        'session_disconnect',
+        'session_logoff',
+        'software_remove',
       }.contains(operation),
     }) as Map;
     final path = '$_nativePath/jobs/' + (queued['id'] as String);
     final waiting = Stopwatch()..start();
-    while (waiting.elapsed < const Duration(seconds: 95)) {
+    final timeout =
+        Duration(seconds: operation == 'software_remove' ? 200 : 95);
+    while (waiting.elapsed < timeout) {
       if (active?.call() == false) throw const WindowsAdminFailure('cancelled');
       final status = await request(path) as Map;
       switch (status['state']) {
@@ -77,11 +88,17 @@ class WindowsAdmin {
           return {
             ...Map<String, dynamic>.from(result),
             'result_audited': true,
+            if (operation == 'software_remove') 'state': status['state'],
             if (operation == 'power_restart' || operation == 'power_shutdown')
               'job_id': queued['id'],
           };
         case 'failed':
           final result = status['result'];
+          if (operation == 'software_remove' &&
+              result is Map &&
+              result.containsKey('exit_code')) {
+            return {...Map<String, dynamic>.from(result), 'state': 'failed'};
+          }
           final code = result is Map ? result['code'] : null;
           throw WindowsAdminFailure(code is String ? code : 'operation_failed');
         case 'cancelled':
@@ -89,6 +106,15 @@ class WindowsAdmin {
         case 'expired':
           throw const WindowsAdminFailure('job_expired');
         case 'unconfirmed':
+          final result = status['result'];
+          if (operation == 'software_remove' &&
+              result is Map &&
+              result.containsKey('exit_code')) {
+            return {
+              ...Map<String, dynamic>.from(result),
+              'state': 'unconfirmed'
+            };
+          }
           throw const WindowsAdminFailure('job_unconfirmed');
         case 'queued':
         case 'running':
@@ -339,6 +365,18 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
   if (error is WindowsAdminFailure) {
     return switch (error.code) {
       'cancelled' => null,
+      'target_changed' => text('The target changed. Refresh the list.',
+          'Объект изменился. Обновите список.'),
+      'network_scope' => text('The destination is outside corporate policy.',
+          'Адрес назначения вне разрешённой корпоративной области.'),
+      'result_unconfirmed' => text(
+          'Windows accepted the request. The final state is unconfirmed.',
+          'Windows приняла запрос. Итоговое состояние не подтверждено.'),
+      'software_policy' => text(
+          'The product or its approved removal method changed.',
+          'Продукт или разрешённый способ удаления изменился.'),
+      'installer_busy' => text('The previous installer is still running.',
+          'Предыдущий установщик ещё работает.'),
       'agent_unsupported' => text('An enrolled agent is required.',
           'Требуется зарегистрированный агент.'),
       'job_revoked' => text('The job was revoked before execution.',

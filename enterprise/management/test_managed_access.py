@@ -444,6 +444,111 @@ class ManagedAccessTests(unittest.TestCase):
                            (shutdown,))
             self.assertEqual(cli.get(route + f"/jobs/{shutdown}", headers=auth).json()["state"], "unconfirmed")
 
+        target = "a" * 64
+        self.assertEqual(queue("print_cancel", confirmed=True, arguments={"target": target}).status_code, 409)
+        agent = {**agent, "X-Yesdesk-Native-Protocol": "2"}
+        self.assertIsNone(poll())
+        self.assertTrue(cli.get(route, headers=auth).json()["extended"])
+        self.assertEqual(queue("print_cancel", arguments={"target": target}).status_code, 422)
+        self.assertEqual(queue("session_logoff", confirmed=True, arguments={
+            "session": 1, "target": target, "message": "unexpected",
+        }).status_code, 422)
+        self.assertEqual(queue("session_notify", confirmed=True, arguments={
+            "session": 0, "target": target, "message": "message",
+        }).status_code, 422)
+
+        with patch.dict(os.environ, {"YESDESK_WINDOWS_PING_NETWORKS": "10.10.0.0/16,2001:db8:20::/64",
+                                     "YESDESK_WINDOWS_DNS_SUFFIXES": "corp.test"}):
+            self.assertEqual(queue("network_ping", arguments={"target": "10.10.255.255"}).status_code, 403)
+            self.assertEqual(queue("network_ping", arguments={"target": "192.0.2.1"}).status_code, 403)
+            self.assertEqual(queue("network_dns", arguments={"target": "notcorp.test"}).status_code, 403)
+            dns = enqueue("network_dns", arguments={"target": "NODE.CORP.TEST."})
+            signed = json.loads(base64.b64decode(poll()["payload"]))
+            self.assertEqual(signed["arguments"], {"target": "node.corp.test", "scope": "corp.test"})
+            self.assertEqual(cli.post(agent_route + f"/jobs/{dns}/result", headers=agent, json={
+                "nonce": nonce, "outcome": "completed", "data": {"status": "Resolved", "addresses": ["10.10.0.2"]},
+            }).status_code, 200)
+            ping = enqueue("network_ping", arguments={"target": "2001:db8:20::1"})
+            with patch.dict(os.environ, {"YESDESK_WINDOWS_PING_NETWORKS": ""}):
+                self.assertIsNone(poll())
+            self.assertEqual(cli.get(route + "/jobs/" + ping, headers=auth).json()["state"], "cancelled")
+
+        actions = [
+            ("print_cancel", {"target": target}),
+            ("session_disconnect", {"session": 4, "target": target}),
+            ("session_logoff", {"session": 4, "target": target}),
+            ("session_notify", {"session": 4, "target": target, "message": "Maintenance"}),
+        ]
+        for operation, args in actions:
+            selected = enqueue(operation, confirmed=True, arguments=args)
+            signed = json.loads(base64.b64decode(poll()["payload"]))
+            self.assertEqual((signed["operation"], signed["arguments"]), (operation, args))
+            self.assertEqual(cli.post(agent_route + f"/jobs/{selected}/result", headers=agent, json={
+                "nonce": nonce, "outcome": "failed", "code": "result_unconfirmed",
+            }).status_code, 200)
+            self.assertEqual(cli.get(route + "/jobs/" + selected, headers=auth).json()["state"], "unconfirmed")
+
+        old_roles = member.return_value
+        try:
+            member.return_value = {"workstations"}
+            self.assertEqual(queue("software_candidates").status_code, 403)
+            member.return_value = {"workstations", "deployment"}
+            candidate = enqueue("software_candidates")
+            self.assertIsNotNone(poll())
+            msi_code = str(uuid4())
+            exe_target = "b" * 64
+            rows = [
+                {"target": target, "name": "Fixture MSI", "version": "1.0", "publisher": "Fixture",
+                 "kind": "msi", "product_code": msi_code},
+                {"target": exe_target, "name": "Fixture EXE", "version": "1.0", "publisher": "Fixture",
+                 "kind": "exe", "product_code": None},
+            ]
+            self.assertEqual(cli.post(agent_route + f"/jobs/{candidate}/result", headers=agent, json={
+                "nonce": nonce, "outcome": "completed", "data": {"rows": rows},
+            }).status_code, 200)
+            choices = cli.get(route + "/jobs/" + candidate, headers=auth).json()["result"]
+            self.assertEqual(choices["candidate_job"], candidate)
+            msi_args = {"target": target, "candidate_job": candidate}
+            self.assertEqual(queue("software_remove", arguments=msi_args).status_code, 422)
+            self.assertEqual(queue("software_remove", confirmed=True, arguments={
+                **msi_args, "command": "ignored",
+            }).status_code, 422)
+            with patch("native_windows.live_gpsi_codes", return_value={msi_code}):
+                self.assertEqual(queue("software_remove", confirmed=True, arguments=msi_args).status_code, 409)
+            removal = enqueue("software_remove", confirmed=True, arguments=msi_args)
+            signed = json.loads(base64.b64decode(poll()["payload"]))
+            self.assertEqual(signed["arguments"], {"target": target})
+            report = agent_route + f"/jobs/{removal}/result"
+            result = {"removed": True, "exit_code": 3010, "timed_out": False, "reboot_required": True}
+            self.assertEqual(cli.post(report, headers=agent, json={
+                "nonce": nonce, "outcome": "completed", "data": result,
+            }).status_code, 200)
+            self.assertEqual(cli.get(route + "/jobs/" + removal, headers=auth).json()["state"], "scheduled")
+            inventory = {
+                "machine_guid": device_id, "uptime_seconds": 1, "software_scanned": True,
+                "software_identity_version": 1, "programs": [], "programs_truncated": True,
+                "booted_at": datetime.now(timezone.utc).isoformat(), "gpus": [], "mac_addresses": [], "disks": [],
+            }
+            self.assertEqual(cli.post("/v2/agents/monitoring", headers=agent, json=inventory).status_code, 200)
+            self.assertEqual(cli.get(route + "/jobs/" + removal, headers=auth).json()["state"], "scheduled")
+            self.assertEqual(cli.post("/v2/agents/monitoring", headers=agent,
+                                      json={**inventory, "programs_truncated": False}).status_code, 200)
+            observed = cli.get(route + "/jobs/" + removal, headers=auth).json()
+            self.assertEqual(observed["state"], "completed")
+            self.assertTrue(observed["result"]["inventory_confirmed"])
+            exe = enqueue("software_remove", confirmed=True, arguments={"target": exe_target, "candidate_job": candidate})
+            self.assertIsNotNone(poll())
+            self.assertEqual(cli.post(agent_route + f"/jobs/{exe}/result", headers=agent, json={
+                "nonce": nonce, "outcome": "completed", "data": {
+                    "removed": False, "exit_code": None, "timed_out": True, "reboot_required": False,
+                },
+            }).status_code, 200)
+            history = cli.get(route + "/software-history", headers=auth).json()["rows"]
+            self.assertEqual([(row["product"]["kind"], row["state"]) for row in history],
+                             [("exe", "unconfirmed"), ("msi", "completed")])
+        finally:
+            member.return_value = old_roles
+
         distinct = [enqueue("events_system", arguments={"eventId": event_id})
                     for event_id in range(8)]
         self.assertEqual(len(set(distinct)), 8)
