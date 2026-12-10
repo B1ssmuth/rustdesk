@@ -1275,7 +1275,7 @@ impl TerminalServiceProxy {
         )?;
 
         if !open.windows_shell.is_empty() {
-            if let Err(error) = output_pipe.startup(remaining()) {
+            if let Err(error) = output_pipe.startup(open.terminal_id, remaining()) {
                 if startup_error(&error).0 == "helper_ready" &&
                     !is_helper_process_running(helper_process_guard.as_raw())
                 {

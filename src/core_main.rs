@@ -37,8 +37,13 @@ pub fn core_main() -> Option<Vec<String>> {
             if !crate::platform::windows::bootstrap() {
                 std::process::exit(terminal_helper::helper_exit_status("helper_bootstrap", 0));
             }
-            hbb_common::init_log(false, "terminal-helper");
-            if let Err(error) = terminal_helper::run_terminal_helper(&args.collect::<Vec<_>>()) {
+            let args = args.collect::<Vec<_>>();
+            // The corporate helper reports to the service over the startup pipe,
+            // including when no operator profile or writable log directory exists.
+            if args.len() == 5 {
+                hbb_common::init_log(false, "terminal-helper");
+            }
+            if let Err(error) = terminal_helper::run_terminal_helper(&args) {
                 let (stage, code) = terminal_helper::startup_error(&error);
                 log::error!("Terminal helper stage={stage} code={code}");
                 std::process::exit(terminal_helper::helper_exit_status(stage, code));

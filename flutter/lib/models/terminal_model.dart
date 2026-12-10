@@ -517,6 +517,8 @@ class TerminalModel with ChangeNotifier {
           'helper_arguments' ||
           'helper_bootstrap' ||
           'helper_loader' ||
+          'helper_desktop' ||
+          'helper_session' ||
           'helper_create' ||
           'helper_environment' ||
           'helper_job' ||

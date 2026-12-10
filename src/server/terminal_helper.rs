@@ -606,49 +606,100 @@ impl ServerPipe {
         }
     }
 
-    pub fn startup(&mut self, timeout_ms: u32) -> Result<()> {
-        let mut frame = [0u8; 8];
-        let mut offset = 0;
+    pub fn startup(&mut self, terminal_id: i32, timeout_ms: u32) -> Result<()> {
         let started = std::time::Instant::now();
-        while offset < frame.len() {
-            let remaining = timeout_ms.saturating_sub(started.elapsed().as_millis() as u32);
-            let count = self.transfer(Some(&mut frame[offset..]), &[], remaining)
-                .context("helper_ready")?;
-            if count == 0 { return Err(anyhow!("helper_ready")); }
-            offset += count;
+        let mut progress = StartupProgress::default();
+        loop {
+            let mut frame = [0u8; 8];
+            let mut offset = 0;
+            while offset < frame.len() {
+                let remaining = timeout_ms.saturating_sub(started.elapsed().as_millis() as u32);
+                let count = self.transfer(Some(&mut frame[offset..]), &[], remaining)
+                    .context("helper_ready")?;
+                if count == 0 {
+                    return Err(anyhow!("helper_ready"));
+                }
+                offset += count;
+            }
+            match progress.accept(frame)? {
+                StartupEvent::Entry(session) => log::info!(
+                    "Terminal id={terminal_id} stage=helper_entry helper_session={session}"
+                ),
+                StartupEvent::NonInteractive => log::info!(
+                    "Terminal id={terminal_id} stage=helper_desktop visible=false"
+                ),
+                StartupEvent::Ready => return Ok(()),
+            }
         }
-        decode_startup(frame)
     }
 }
 
-fn decode_startup(frame: [u8; 8]) -> Result<()> {
-    let code = i32::from_le_bytes(frame[4..].try_into().unwrap());
-    match &frame[..4] {
-        b"RDY1" if code == 0 => Ok(()),
-        b"PTY1" => Err(std::io::Error::from_raw_os_error(code)).context("conpty"),
-        b"CMD1" => Err(std::io::Error::from_raw_os_error(code)).context("shell_spawn"),
-        b"EXT1" => Err(std::io::Error::from_raw_os_error(code)).context("shell_exit"),
-        _ => Err(anyhow!("helper_ready")),
+#[derive(Default)]
+struct StartupProgress {
+    entered: bool,
+    noninteractive: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StartupEvent {
+    Entry(u32),
+    NonInteractive,
+    Ready,
+}
+
+impl StartupProgress {
+    fn accept(&mut self, frame: [u8; 8]) -> Result<StartupEvent> {
+        let data = u32::from_le_bytes(frame[4..].try_into().unwrap());
+        let code = data as i32;
+        match &frame[..4] {
+            b"ENT1" if !self.entered => {
+                self.entered = true;
+                Ok(StartupEvent::Entry(data))
+            }
+            b"NIS1" if self.entered && !self.noninteractive && code == 0 => {
+                self.noninteractive = true;
+                Ok(StartupEvent::NonInteractive)
+            }
+            b"RDY1" if self.noninteractive && code == 0 => Ok(StartupEvent::Ready),
+            b"DSK1" if self.entered => Err(std::io::Error::from_raw_os_error(code)).context("helper_desktop"),
+            b"PTY1" if self.noninteractive => Err(std::io::Error::from_raw_os_error(code)).context("conpty"),
+            b"CMD1" if self.noninteractive => Err(std::io::Error::from_raw_os_error(code)).context("shell_spawn"),
+            b"EXT1" if self.noninteractive => Err(std::io::Error::from_raw_os_error(code)).context("shell_exit"),
+            _ => Err(anyhow!("helper_ready")),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_helper_exit, decode_startup, helper_exit_status, startup_error};
+    use super::{decode_helper_exit, helper_exit_status, startup_error, StartupEvent, StartupProgress};
 
     #[test]
-    fn startup_reports_the_windows_stage_and_requires_ready_frame() {
-        assert!(decode_startup(*b"RDY1\0\0\0\0").is_ok());
-        let error = decode_startup(*b"PTY1\x05\0\0\0").unwrap_err();
+    fn startup_reports_windows_stages_and_requires_noninteractive_desktop() {
+        let mut progress = StartupProgress::default();
+        assert!(progress.accept(*b"RDY1\0\0\0\0").is_err());
+        assert_eq!(progress.accept(*b"ENT1\x03\0\0\0").unwrap(), StartupEvent::Entry(3));
+        assert!(progress.accept(*b"ENT1\x03\0\0\0").is_err());
+        assert!(progress.accept(*b"RDY1\0\0\0\0").is_err());
+        let error = progress.accept(*b"DSK1\x05\0\0\0").unwrap_err();
+        assert_eq!(startup_error(&error), ("helper_desktop", 5));
+        assert_eq!(progress.accept(*b"NIS1\0\0\0\0").unwrap(), StartupEvent::NonInteractive);
+        let error = progress.accept(*b"PTY1\x05\0\0\0").unwrap_err();
         assert_eq!(startup_error(&error), ("conpty", 5));
-        let error = decode_startup(*b"CMD1\x02\0\0\0").unwrap_err();
+        let error = progress.accept(*b"CMD1\x02\0\0\0").unwrap_err();
         assert_eq!(startup_error(&error), ("shell_spawn", 2));
-        assert!(decode_startup(*b"prompt##").is_err());
-        for stage in ["helper_arguments", "helper_bootstrap", "pipe_input", "pipe_output", "conpty_io"] {
+        assert!(progress.accept(*b"prompt##").is_err());
+        assert_eq!(progress.accept(*b"RDY1\0\0\0\0").unwrap(), StartupEvent::Ready);
+    }
+
+    #[test]
+    fn early_exit_preserves_loader_and_windows_status() {
+        for stage in ["helper_arguments", "helper_bootstrap", "pipe_input", "pipe_output",
+                      "conpty_io", "helper_desktop", "helper_session"] {
             assert_eq!(startup_error(&decode_helper_exit(helper_exit_status(stage, 5) as u32)), (stage, 5));
         }
         assert_eq!(startup_error(&decode_helper_exit(0x5945_007e)), ("helper_loader", 126));
-        assert_eq!(startup_error(&decode_helper_exit(0xc000_0135)), ("helper_exit", 0xc000_0135_u32 as i32));
+        assert_eq!(startup_error(&decode_helper_exit(0xc000_0142)), ("helper_exit", -1073741502));
     }
 }
 
@@ -677,6 +728,8 @@ pub fn helper_exit_status(stage: &str, code: i32) -> i32 {
         "pipe_input" => 0x5943,
         "pipe_output" => 0x5944,
         "conpty_io" => 0x5946,
+        "helper_desktop" => 0x5947,
+        "helper_session" => 0x5948,
         _ => return if code == 0 { 1 } else { code },
     };
     (tag << 16) | code.clamp(0, 0xffff)
@@ -690,6 +743,8 @@ fn decode_helper_exit(code: u32) -> hbb_common::anyhow::Error {
         0x5944 => "pipe_output",
         0x5945 => "helper_loader",
         0x5946 => "conpty_io",
+        0x5947 => "helper_desktop",
+        0x5948 => "helper_session",
         _ => return anyhow!(std::io::Error::from_raw_os_error(code as i32)).context("helper_exit"),
     };
     anyhow!(std::io::Error::from_raw_os_error((code & 0xffff) as i32)).context(stage)
@@ -759,6 +814,8 @@ pub fn startup_error(error: &hbb_common::anyhow::Error) -> (&'static str, i32) {
         "helper_arguments" => "helper_arguments",
         "helper_bootstrap" => "helper_bootstrap",
         "helper_loader" => "helper_loader",
+        "helper_desktop" => "helper_desktop",
+        "helper_session" => "helper_session",
         "conpty_io" => "conpty_io",
         "shell_exit" => "shell_exit",
         "helper_create" => "helper_create",
@@ -848,8 +905,14 @@ pub fn launch_terminal_helper_with_token(
     let token_session = unsafe {
         GetTokenInformation(token, TokenSessionId, Some((&mut session as *mut u32).cast()),
             std::mem::size_of::<u32>() as u32, &mut size)
-    }.is_ok().then_some(session);
-    log::info!("Terminal id={terminal_id} stage=helper_launch token_session={token_session:?}");
+    }.map(|_| session).map_err(win32_io);
+    let expected_session = if job.is_some() {
+        Some(token_session.context("helper_session")?)
+    } else {
+        token_session.ok()
+    };
+    let server_session = process_session(std::process::id()).ok();
+    log::info!("Terminal id={terminal_id} stage=helper_launch server_session={server_session:?} token_session={expected_session:?}");
 
     // Convert exe path to wide string for lpApplicationName
     let exe_path_wide: Vec<u16> = OsStr::new(exe_path.as_os_str())
@@ -869,6 +932,13 @@ pub fn launch_terminal_helper_with_token(
 
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    // NULL inherits the caller's desktop. An explicit empty string asks Windows
+    // to select the window station for the separate operator logon session.
+    // Keep the legacy helper path and the interactive desktop ACL untouched.
+    let mut default_for_logon = [0_u16];
+    if job.is_some() {
+        si.lpDesktop = PWSTR::from_raw(default_for_logon.as_mut_ptr());
+    }
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
@@ -925,6 +995,11 @@ pub fn launch_terminal_helper_with_token(
     let process = HelperProcessGuard::new(pi.hProcess, pi.dwProcessId);
     let thread = OwnedHandle::new(pi.hThread);
     if let Some(job) = &job {
+        let child_session = process_session(pi.dwProcessId).context("helper_session")?;
+        log::info!("Terminal id={terminal_id} stage=helper_created_suspended pid={} helper_session={child_session}", pi.dwProcessId);
+        if Some(child_session) != expected_session {
+            return Err(anyhow!("helper_session"));
+        }
         unsafe { AssignProcessToJobObject(job.as_raw(), process.as_raw()) }.map_err(win32_io).context("helper_job")?;
         if unsafe { ResumeThread(thread.as_raw()) } == u32::MAX {
             return Err(std::io::Error::last_os_error()).context("helper_resume");
@@ -949,6 +1024,38 @@ pub fn is_helper_process_running(handle: HANDLE) -> bool {
     wait_result != WAIT_OBJECT_0
 }
 
+fn process_session(pid: u32) -> std::io::Result<u32> {
+    let mut session = 0_u32;
+    let ok = unsafe { winapi::um::processthreadsapi::ProcessIdToSessionId(pid, &mut session) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(session)
+}
+
+fn verify_noninteractive_desktop() -> std::io::Result<()> {
+    use winapi::um::{processthreadsapi::GetCurrentThreadId, winuser::*};
+
+    let station = unsafe { GetProcessWindowStation() };
+    if station.is_null() || unsafe { GetThreadDesktop(GetCurrentThreadId()) }.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut flags: USEROBJECTFLAGS = unsafe { std::mem::zeroed() };
+    let mut returned = 0;
+    let ok = unsafe {
+        GetUserObjectInformationW(station.cast(), UOI_FLAGS as i32,
+            (&mut flags as *mut USEROBJECTFLAGS).cast(), std::mem::size_of_val(&flags) as u32,
+            &mut returned)
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if flags.dwFlags & WSF_VISIBLE != 0 {
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    Ok(())
+}
+
 /// Run terminal helper process
 /// Args: --terminal-helper <input_pipe_name> <output_pipe_name> <rows> <cols> <terminal_id>
 pub fn run_terminal_helper(args: &[String]) -> Result<()> {
@@ -963,16 +1070,24 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     if rows == 0 || cols == 0 || rows > i16::MAX as u16 || cols > i16::MAX as u16 {
         return Err(anyhow!("helper_arguments"));
     }
-    let mut session = 0;
-    let resolved = unsafe {
-        winapi::um::processthreadsapi::ProcessIdToSessionId(std::process::id(), &mut session)
-    } != 0;
+    let corporate = args.get(5).is_some();
+    let session = process_session(std::process::id());
     log::info!("Terminal id={terminal_id} stage=helper_entry pid={} session={:?}",
-        std::process::id(), resolved.then_some(session));
+        std::process::id(), session.as_ref().ok());
 
-    // Open named pipes (created by the service)
+    // Report startup through the existing PID-verified pipe. The operator
+    // profile and a writable log directory are not required.
     let input_pipe = open_pipe(input_pipe_name, true).context("pipe_input")?;
     let mut output_pipe = open_pipe(output_pipe_name, false).context("pipe_output")?;
+    if corporate {
+        let session = session.context("helper_session")?;
+        helper_startup_frame(&mut output_pipe, b"ENT1", session as i32).context("helper_ready")?;
+        if let Err(error) = verify_noninteractive_desktop() {
+            let _ = helper_startup_frame(&mut output_pipe, b"DSK1", error.raw_os_error().unwrap_or(0));
+            return Err(error).context("helper_desktop");
+        }
+        helper_startup_frame(&mut output_pipe, b"NIS1", 0).context("helper_ready")?;
+    }
 
     // Create ConPTY and shell
     let pty_size = PtySize {
@@ -983,7 +1098,6 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     };
 
     let pty_system = portable_pty::native_pty_system();
-    let corporate = args.get(5).is_some();
     log::info!("Terminal id={terminal_id} stage=conpty");
     let pty_pair = match pty_system.openpty(pty_size) {
         Ok(pty) => pty,
