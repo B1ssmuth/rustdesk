@@ -78,8 +78,15 @@ class ManagedKerberosTests(unittest.TestCase):
         message.message = self.payload.model_copy(
             update={"sent_at": self.payload.sent_at - 61},
         ).model_dump_json().encode()
-        with self.assertRaisesRegex(KerberosDenied, "^freshness$"):
+        with self.assertRaisesRegex(KerberosDenied, "^freshness$") as stale:
             authenticate(self.acceptor, self.envelope)
+        self.assertEqual(stale.exception.skew, "behind")
+        message.message = self.payload.model_copy(
+            update={"sent_at": self.payload.sent_at + 120},
+        ).model_dump_json().encode()
+        with self.assertRaises(KerberosDenied) as future:
+            authenticate(self.acceptor, self.envelope)
+        self.assertEqual(future.exception.skew, "ahead")
 
     def test_context_must_complete_with_kerberos_and_no_reply(self):
         for complete, mech, reply, stage in (

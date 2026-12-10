@@ -78,6 +78,31 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
     super.dispose();
   }
 
+  String _deploymentError(Object error) {
+    if (error is CorporateApiError) {
+      return switch (error.detail) {
+        'msi_signature_invalid' => t(
+            'The MSI signature is damaged or could not be validated.',
+            'Подпись MSI повреждена или её проверка не пройдена.'),
+        'msi_signature_untrusted' => t(
+            'The MSI signing certificate chain is untrusted.',
+            'Цепочка сертификатов подписи MSI не является доверенной.'),
+        'msi_signing_ca_unavailable' => t(
+            'The configured signing CA is unavailable.',
+            'Настроенный сертификат проверки подписи недоступен.'),
+        'msi_unsigned_confirmation_required' => t(
+            'Confirm the unsigned package warning.',
+            'Подтвердите предупреждение о неподписанном MSI.'),
+        _ => softwareError(error),
+      };
+    }
+    return softwareError(error);
+  }
+
+  String get _unsignedWarning => t(
+      'This MSI has no digital signature. Verify its publisher and SHA-256 through a trusted source before continuing.',
+      'У MSI отсутствует цифровая подпись. Перед продолжением сверьте издателя и SHA-256 по доверенному источнику.');
+
   Future<void> _execute(Future<void> Function() action) async {
     if (_busy) return;
     setState(() {
@@ -87,7 +112,7 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
     try {
       await action();
     } catch (error) {
-      if (mounted) setState(() => _error = softwareError(error));
+      if (mounted) setState(() => _error = _deploymentError(error));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -312,25 +337,39 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
       });
       if (!mounted || values == null) return;
       await _execute(() async {
-        await widget.session.uploadInstaller(
-            '/v2/software/products/${row['id']}/packages',
-            File(file.path!),
-            {...values, 'filename': file.name});
+        final path = '/v2/software/products/${row['id']}/packages';
+        final installer = File(file.path!);
+        final query = {...values, 'filename': file.name};
+        try {
+          await widget.session.uploadInstaller(path, installer, query);
+        } on CorporateApiError catch (error) {
+          if (error.detail != 'msi_unsigned_confirmation_required') rethrow;
+          if (!mounted ||
+              !await _confirm(
+                  t('Upload unsigned MSI', 'Загрузить неподписанный MSI'),
+                  _unsignedWarning)) return;
+          if (!mounted) return;
+          await widget.session.uploadInstaller(
+              path, installer, {...query, 'accept_unsigned': 'true'});
+        }
         await _fetch();
       });
     } catch (error) {
-      if (mounted) setState(() => _error = softwareError(error));
+      if (mounted) setState(() => _error = _deploymentError(error));
     }
   }
 
   Future<void> _approve(Map row) async {
+    final unsigned = row['signature_verified'] == false;
+    final warning = unsigned ? '\n\n$_unsignedWarning' : '';
     if (!await _confirm(t('Approve package', 'Утвердить пакет'),
-        '${row['original_name']} · ${row['version']}\nSHA-256 ${row['sha256']}'))
+        '${row['original_name']} · ${row['version']}\nSHA-256 ${row['sha256']}$warning')) {
       return;
+    }
     if (!mounted) return;
     await _execute(() async {
       await widget.api('/v2/software/packages/${row['id']}/approve',
-          method: 'POST');
+          method: 'POST', query: {if (unsigned) 'accept_unsigned': 'true'});
       await _fetch();
     });
   }
@@ -402,7 +441,7 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
       output = null;
       await staging.rename(path);
     } catch (error) {
-      if (mounted) setState(() => _error = softwareError(error));
+      if (mounted) setState(() => _error = _deploymentError(error));
     } finally {
       try {
         await output?.close();
@@ -541,7 +580,7 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
       await widget.api('/v2/software/jobs/$id/$next', method: 'POST');
       if (mounted) await _showJob(id);
     } catch (error) {
-      if (mounted) setState(() => _error = softwareError(error));
+      if (mounted) setState(() => _error = _deploymentError(error));
     }
   }
 
@@ -627,23 +666,31 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
       dense: true,
       title: Text(
           '${row['original_name']} · ${row['version']} · ${row['architecture']}'),
-      subtitle: Text(!msi
-          ? t('MSI required', 'Требуется MSI-пакет')
-          : approved
-              ? t('Approved', 'Утверждён')
-              : pilot
-                  ? t('Pilot approval only', 'Утверждён только для пилота')
-                  : t('Awaiting approval', 'Ожидает утверждения')),
+      subtitle: Text((!msi
+              ? t('MSI required', 'Требуется MSI-пакет')
+              : approved
+                  ? t('Approved', 'Утверждён')
+                  : pilot
+                      ? t('Pilot approval only', 'Утверждён только для пилота')
+                      : t('Awaiting approval', 'Ожидает утверждения')) +
+          (msi && row['signature_verified'] == false
+              ? ' · ${t('Unsigned MSI', 'Неподписанный MSI')}'
+              : '')),
       onTap: () => _message(
           t('Package details', 'Пакет'),
           '${row['original_name']}\nSHA-256 ${row['sha256']}\nProductCode ${row['msi_product_code'] ?? '—'}'
           '\nUpgradeCode ${row['msi_upgrade_code'] ?? '—'}\n${row['supported_os'] ?? ''}'
           '\n${row['added_by']} · ${formatYesDeskTime(row['added_at'], seconds: true)}'),
       trailing: Wrap(spacing: 4, children: [
-        if (msi && !approved && _can('approve'))
+        if (msi &&
+            !approved &&
+            _can('approve') &&
+            row['approval_mode'] != 'unavailable')
           TextButton(
               onPressed: _busy ? null : () => _approve(row),
-              child: Text(t('Approve', 'Утвердить'))),
+              child: Text(row['approval_mode'] == 'pilot'
+                  ? t('Approve for pilot', 'Утвердить для пилота')
+                  : t('Approve', 'Утвердить'))),
         if ((approved || (pilot && pilotActive)) && _can('deploy'))
           PopupMenuButton<String>(
             onSelected: (action) => _assign(row, action),
@@ -800,7 +847,7 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
         ),
       );
     } catch (error) {
-      if (mounted) setState(() => _error = softwareError(error));
+      if (mounted) setState(() => _error = _deploymentError(error));
     }
   }
 
@@ -914,8 +961,8 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
         'volume' => t('Mount the package volume and grant read/write access.',
             'Подключите том пакетов и выдайте права чтения и записи.'),
         'msi_verification' => t(
-            'Configure the MSI tools and signing CA bundle.',
-            'Настройте средства проверки MSI и цепочку доверия подписи.'),
+            'Configure the MSI inspection and signature tools.',
+            'Настройте средства проверки MSI и подписи.'),
         'gpo_scope' => t(
             'Configure a dedicated GPO, OU and computer security group.',
             'Настройте выделенную GPO, подразделение OU и группу компьютеров.'),
@@ -956,9 +1003,18 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
           ListTile(
               title: Text(t('Signature and MSI validation',
                   'Проверка подписи и формата MSI')),
-              subtitle: Text(settings['verifiers_ready'] == true
-                  ? t('configured', 'настроено')
-                  : t('unavailable', 'недоступно'))),
+              subtitle: Text(settings['verifiers_ready'] != true
+                  ? t('Verification tools unavailable',
+                      'Средства проверки недоступны')
+                  : switch (settings['msi_trust']) {
+                      'configured' => t('Corporate trust bundle',
+                          'Корпоративная цепочка доверия'),
+                      'system' =>
+                        t('System trust store', 'Системное хранилище доверия'),
+                      'unavailable' => t('Configured trust bundle unavailable',
+                          'Настроенная цепочка доверия недоступна'),
+                      _ => t('Configured', 'Настроено'),
+                    })),
         ],
         for (final scope in _scopes)
           ListTile(

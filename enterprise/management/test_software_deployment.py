@@ -29,7 +29,7 @@ class PackageInspectionTests(unittest.TestCase):
             properties = (f"header\nheader\nheader\nProductCode\t{product}\n"
                           f"UpgradeCode\t{upgrade}\nProductName\tFixture\nProductVersion\t2.4.0\n")
             with patch("software_deployment.command", side_effect=[properties, "Template: x64;0", "Property"]), \
-                    patch("software_deployment.verify_signature") as signature:
+                    patch("software_deployment.verify_signature", return_value=True) as signature:
                 self.assertEqual(inspect_package(msi, "msi", "2.4.0", "x64")[:2], (product, upgrade))
                 signature.assert_called_once_with(msi)
             with patch("software_deployment.command", side_effect=[properties, "Template: x64;0"]):
@@ -143,7 +143,7 @@ class SoftwareCatalogTests(unittest.TestCase):
             }
             with patch.dict(os.environ, pilot_config), \
                     patch("software_gpo.configuration", return_value=("DC=example,DC=test", [pilot_scope])), \
-                    patch("software_deployment.verify_signature"):
+                    patch("software_deployment.verify_signature", return_value=True):
                 approved_pilot = client.post(approval, headers=up)
                 self.assertEqual(approved_pilot.status_code, 200, approved_pilot.text)
                 self.assertTrue(approved_pilot.json()["pilot"])
@@ -168,7 +168,7 @@ class SoftwareCatalogTests(unittest.TestCase):
             self.assertEqual(client.get("/v2/audit", headers=ap).status_code, 200)
             memberships[roles[approver]] = {"package_approval"}
             self.assertEqual(client.get("/v2/audit", headers=ap).status_code, 403)
-            with patch("software_deployment.verify_signature"):
+            with patch("software_deployment.verify_signature", return_value=True):
                 approved = client.post(approval, headers=ap)
             self.assertEqual(approved.status_code, 200, approved.text)
             self.assertTrue(approved.json()["unc"].endswith(package["sha256"] + ".msi"))
@@ -180,6 +180,30 @@ class SoftwareCatalogTests(unittest.TestCase):
             self.assertEqual(client.post(path, headers=upload, params=params, content=b"test-msi").status_code, 403)
             memberships[roles[approver]].add("deployment")
             self.verify_assignment(client, ap, package["id"], approved.json()["unc"], first)
+
+            memberships[roles[uploader]].add("deployment")
+            unsigned_params = {**params, "version": "2.5.0"}
+            with patch("software_deployment.inspect_package", return_value=(uuid4(), *metadata[1:4], False)):
+                refused = client.post(path, headers=upload, params=unsigned_params, content=b"unsigned-msi")
+                self.assertEqual(refused.json()["detail"], "msi_unsigned_confirmation_required")
+                accepted = client.post(path, headers=upload, params={**unsigned_params, "accept_unsigned": True},
+                                       content=b"unsigned-msi")
+            self.assertEqual(accepted.status_code, 201, accepted.text)
+            self.assertEqual(accepted.json()["signature"], "unsigned")
+            unsigned_id = accepted.json()["id"]
+            approve_unsigned = f"/v2/software/packages/{unsigned_id}/approve"
+            self.assertEqual(client.post(approve_unsigned, headers=up, params={"accept_unsigned": True}).status_code, 409)
+            with patch("software_deployment.verify_signature", return_value=False):
+                refused = client.post(approve_unsigned, headers=ap)
+                self.assertEqual(refused.json()["detail"], "msi_unsigned_confirmation_required")
+                published = client.post(approve_unsigned, headers=ap, params={"accept_unsigned": True})
+            self.assertEqual(published.status_code, 200, published.text)
+            self.assertTrue(published.json()["unc"].endswith(accepted.json()["sha256"] + ".msi"))
+            with psycopg.connect(database_url()) as db:
+                events = db.execute("SELECT outcome FROM audit WHERE target=%s", (unsigned_id,)).fetchall()
+                self.assertTrue({("unsigned",), ("unsigned_warning_accepted",), ("unsigned_approved",)}
+                                .issubset(events))
+
 
     def verify_assignment(self, client, headers, package_id, unc, product_code, *, pilot=False):
         computer, sid = uuid4(), f"S-1-5-21-99-42-10-{uuid4().int % 2**32}"

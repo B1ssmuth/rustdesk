@@ -38,10 +38,11 @@ class ManagedEnrollment(AutoEnrollment):
 
 
 class KerberosDenied(ValueError):
-    def __init__(self, stage, *, gss_status=None):
+    def __init__(self, stage, *, gss_status=None, skew=None):
         super().__init__(stage)
         self.stage = stage
         self.gss_status = gss_status
+        self.skew = skew
 
 
 def configured_acceptor():
@@ -92,11 +93,12 @@ def authenticate(acceptor, envelope):
     except ValueError:
         raise KerberosDenied(stage) from None
 
-    if abs(int(time.time()) - payload.sent_at) > 60:
-        raise KerberosDenied("freshness")
     account = initiator.split("@", 1)[0]
     if account.casefold() != (payload.hostname + "$").casefold():
         raise KerberosDenied("hostname_binding")
+    skew = payload.sent_at - int(time.time())
+    if abs(skew) > 60:
+        raise KerberosDenied("freshness", skew="ahead" if skew > 0 else "behind")
     return account, payload
 
 
@@ -198,6 +200,9 @@ def install_route(app, get_db, acceptor, max_age):
         except ClientDisconnect:
             raise HTTPException(400, "client_disconnected") from None
         except KerberosDenied as error:
+            if error.stage == "freshness":
+                log.info("managed_enroll outcome=kerberos_denied stage=freshness clock=%s", error.skew)
+                raise HTTPException(403, "machine_clock_skew") from None
             if error.gss_status is None:
                 log.info("managed_enroll outcome=kerberos_denied stage=%s", error.stage)
             else:

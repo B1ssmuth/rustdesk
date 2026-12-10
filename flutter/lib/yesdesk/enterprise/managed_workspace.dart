@@ -252,6 +252,28 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
         : t('Offline', 'Не в сети');
   }
 
+  String _inventoryStatus(Map<String, dynamic> row) {
+    final state = switch (row['inventory_status']) {
+      'fresh' => t('Current', 'Актуальна'),
+      'stale' => t('Stale', 'Устарела'),
+      _ => t('No inventory yet', 'Нет данных'),
+    };
+    final time = formatYesDeskTime(row['inventory_received_at'], seconds: true);
+    return row['inventory_received_at'] == null ? state : '$state · $time';
+  }
+
+  String _corporateStatus(Map<String, dynamic> row) =>
+      switch (row['corporate_status']) {
+        'station_ready' =>
+          t('Station authorization current', 'Допуск станции актуален'),
+        'expired' =>
+          t('Transport authorization expired', 'Допуск транспорта истёк'),
+        'awaiting_kerberos' => t('Waiting for machine Kerberos authorization',
+            'Ожидается допуск Kerberos компьютера'),
+        _ => t('Transport authorization unavailable',
+            'Допуск транспорта недоступен'),
+      };
+
   String _activeEmployee(Map<String, dynamic> row) {
     final name = row['windows_user'] as String?;
     final last = name == null
@@ -454,7 +476,15 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                         for (final disk in disks.whereType<Map>())
                           '${_value(disk['name'])} · ${_size(disk['bytes'])}',
                     ].join('\n')),
-                _detail(t('Last seen', 'Последняя связь'), lastSeen),
+                _detail(
+                    t('Agent last seen', 'Последняя связь агента'), lastSeen),
+                if (row.containsKey('inventory_status'))
+                  _detail(
+                      t('Inventory', 'Инвентаризация'), _inventoryStatus(row)),
+                if (row.containsKey('corporate_status'))
+                  _detail(
+                      t('Corporate connection', 'Корпоративное подключение'),
+                      _corporateStatus(row)),
                 if (windows != null && windows.native)
                   WindowsPower(
                       key: ValueKey((_rowKey(row), 'agent-power')),

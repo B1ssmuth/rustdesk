@@ -61,11 +61,11 @@ jobs:
         run: |
           mkdir -p artifacts
           docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            -t yesdesk-management:4.5.7 enterprise/management
-          docker run --rm --entrypoint python yesdesk-management:4.5.7 -c \
-            'import app; assert app.create_app(None, None, None, {}).version == "4.5.7"'
-          docker save yesdesk-management:4.5.7 | gzip -n > artifacts/yesdesk-management-4.5.7-linux-amd64.tar.gz
-          (cd artifacts && sha256sum yesdesk-management-4.5.7-linux-amd64.tar.gz > SHA256SUMS.txt)
+            -t yesdesk-management:4.5.8 enterprise/management
+          docker run --rm --entrypoint python yesdesk-management:4.5.8 -c \
+            'import app; assert app.create_app(None, None, None, {}).version == "4.5.8"'
+          docker save yesdesk-management:4.5.8 | gzip -n > artifacts/yesdesk-management-4.5.8-linux-amd64.tar.gz
+          (cd artifacts && sha256sum yesdesk-management-4.5.8-linux-amd64.tar.gz > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
           name: YESDesk-Management-linux-amd64

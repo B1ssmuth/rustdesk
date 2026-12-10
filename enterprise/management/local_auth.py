@@ -703,10 +703,29 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                        WHEN d.agent_hash IS NOT NULL THEN 'offline'
                        ELSE 'unknown'
                      END AS windows_user_state,
-                     COALESCE(person.active_rdp,false) AS active_rdp
+                     COALESCE(person.active_rdp,false) AS active_rdp,
+                     m.received_at AS inventory_received_at,
+                     CASE WHEN m.received_at IS NULL THEN 'missing'
+                          WHEN m.received_at > clock_timestamp()-interval '2 minutes' THEN 'fresh'
+                          ELSE 'stale' END AS inventory_status,
+                     CASE WHEN t.device_id IS NULL THEN 'unavailable'
+                          WHEN t.valid_until <= clock_timestamp() THEN 'expired'
+                          WHEN %(managed_rollout)s AND
+                               (l.device_id IS NULL OR l.valid_until <= clock_timestamp() OR
+                                scope.account_enabled IS DISTINCT FROM true OR
+                                scope.computer_sid IS DISTINCT FROM d.computer_sid OR
+                                scope.dns_name IS DISTINCT FROM d.dns_name OR
+                                d.dns_name NOT LIKE '%%.mcm.ru')
+                               THEN 'awaiting_kerberos'
+                          ELSE 'station_ready' END AS corporate_status
                   FROM a FULL OUTER JOIN d
                     ON (CASE WHEN a.candidates=1 THEN lower(NULLIF(rtrim(a.dns_name,'.'),'')) END)
                        = (CASE WHEN d.candidates=1 THEN lower(NULLIF(rtrim(d.dns_name,'.'),'')) END)
+                  LEFT JOIN windows_monitoring m ON m.device_id=d.id
+                  LEFT JOIN corporate_transport_keys t ON t.device_id=d.id AND t.agent_hash=d.agent_hash
+                  LEFT JOIN managed_device_leases l ON l.device_id=d.id AND l.agent_hash=d.agent_hash
+                        AND l.public_key=t.public_key
+                  LEFT JOIN ad_workstations scope ON scope.object_id=l.ad_id
                   CROSS JOIN search
                   LEFT JOIN local_device_preferences p ON p.device_id=d.id AND p.username=%(username)s
                   LEFT JOIN LATERAL (
@@ -752,7 +771,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                       array_to_string(ou_path,' '))),lower(%(q)s))>0)
                ORDER BY active_user_match DESC, CASE WHEN %(sort)s='heartbeat' THEN last_heartbeat END DESC NULLS LAST,
                         lower(hostname),device_id,ad_id LIMIT 101 OFFSET %(offset)s""",
-            dict(username=user["username"], q=q, favorites=favorites, units=units,
+            dict(managed_rollout=managed_ad.rollout() != "off", username=user["username"], q=q, favorites=favorites, units=units,
                  depth=len(units), hotel=hotel, status=status, sort=sort, offset=offset),
         ).fetchall()
         paths = db.execute(

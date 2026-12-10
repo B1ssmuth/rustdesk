@@ -162,15 +162,58 @@ def inspect_package(path, kind, version, architecture):
                  command(["msiinfo", "export", str(path), "Media"]).splitlines()[3:]]
         if not media or any(len(row) < 4 or not row[3].startswith("#") for row in media):
             raise HTTPException(422, "Package must embed its installation media")
-    verify_signature(path)
-    return product, upgrade, props["ProductName"][:256], props.get("Manufacturer", "")[:256], True
+    verified = verify_signature(path)
+    return product, upgrade, props["ProductName"][:256], props.get("Manufacturer", "")[:256], verified
 
 
 def verify_signature(path):
-    ca = os.environ.get("YESDESK_SOFTWARE_SIGNING_CA")
-    if not ca or not Path(ca).is_file():
-        raise HTTPException(503, "Configure the corporate MSI signing trust bundle")
-    command(["osslsigncode", "verify", "-CAfile", ca, "-TSA-CAfile", ca, "-in", str(path)])
+    ca = os.getenv("YESDESK_SOFTWARE_SIGNING_CA")
+    args = ["osslsigncode", "verify"]
+    streams = {line.strip().lstrip("\x05").lower()
+               for line in command(["msiinfo", "streams", str(path)]).splitlines()}
+    has_signature_stream = bool(streams & {"digitalsignature", "msidigitalsignatureex"})
+    configured_ca_missing = ca and not Path(ca).is_file()
+    if configured_ca_missing and has_signature_stream:
+        raise HTTPException(503, "msi_signing_ca_unavailable")
+    if ca and not configured_ca_missing:
+        args += ["-CAfile", ca, "-TSA-CAfile", ca]
+    args += ["-in", str(path)]
+    with NamedTemporaryFile() as output:
+        try:
+            result = subprocess.run(args, stdout=output, stderr=subprocess.STDOUT, timeout=45,
+                                    env={**os.environ, "LC_ALL": "C"})
+        except (OSError, subprocess.TimeoutExpired):
+            raise HTTPException(503, "msi_signature_verifier_unavailable") from None
+        output.seek(0)
+        raw = output.read(256 * 1024 + 1)
+    if len(raw) > 256 * 1024:
+        raise HTTPException(422, "msi_signature_invalid")
+    if not has_signature_stream and result.returncode == 1 and b"MSI file has no signature" in raw.splitlines():
+        return False
+    errors = raw.lower()
+    invalid = (b"mismatch!!!", b"bad signature", b"signature failure", b"digest failure",
+               b"corrupted", b"stream data error")
+    untrusted = (b"certificate verify error", b"unable to get local issuer certificate",
+                 b"self-signed certificate", b"self signed certificate", b"unable to verify the first certificate")
+    # osslsigncode can return success when only one nested signature validates.
+    indexes = re.findall(rb"^Signature Index: [0-9]+[^\r\n]*$", raw, re.MULTILINE)
+    verified = raw.splitlines().count(b"Signature verification: ok")
+    if result.returncode == 0 and indexes and len(indexes) == verified and not any(
+            marker in errors for marker in invalid):
+        if configured_ca_missing:
+            raise HTTPException(503, "msi_signing_ca_unavailable")
+        return True
+
+    if not any(marker in errors for marker in invalid) and any(marker in errors for marker in untrusted):
+        raise HTTPException(422, "msi_signature_untrusted")
+    raise HTTPException(422, "msi_signature_invalid")
+
+
+def require_unsigned_confirmation(verified, confirmed, audit, db, user, action, target):
+    if verified is False:
+        if not confirmed:
+            raise HTTPException(409, "msi_unsigned_confirmation_required")
+        audit(db, user["username"], action, target, "unsigned_warning_accepted")
 
 
 def install_routes(app, Db, Cred, account, audit):
@@ -204,8 +247,9 @@ def install_routes(app, Db, Cred, account, audit):
             pass
         if not root_ready:
             missing.append("volume")
-        verifiers_ready = bool(shutil.which("msiinfo") and shutil.which("osslsigncode")
-                               and Path(os.environ.get("YESDESK_SOFTWARE_SIGNING_CA", "")).is_file())
+        verifiers_ready = bool(shutil.which("msiinfo") and shutil.which("osslsigncode"))
+        ca = os.getenv("YESDESK_SOFTWARE_SIGNING_CA")
+        trust = "system" if not ca else "configured" if Path(ca).is_file() else "unavailable"
         if not verifiers_ready:
             missing.append("msi_verification")
         try:
@@ -224,14 +268,14 @@ def install_routes(app, Db, Cred, account, audit):
             if not pilot_ready:
                 missing.append("pilot_scope")
         return {"permissions": roles, "volume_ready": root_ready, "unc": share,
-                "verifiers_ready": verifiers_ready, "missing": missing,
+                "verifiers_ready": verifiers_ready, "msi_trust": trust, "missing": missing,
                 "policy_method": "GPMC", "single_approver_pilot": bool(pilot)}
 
     @app.get(PREFIX + "/catalog")
     def catalog(db: Db, user: User, q: Annotated[str, Query(max_length=160)] = "",
                 category: UUID | None = None, archived: bool = False,
                 sort: Literal["name", "recent"] = "name", offset: int = Query(0, ge=0)):
-        require(db, user)
+        sid, roles = require(db, user)
         categories = db.execute("SELECT * FROM software_categories ORDER BY lower(name)").fetchall()
         products = db.execute(
             """SELECT p.* FROM software_products p
@@ -246,10 +290,18 @@ def install_routes(app, Db, Cred, account, audit):
         packages = db.execute(
             """SELECT id,product_id,version,architecture,supported_os,original_name,kind,sha256,size_bytes,
                       msi_product_code,msi_upgrade_code,msi_name,msi_publisher,signature_verified,
-                      added_at,added_by,approved_at,approved_by,pilot_approved_at,pilot_scope
+                      added_at,added_by,added_sid,approved_at,approved_by,pilot_approved_at,pilot_scope
                FROM software_packages WHERE product_id=ANY(%s) ORDER BY added_at DESC,id""",
             (identifiers,),
         ).fetchall() if identifiers else []
+        own_pilot = "deploy" in roles and pilot_scope_id() is not None
+        for row in packages:
+            own = row.pop("added_sid") == sid
+            row["approval_mode"] = (
+                ("pilot" if own and own_pilot else "independent" if not own else "unavailable")
+                if "approve" in roles and row["kind"] == "msi" and row["approved_at"] is None
+                else "unavailable"
+            )
         return {"categories": categories, "products": products[:100], "packages": packages,
                 "more": len(products) > 100}
 
@@ -294,7 +346,8 @@ def install_routes(app, Db, Cred, account, audit):
                              filename: Annotated[str, Query(min_length=5, max_length=255)],
                              version: Annotated[str, Query(pattern=r"^[0-9A-Za-z][0-9A-Za-z.+_-]{0,62}$")],
                              architecture: Architecture,
-                             supported_os: Annotated[str, Query(max_length=256)] = ""):
+                             supported_os: Annotated[str, Query(max_length=256)] = "",
+                             accept_unsigned: bool = False):
         await run_in_threadpool(require, db, user, "upload")
         kind = filename.rpartition(".")[2].lower()
         if kind not in {"msi", "exe"} or re.search(r"[/\\\x00-\x1f]", filename):
@@ -320,13 +373,16 @@ def install_routes(app, Db, Cred, account, audit):
             # again before making the package visible.
             user = await run_in_threadpool(account, db, cred)
             sid, _ = await run_in_threadpool(require, db, user, "upload")
+            if kind == "msi":
+                await run_in_threadpool(require_unsigned_confirmation, metadata[-1], accept_unsigned,
+                                        audit, db, user, "software_package_upload", product)
             return await run_in_threadpool(
                 register_package, db, audit, user, sid, root, Path(scratch.name), digest.hexdigest(),
                 product, version, architecture, supported_os, filename, kind, size, metadata,
             )
 
     @app.post(PREFIX + "/packages/{package}/approve")
-    def approve_package(package: UUID, db: Db, user: User):
+    def approve_package(package: UUID, db: Db, user: User, accept_unsigned: bool = False):
         sid, roles = require(db, user, "approve")
         row = db.execute(
             """SELECT k.* FROM software_packages k JOIN software_products p ON p.id=k.product_id
@@ -335,8 +391,8 @@ def install_routes(app, Db, Cred, account, audit):
         if not row:
             raise HTTPException(404, "Package unavailable")
         pilot = pilot_scope_id() if sid == row["added_sid"] and "deploy" in roles else None
-        if row["kind"] != "msi" or not row["signature_verified"] or (sid == row["added_sid"] and not pilot):
-            raise HTTPException(409, "An independent approver and a verified MSI are required")
+        if row["kind"] != "msi" or (sid == row["added_sid"] and not pilot):
+            raise HTTPException(409, "An independent approver and an MSI are required")
         root, share = storage()
         original = package_file(root, row["sha256"], "msi")
         published = package_file(root, row["sha256"], "msi", published=True)
@@ -349,20 +405,28 @@ def install_routes(app, Db, Cred, account, audit):
                 raise HTTPException(503, "Configure the dedicated GPSI pilot scope")
             pilot_root, pilot_share = pilot_storage()
             pilot_package = pilot_root / published.name
-            verify_signature(original)
+            verified = verify_signature(original)
+            if verified != row["signature_verified"]:
+                raise HTTPException(409, "msi_signature_changed")
+            require_unsigned_confirmation(verified, accept_unsigned, audit, db, user,
+                                          "software_package_approve", package)
             link_file(original, pilot_package, row["sha256"])
             db.execute(
                 "UPDATE software_packages SET pilot_approved_at=clock_timestamp(),pilot_scope=%s WHERE id=%s",
                 (pilot, package),
             )
-            audit(db, user["username"], "software_package_approve", package, "pilot_self_approved")
+            audit(db, user["username"], "software_package_approve", package, "pilot_self_approved" if verified else "pilot_unsigned_self_approved")
             return {"unc": pilot_share + "\\" + pilot_package.name, "id": package, "pilot": True}
         if row["approved_at"] is None:
-            verify_signature(original)
+            verified = verify_signature(original)
+            if verified != row["signature_verified"]:
+                raise HTTPException(409, "msi_signature_changed")
+            require_unsigned_confirmation(verified, accept_unsigned, audit, db, user,
+                                          "software_package_approve", package)
             link_file(original, published, row["sha256"])
             db.execute("UPDATE software_packages SET approved_at=clock_timestamp(),approved_by=%s WHERE id=%s",
                        (user["login"], package))
-            audit(db, user["username"], "software_package_approve", package, "approved")
+            audit(db, user["username"], "software_package_approve", package, "approved" if verified else "unsigned_approved")
         elif package_hash(published) != row["sha256"]:
             raise HTTPException(409, "Published package digest changed")
         return {"unc": share + "\\" + published.name, "id": package}
@@ -409,5 +473,6 @@ def register_package(db, audit, user, sid, root, scratch, sha256, product, versi
     except UniqueViolation:
         raise HTTPException(409, "Duplicate file or version") from None
     link_file(scratch, package_file(root, sha256, kind), sha256)
-    audit(db, user["username"], "software_package_upload", package, "verified" if verified else "requires_msi")
-    return {"id": package, "sha256": sha256, "status": "pending" if verified else "requires_msi"}
+    audit(db, user["username"], "software_package_upload", package, "verified" if verified else "unsigned" if kind == "msi" else "requires_msi")
+    return {"id": package, "sha256": sha256, "status": "pending" if kind == "msi" else "requires_msi",
+            "signature": "verified" if verified else "unsigned" if kind == "msi" else "not_applicable"}

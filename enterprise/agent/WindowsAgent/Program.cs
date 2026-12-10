@@ -21,7 +21,7 @@ ServiceBase.Run(new AgentService());
 
 sealed class AgentService : ServiceBase
 {
-    internal const string Version = "4.5.7";
+    internal const string Version = "4.5.8";
     private const string CorporateSessionKey = @"SOFTWARE\YES Apart\YES Desk\CorporateSession";
     private static readonly string Root = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "YESDeskAgent");
@@ -124,7 +124,7 @@ sealed class AgentService : ServiceBase
                 if (!bool.TryParse(machine[3], out var domainJoined) || !domainJoined)
                     throw new EnrollmentFailure("computer_not_domain_joined");
                 phase = "enrollment";
-                var (token, verifiedIdentity) = await CredentialAsync(client, config, guid, stop.Token);
+                var (token, verifiedIdentity, authorization) = await CredentialAsync(client, config, guid, stop.Token);
                 phase = "inventory_collection";
                 var cpu = Wmi("SELECT Name FROM Win32_Processor", "Name");
                 var os = Wmi("SELECT Caption,Version FROM Win32_OperatingSystem", "Caption", "Version");
@@ -173,7 +173,7 @@ sealed class AgentService : ServiceBase
                 }
                 if (verifiedIdentity is { } transport)
                     await SyncCorporateIdentityAsync(client, config, guid, token, transport, stop.Token);
-                WriteDeploymentStatus("inventory_accepted", (int)response.StatusCode);
+                WriteDeploymentStatus("inventory_accepted", (int)response.StatusCode, authorization: authorization);
                 var softwareRefresh = body.RootElement.TryGetProperty("software_refresh_requested", out var refresh)
                     && refresh.ValueKind == JsonValueKind.True;
                 if (softwareRefresh)
@@ -405,7 +405,7 @@ sealed class AgentService : ServiceBase
     private static Uri Endpoint(Config config, string path) =>
         new(config.Api.TrimEnd('/') + "/v2/agents/" + path);
 
-    private static async Task<(string Token, (string Id, string Key)? Identity)> CredentialAsync(
+    private static async Task<(string Token, (string Id, string Key)? Identity, string Authorization)> CredentialAsync(
         HttpClient client, Config config, Guid guid, CancellationToken cancel)
     {
         var state = Path.Combine(Root, "agent.token");
@@ -417,14 +417,14 @@ sealed class AgentService : ServiceBase
             var identity = await AutoEnrollment.ReadTransportAsync(cancel);
             var managed = await EnrollMachineAsync(client, config, guid, token, identity, cancel);
             if (!registered) File.Move(pending, state, false);
-            return (token, managed ? identity : null);
+            return (token, managed ? identity : null, managed ? "verified" : "out_of_scope");
         }
         catch (Exception error) when (registered && (error is EnrollmentFailure or HttpRequestException or
                                       JsonException or InvalidDataException ||
                                       error is OperationCanceledException && !cancel.IsCancellationRequested))
         {
             // An existing agent token still authorizes inventory. Only Kerberos can renew access.
-            return (token, null);
+            return (token, null, error is EnrollmentFailure failure ? failure.Message : "renewal_unavailable");
         }
     }
 
@@ -453,7 +453,13 @@ sealed class AgentService : ServiceBase
         var ticket = kerberos.GetOutgoingBlob(ReadOnlySpan<byte>.Empty, out var status);
         if (status != NegotiateAuthenticationStatusCode.Completed || ticket is not { Length: > 0 } ||
             !kerberos.IsAuthenticated || kerberos.Package != "Kerberos")
-            throw new EnrollmentFailure("machine_kerberos_unavailable");
+            throw new EnrollmentFailure(status switch
+            {
+                NegotiateAuthenticationStatusCode.CredentialsExpired or NegotiateAuthenticationStatusCode.ContextExpired
+                    => "machine_kerberos_expired",
+                NegotiateAuthenticationStatusCode.TargetUnknown => "machine_kerberos_spn_unknown",
+                _ => "machine_kerberos_unavailable",
+            });
         var sealedPayload = new ArrayBufferWriter<byte>();
         if (kerberos.Wrap(payload, sealedPayload, requestEncryption: true, out var encrypted) !=
             NegotiateAuthenticationStatusCode.Completed || !encrypted)
@@ -463,6 +469,14 @@ sealed class AgentService : ServiceBase
         {
             Ticket = Convert.ToBase64String(ticket), Sealed = Convert.ToBase64String(sealedPayload.WrittenSpan)
         }, Json, cancel);
+        if (response.StatusCode == HttpStatusCode.Forbidden)
+        {
+            using var denial = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(cancel));
+            var reason = denial.RootElement.TryGetProperty("detail", out var detail) &&
+                detail.ValueKind == JsonValueKind.String && detail.GetString() == "machine_clock_skew"
+                ? "machine_clock_skew" : "machine_authentication_failed";
+            throw new EnrollmentFailure(reason);
+        }
         response.EnsureSuccessStatusCode();
         using var result = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(cancel));
         if (!result.RootElement.TryGetProperty("registered", out var confirmed) ||
@@ -506,7 +520,7 @@ sealed class AgentService : ServiceBase
         throw new InvalidDataException();
     }
 
-    private static void WriteDeploymentStatus(string phase, int? httpStatus, string? failure = null)
+    private static void WriteDeploymentStatus(string phase, int? httpStatus, string? failure = null, string? authorization = null)
     {
         var path = Path.Combine(Root, "deployment-status.json");
         var pending = path + ".new";
@@ -514,7 +528,7 @@ sealed class AgentService : ServiceBase
         {
             File.WriteAllText(pending, JsonSerializer.Serialize(new
             {
-                Phase = phase, HttpStatus = httpStatus, Failure = failure, ObservedAt = DateTimeOffset.UtcNow
+                Phase = phase, HttpStatus = httpStatus, Failure = failure, CorporateAuthorization = authorization, ObservedAt = DateTimeOffset.UtcNow
             }, Json));
             File.Move(pending, path, true);
         }
