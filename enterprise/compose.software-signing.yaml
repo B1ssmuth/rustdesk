@@ -1,0 +1,11 @@
+services:
+  api:
+    environment:
+      YESDESK_SOFTWARE_SIGNING_CA: /run/software/signing-ca.pem
+    volumes:
+      - type: bind
+        source: ${YESDESK_SOFTWARE_SIGNING_CA_HOST:?Set the code signing trust bundle}
+        target: /run/software/signing-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false

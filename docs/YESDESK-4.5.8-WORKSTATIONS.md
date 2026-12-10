@@ -40,26 +40,6 @@ timedatectl status
 
 На одноразовой PostgreSQL прошли 48 тестов Management, включая миграции, подтверждение неподписанного MSI, разграничение ролей и проверку freshness. Три теста требуют отдельного LDAPS-стенда. На Linux прошёл 31 тест Flutter корпоративных разделов. Прошли проверка Cargo metadata с lock-файлом и отладочная компиляция Agent под Windows x64. Проверены реальные одноразовые MSI без подписи, с доверенной и недоверенной подписью, после изменения подписанного файла и при отсутствующем настроенном PEM. Windows, GPMC и восстановление Kerberos на доменной станции остаются в практической приёмке.
 
-## Команды владельца проекта
+## Кандидат на релиз
 
-Для Windows Client и Agent из checkout ветки 4.5.8:
-
-```powershell
-pwsh -NoProfile -File .\\scripts\\build-windows-local.ps1 -Build -BridgeMode Native -Ref HEAD
-pwsh -NoProfile -File .\\enterprise\\agent\\Build-Agent.ps1
-```
-
-Для Management из корня checkout на Ubuntu:
-
-```bash
-docker build --platform linux/amd64 -t yesdesk-management:4.5.8 enterprise/management
-```
-
-После резервного копирования и подстановки пилотного образа в действующий Compose:
-
-```bash
-docker compose run --rm --no-deps --no-build migrate
-docker compose up -d --no-deps --no-build api
-```
-
-При откате верните ранее сохранённые образ и конфигурацию. Перед повторным использованием API 4.5.7 снимите новые назначения неподписанных пакетов на пилоте и сверьте состояние GPO, каталога и записей утверждения. Для возврата к точному состоянию до пилота используйте согласованный снимок PostgreSQL и томов.
+Команды локальной сборки, миграция, обновление Compose и откат собраны в [единой инструкции кандидата 4.5.8](YESDESK-4.5.8-RC.md).

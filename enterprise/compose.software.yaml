@@ -3,7 +3,6 @@ services:
     environment:
       YESDESK_SOFTWARE_STORAGE: /srv/software
       YESDESK_SOFTWARE_GPO_CONFIG: /run/software/gpo.json
-      YESDESK_SOFTWARE_SIGNING_CA: /run/software/signing-ca.pem
       YESDESK_SOFTWARE_SINGLE_APPROVER_PILOT: ${YESDESK_SOFTWARE_SINGLE_APPROVER_PILOT:-0}
       YESDESK_SOFTWARE_PILOT_SCOPE: ${YESDESK_SOFTWARE_PILOT_SCOPE:-}
       YESDESK_SOFTWARE_PILOT_UNC: ${YESDESK_SOFTWARE_PILOT_UNC:-}
@@ -16,12 +15,6 @@ services:
       - type: bind
         source: ${YESDESK_SOFTWARE_GPO_CONFIG_HOST:?Set the GPSI scope configuration}
         target: /run/software/gpo.json
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ${YESDESK_SOFTWARE_SIGNING_CA_HOST:?Set the code signing trust bundle}
-        target: /run/software/signing-ca.pem
         read_only: true
         bind:
           create_host_path: false
