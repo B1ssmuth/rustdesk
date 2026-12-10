@@ -21,7 +21,8 @@ use std::{
 #[cfg(target_os = "windows")]
 use super::terminal_helper::{
     create_named_pipe_server, encode_helper_message, encode_resize_message,
-    is_helper_process_running, launch_terminal_helper_with_token, wait_for_pipe_connection,
+    helper_exit_error, is_helper_process_running, launch_terminal_helper_with_token, startup_error,
+    wait_for_pipe_connection,
     HelperProcessGuard, OwnedHandle, SendableHandle, WinCloseHandle, WinTerminateProcess,
     WinWaitForSingleObject, MSG_TYPE_DATA, PIPE_CONNECTION_TIMEOUT_MS, WIN_WAIT_OBJECT_0,
 };
@@ -1274,12 +1275,19 @@ impl TerminalServiceProxy {
         )?;
 
         if !open.windows_shell.is_empty() {
-            output_pipe.startup(remaining())?;
+            if let Err(error) = output_pipe.startup(remaining()) {
+                if startup_error(&error).0 == "helper_ready" &&
+                    !is_helper_process_running(helper_process_guard.as_raw())
+                {
+                    return Err(helper_exit_error(helper_process_guard.as_raw()));
+                }
+                return Err(error);
+            }
         }
         // Check if helper process is still running after pipe connection
         // This provides early detection if helper crashed during startup
         if !is_helper_process_running(helper_process_guard.as_raw()) {
-            return Err(anyhow!("helper_ready"));
+            return Err(helper_exit_error(helper_process_guard.as_raw()));
         }
 
         // Disarm the guard and transfer ownership to session

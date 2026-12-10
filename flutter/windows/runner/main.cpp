@@ -22,31 +22,45 @@ const wchar_t* getWindowClassName();
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command)
 {
-  HINSTANCE hInstance = LoadLibraryA("librustdesk.dll");
+  auto command_line_arguments = GetCommandLineArguments();
+  const bool terminal_helper = !command_line_arguments.empty() &&
+      command_line_arguments.front() == "--terminal-helper";
+  // This exit-code range identifies failures before the Rust helper can log.
+  const auto loader_error = [terminal_helper]() {
+    const DWORD code = GetLastError();
+    return terminal_helper ? static_cast<int>(0x59450000 | (code & 0xffff)) : EXIT_FAILURE;
+  };
+  HINSTANCE hInstance = terminal_helper
+      ? LoadLibraryExW(L"librustdesk.dll", nullptr,
+          LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
+      : LoadLibraryA("librustdesk.dll");
   if (!hInstance)
   {
+    const int status = loader_error();
     std::cout << "Failed to load librustdesk.dll." << std::endl;
-    return EXIT_FAILURE;
+    return status;
   }
   FUNC_RUSTDESK_CORE_MAIN rustdesk_core_main =
       (FUNC_RUSTDESK_CORE_MAIN)GetProcAddress(hInstance, "rustdesk_core_main_args");
   if (!rustdesk_core_main)
   {
+    const int status = loader_error();
     std::cout << "Failed to get rustdesk_core_main." << std::endl;
-    return EXIT_FAILURE;
+    return status;
   }
   FUNC_RUSTDESK_FREE_ARGS free_c_args =
       (FUNC_RUSTDESK_FREE_ARGS)GetProcAddress(hInstance, "free_c_args");
   if (!free_c_args)
   {
+    const int status = loader_error();
     std::cout << "Failed to get free_c_args." << std::endl;
-    return EXIT_FAILURE;
+    return status;
   }
-  std::vector<std::string> command_line_arguments =
-      GetCommandLineArguments();
   // Remove possible trailing whitespace from command line arguments
-  for (auto& argument : command_line_arguments) {
-    argument.erase(argument.find_last_not_of(" \n\r\t"));
+  if (!terminal_helper) {
+    for (auto& argument : command_line_arguments) {
+      argument.erase(argument.find_last_not_of(" \n\r\t"));
+    }
   }
 
   int args_len = 0;

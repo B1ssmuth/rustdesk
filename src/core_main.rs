@@ -29,6 +29,23 @@ macro_rules! my_println{
 /// If it returns [`Some`], then the process will continue, and flutter gui will be started.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn core_main() -> Option<Vec<String>> {
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some("--terminal-helper") {
+            use crate::server::terminal_helper;
+            if !crate::platform::windows::bootstrap() {
+                std::process::exit(terminal_helper::helper_exit_status("helper_bootstrap", 0));
+            }
+            hbb_common::init_log(false, "terminal-helper");
+            if let Err(error) = terminal_helper::run_terminal_helper(&args.collect::<Vec<_>>()) {
+                let (stage, code) = terminal_helper::startup_error(&error);
+                log::error!("Terminal helper stage={stage} code={code}");
+                std::process::exit(terminal_helper::helper_exit_status(stage, code));
+            }
+            return None;
+        }
+    }
     if !crate::common::global_init() {
         return None;
     }
@@ -636,17 +653,6 @@ pub fn core_main() -> Option<Vec<String>> {
             crate::ipc::hwcodec_process();
             return None;
         } else if args[0] == "--terminal-helper" {
-            // Terminal helper process - runs as user to create ConPTY
-            // This is needed because ConPTY has compatibility issues with CreateProcessAsUserW
-            #[cfg(target_os = "windows")]
-            {
-                let helper_args: Vec<String> = args[1..].to_vec();
-                if let Err(e) = crate::server::terminal_helper::run_terminal_helper(&helper_args) {
-                    let (stage, code) = crate::server::terminal_helper::startup_error(&e);
-                    log::error!("Terminal helper stage={stage} code={code}");
-                    std::process::exit(if code == 0 { 1 } else { code });
-                }
-            }
             return None;
         } else if args[0] == "--cm" {
             // call connection manager to establish connections

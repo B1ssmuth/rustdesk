@@ -514,14 +514,17 @@ class TerminalModel with ChangeNotifier {
           'pipe_output' =>
             'yesdesk_terminal_pipe',
           'helper_exit' ||
+          'helper_arguments' ||
+          'helper_bootstrap' ||
+          'helper_loader' ||
           'helper_create' ||
           'helper_environment' ||
           'helper_job' ||
           'helper_resume' =>
             'yesdesk_terminal_helper',
           'helper_ready' => 'yesdesk_terminal_helper_ready',
-          'conpty' => 'yesdesk_terminal_conpty',
-          'shell_spawn' => 'yesdesk_terminal_shell',
+          'conpty' || 'conpty_io' => 'yesdesk_terminal_conpty',
+          'shell_spawn' || 'shell_exit' => 'yesdesk_terminal_shell',
           _ => 'yesdesk_terminal_service',
         };
         terminalStatus = stage[2] == '0'

@@ -52,7 +52,7 @@ use windows::{
                 TRUSTEE_W,
             },
             CreateWellKnownSid, GetLengthSid, GetTokenInformation, InitializeSecurityDescriptor,
-            SetSecurityDescriptorDacl, TokenUser, WinLocalSystemSid, ACE_FLAGS, ACL,
+            SetSecurityDescriptorDacl, TokenSessionId, TokenUser, WinLocalSystemSid, ACE_FLAGS, ACL,
             PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_USER,
         },
         Storage::FileSystem::{
@@ -627,13 +627,14 @@ fn decode_startup(frame: [u8; 8]) -> Result<()> {
         b"RDY1" if code == 0 => Ok(()),
         b"PTY1" => Err(std::io::Error::from_raw_os_error(code)).context("conpty"),
         b"CMD1" => Err(std::io::Error::from_raw_os_error(code)).context("shell_spawn"),
+        b"EXT1" => Err(std::io::Error::from_raw_os_error(code)).context("shell_exit"),
         _ => Err(anyhow!("helper_ready")),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_startup, startup_error};
+    use super::{decode_helper_exit, decode_startup, helper_exit_status, startup_error};
 
     #[test]
     fn startup_reports_the_windows_stage_and_requires_ready_frame() {
@@ -643,6 +644,11 @@ mod tests {
         let error = decode_startup(*b"CMD1\x02\0\0\0").unwrap_err();
         assert_eq!(startup_error(&error), ("shell_spawn", 2));
         assert!(decode_startup(*b"prompt##").is_err());
+        for stage in ["helper_arguments", "helper_bootstrap", "pipe_input", "pipe_output", "conpty_io"] {
+            assert_eq!(startup_error(&decode_helper_exit(helper_exit_status(stage, 5) as u32)), (stage, 5));
+        }
+        assert_eq!(startup_error(&decode_helper_exit(0x5945_007e)), ("helper_loader", 126));
+        assert_eq!(startup_error(&decode_helper_exit(0xc000_0135)), ("helper_exit", 0xc000_0135_u32 as i32));
     }
 }
 
@@ -661,6 +667,40 @@ impl Write for ServerPipe {
         self.transfer(None, buffer, 10_000)
     }
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+// Distinguish our early startup failures from a Windows loader/exception exit status.
+pub fn helper_exit_status(stage: &str, code: i32) -> i32 {
+    let tag = match stage {
+        "helper_arguments" => 0x5941,
+        "helper_bootstrap" => 0x5942,
+        "pipe_input" => 0x5943,
+        "pipe_output" => 0x5944,
+        "conpty_io" => 0x5946,
+        _ => return if code == 0 { 1 } else { code },
+    };
+    (tag << 16) | code.clamp(0, 0xffff)
+}
+
+fn decode_helper_exit(code: u32) -> hbb_common::anyhow::Error {
+    let stage = match code >> 16 {
+        0x5941 => "helper_arguments",
+        0x5942 => "helper_bootstrap",
+        0x5943 => "pipe_input",
+        0x5944 => "pipe_output",
+        0x5945 => "helper_loader",
+        0x5946 => "conpty_io",
+        _ => return anyhow!(std::io::Error::from_raw_os_error(code as i32)).context("helper_exit"),
+    };
+    anyhow!(std::io::Error::from_raw_os_error((code & 0xffff) as i32)).context(stage)
+}
+
+pub fn helper_exit_error(helper: HANDLE) -> hbb_common::anyhow::Error {
+    let mut code = 0;
+    match unsafe { WinGetExitCodeProcess(helper, &mut code) }.map_err(win32_io) {
+        Ok(()) => decode_helper_exit(code),
+        Err(error) => anyhow!(error).context("helper_exit"),
+    }
 }
 
 pub fn wait_for_pipe_connection(
@@ -683,10 +723,7 @@ pub fn wait_for_pipe_connection(
                     let _ = GetOverlappedResult(handle, &operation, &mut 0, true);
                 }
                 if wait.0 == WAIT_OBJECT_0.0 + 1 {
-                    let mut code = 0;
-                    unsafe { WinGetExitCodeProcess(helper, &mut code) }
-                        .map_err(win32_io).context("helper_exit")?;
-                    return Err(std::io::Error::from_raw_os_error(code as i32)).context("helper_exit");
+                    return Err(helper_exit_error(helper));
                 }
                 let error = if wait == WAIT_TIMEOUT {
                     std::io::Error::from_raw_os_error(1460)
@@ -719,6 +756,11 @@ pub fn startup_error(error: &hbb_common::anyhow::Error) -> (&'static str, i32) {
         "pipe_input" => "pipe_input",
         "pipe_output" => "pipe_output",
         "helper_exit" => "helper_exit",
+        "helper_arguments" => "helper_arguments",
+        "helper_bootstrap" => "helper_bootstrap",
+        "helper_loader" => "helper_loader",
+        "conpty_io" => "conpty_io",
+        "shell_exit" => "shell_exit",
         "helper_create" => "helper_create",
         "helper_environment" => "helper_environment",
         "helper_job" => "helper_job",
@@ -800,13 +842,23 @@ pub fn launch_terminal_helper_with_token(
         input_pipe_name, output_pipe_name, rows, cols, terminal_id, shell
     );
 
-    log::debug!("Launching terminal helper for terminal {}", terminal_id);
+    let token = HANDLE(user_token.as_raw() as _);
+    let mut session = 0_u32;
+    let mut size = 0_u32;
+    let token_session = unsafe {
+        GetTokenInformation(token, TokenSessionId, Some((&mut session as *mut u32).cast()),
+            std::mem::size_of::<u32>() as u32, &mut size)
+    }.is_ok().then_some(session);
+    log::info!("Terminal id={terminal_id} stage=helper_launch token_session={token_session:?}");
 
     // Convert exe path to wide string for lpApplicationName
     let exe_path_wide: Vec<u16> = OsStr::new(exe_path.as_os_str())
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
+
+    let cwd: Vec<u16> = exe_path.parent().context("helper_create")?.as_os_str()
+        .encode_wide().chain(std::iter::once(0)).collect();
 
     // Command line must include exe name as first argument per Windows convention
     let cmd_line = format!("\"{}\" {}", exe_path.display(), cmd_args);
@@ -860,7 +912,7 @@ pub fn launch_terminal_helper_with_token(
             false, // Don't inherit handles
             creation_flags,
             if env_ok { Some(environment) } else { None },
-            PCWSTR::null(), // Use default current directory
+            PCWSTR::from_raw(cwd.as_ptr()),
             &si,
             &mut pi,
         )
@@ -900,30 +952,23 @@ pub fn is_helper_process_running(handle: HANDLE) -> bool {
 /// Run terminal helper process
 /// Args: --terminal-helper <input_pipe_name> <output_pipe_name> <rows> <cols> <terminal_id>
 pub fn run_terminal_helper(args: &[String]) -> Result<()> {
-    if !(5..=6).contains(&args.len()) {
-        return Err(anyhow!(
-            "Usage: --terminal-helper <input_pipe> <output_pipe> <rows> <cols> <terminal_id>"
-        ));
+    if !(5..=6).contains(&args.len()) || args.get(5).is_some_and(|shell| !matches!(shell.as_str(), "cmd" | "powershell")) {
+        return Err(anyhow!("helper_arguments"));
     }
-
     let input_pipe_name = &args[0];
     let output_pipe_name = &args[1];
-    let rows: u16 = args[2]
-        .parse()
-        .map_err(|e| anyhow!("Failed to parse rows '{}': {}", args[2], e))?;
-    let cols: u16 = args[3]
-        .parse()
-        .map_err(|e| anyhow!("Failed to parse cols '{}': {}", args[3], e))?;
-    let terminal_id: i32 = args[4]
-        .parse()
-        .map_err(|e| anyhow!("Failed to parse terminal_id '{}': {}", args[4], e))?;
-
-    log::debug!(
-        "Terminal helper starting: terminal_id={}, size={}x{}",
-        terminal_id,
-        cols,
-        rows
-    );
+    let rows: u16 = args[2].parse().context("helper_arguments")?;
+    let cols: u16 = args[3].parse().context("helper_arguments")?;
+    let terminal_id: i32 = args[4].parse().context("helper_arguments")?;
+    if rows == 0 || cols == 0 || rows > i16::MAX as u16 || cols > i16::MAX as u16 {
+        return Err(anyhow!("helper_arguments"));
+    }
+    let mut session = 0;
+    let resolved = unsafe {
+        winapi::um::processthreadsapi::ProcessIdToSessionId(std::process::id(), &mut session)
+    } != 0;
+    log::info!("Terminal id={terminal_id} stage=helper_entry pid={} session={:?}",
+        std::process::id(), resolved.then_some(session));
 
     // Open named pipes (created by the service)
     let input_pipe = open_pipe(input_pipe_name, true).context("pipe_input")?;
@@ -939,6 +984,7 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
 
     let pty_system = portable_pty::native_pty_system();
     let corporate = args.get(5).is_some();
+    log::info!("Terminal id={terminal_id} stage=conpty");
     let pty_pair = match pty_system.openpty(pty_size) {
         Ok(pty) => pty,
         Err(error) => {
@@ -974,6 +1020,7 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
         }
         _ => return Err(anyhow!("Invalid Windows shell")),
     };
+    log::info!("Terminal id={terminal_id} stage=shell_spawn");
     let mut child = match pty_pair.slave.spawn_command(cmd) {
         Ok(child) => child,
         Err(error) => {
@@ -991,14 +1038,22 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     let mut pty_writer = pty_pair
         .master
         .take_writer()
-        .context("Failed to get PTY writer")?;
+        .context("conpty_io")?;
 
     let mut pty_reader = pty_pair
         .master
         .try_clone_reader()
-        .context("Failed to get PTY reader")?;
+        .context("conpty_io")?;
 
-    if corporate { helper_startup_frame(&mut output_pipe, b"RDY1", 0)?; }
+    if corporate {
+        if let Some(exit) = child.try_wait().context("shell_exit")? {
+            let code = exit.exit_code() as i32;
+            let _ = helper_startup_frame(&mut output_pipe, b"EXT1", code);
+            return Err(std::io::Error::from_raw_os_error(code)).context("shell_exit");
+        }
+        helper_startup_frame(&mut output_pipe, b"RDY1", 0).context("helper_ready")?;
+        log::info!("Terminal id={terminal_id} stage=helper_ready status=ok");
+    }
 
     // Wrap pty_pair.master in Arc<Mutex> for sharing with input thread (for resize).
     let pty_master: Arc<Mutex<Box<dyn MasterPty + Send>>> = Arc::new(Mutex::new(pty_pair.master));
