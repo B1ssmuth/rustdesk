@@ -556,6 +556,9 @@ if __name__ == "__main__":
         ):
             parser.error("The MSI payload contains a legacy runner, the inventory agent or another MSI")
 
+    if args.yesdesk and not (dist_dir / "YesDeskTerminalHelper.exe").is_file():
+        parser.error("Missing YesDeskTerminalHelper.exe in the Client MSI staging directory")
+
     if not prepare_resources():
         sys.exit(-1)
 

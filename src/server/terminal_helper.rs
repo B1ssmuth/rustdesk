@@ -1338,6 +1338,16 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     // Wait for child process to exit
     let exit_status = child.wait();
     log::info!("Shell exited: {:?}", exit_status);
+    // After RDY1, a loader failure can still race the first shell status
+    // check. Preserve the native exit status for the service and close IPC.
+    if corporate {
+        if let Ok(status) = &exit_status {
+            let code = status.exit_code();
+            if code >= 0xC000_0000 {
+                return Err(std::io::Error::from_raw_os_error(code as i32)).context("shell_exit");
+            }
+        }
+    }
 
     exiting.store(true, Ordering::SeqCst);
 

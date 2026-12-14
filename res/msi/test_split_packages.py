@@ -51,6 +51,17 @@ class SplitPackageTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stdout)
                 self.assertIn("inventory agent or another MSI", result.stderr)
 
+    def test_client_package_requires_the_native_terminal_helper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            (dist / "YES_Desk.exe").touch()
+            result = subprocess.run(
+                [sys.executable, str(MSI / "preprocess.py"), "--yesdesk", "-d", str(dist)],
+                capture_output=True, text=True, cwd=MSI,
+            )
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertIn("Missing YesDeskTerminalHelper.exe", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -223,7 +223,8 @@ with tarfile.open(archive) as snapshot:
         $portable = Join-Path $source 'target\release\rustdesk-portable-packer.exe'
         Assert-X64Executable $portable 'YES_Desk.exe'
         $msiHash = (Get-FileHash -LiteralPath $msi).Hash
-        Assert-EmbeddedMsi (Join-Path $source 'libs\portable\data.bin') $portable $msiHash
+        $helperHash = (Get-FileHash -LiteralPath $terminalHelper).Hash
+        Assert-EmbeddedMsi (Join-Path $source 'libs\portable\data.bin') $portable $msiHash $helperHash
 
         New-Item -ItemType Directory -Path $output | Out-Null
         $prefix = "YES_Desk-$version-x86_64"

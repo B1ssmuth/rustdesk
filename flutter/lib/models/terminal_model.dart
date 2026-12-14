@@ -513,10 +513,10 @@ class TerminalModel with ChangeNotifier {
           'pipe_input' ||
           'pipe_output' =>
             'yesdesk_terminal_pipe',
+          'helper_loader' => 'yesdesk_terminal_helper_integrity',
           'helper_exit' ||
           'helper_arguments' ||
           'helper_bootstrap' ||
-          'helper_loader' ||
           'helper_desktop' ||
           'helper_session' ||
           'helper_create' ||

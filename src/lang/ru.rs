@@ -15,6 +15,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("yesdesk_terminal_windows", "Windows не подтвердила вход с этим SID и правами администратора. Проверьте доменную учётную запись и пароль."),
         ("yesdesk_terminal_revoked", "Терминал закрыт. Действующие полномочия не подтверждены."),
         ("yesdesk_terminal_pipe", "Не удалось создать или подключить канал терминала."),
+        ("yesdesk_terminal_helper_integrity", "Вспомогательный файл терминала отсутствует или не прошёл проверку целостности. Переустановите соответствующий YES Desk Client."),
         ("yesdesk_terminal_helper", "Windows не запустила вспомогательный процесс под учётной записью оператора."),
         ("yesdesk_terminal_helper_ready", "Вспомогательный процесс не подтвердил готовность терминала."),
         ("yesdesk_terminal_conpty", "Windows не создала псевдоконсоль ConPTY."),

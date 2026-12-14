@@ -55,6 +55,9 @@ function Assert-YesDeskMsi([string] $Path, [string] $Version) {
             if (@($files -eq 'YES_Desk.exe').Count -ne 1 -or $files -match '\.msi$|^(rustdesk|YES Desk)\.exe$') {
                 throw 'MSI file table has an unexpected runner or a nested MSI.'
             }
+            if (@($files -eq 'YesDeskTerminalHelper.exe').Count -ne 1) {
+                throw 'The Client MSI must include one native terminal helper.'
+            }
             $actions = @(Get-MsiStrings $database 'SELECT `Action` FROM `CustomAction`')
             $propertyNames = @(Get-MsiStrings $database 'SELECT `Property` FROM `Property`')
             $controlIds = @(Get-MsiStrings $database 'SELECT `Control` FROM `Control`')
@@ -116,7 +119,7 @@ function Assert-YesDeskAgentMsi([string] $Path, [string] $Version = "4.5.8") {
     }
 }
 
-function Assert-EmbeddedMsi([string] $Payload, [string] $Portable, [string] $MsiHash) {
+function Assert-EmbeddedMsi([string] $Payload, [string] $Portable, [string] $MsiHash, [string] $HelperHash) {
     # The packer includes data.bin unchanged. Verify its presence before inspecting its records.
     $payloadBytes = [IO.File]::ReadAllBytes($Payload)
     $portableBytes = [IO.File]::ReadAllBytes($Portable)
@@ -146,6 +149,7 @@ function Assert-EmbeddedMsi([string] $Payload, [string] $Portable, [string] $Msi
         }
         $embedded = 0
         $runners = 0
+        $helpers = 0
         while ($reader.BaseStream.Position -lt $reader.BaseStream.Length) {
             $prefix = $reader.ReadBytes(4)
             if ([Text.Encoding]::ASCII.GetString($prefix) -ceq 'rust') {
@@ -164,14 +168,15 @@ function Assert-EmbeddedMsi([string] $Payload, [string] $Portable, [string] $Msi
             $start = $reader.BaseStream.Position
             if ($start + $length + 32 -gt $reader.BaseStream.Length) { throw 'Truncated portable archive.' }
             if ($file -eq 'YES_Desk.exe') { $runners++ }
-            if ($file -eq 'YES_Desk.msi') {
-                $embedded++
+            if ($file -in 'YES_Desk.msi', 'YesDeskTerminalHelper.exe') {
+                if ($file -eq 'YES_Desk.msi') { $embedded++; $expectedHash = $MsiHash }
+                else { $helpers++; $expectedHash = $HelperHash }
                 $compressed = [IO.MemoryStream]::new($payloadBytes, $start, $length, $false)
                 $brotli = [IO.Compression.BrotliStream]::new($compressed, [IO.Compression.CompressionMode]::Decompress)
                 $sha256 = [Security.Cryptography.SHA256]::Create()
                 try {
-                    if ([Convert]::ToHexString($sha256.ComputeHash($brotli)) -ne $MsiHash) {
-                        throw 'The portable EXE embeds a different MSI.'
+                    if ([Convert]::ToHexString($sha256.ComputeHash($brotli)) -ne $expectedHash) {
+                        throw "The portable EXE contains unexpected bytes for $file."
                     }
                 } finally {
                     $sha256.Dispose()
@@ -181,8 +186,8 @@ function Assert-EmbeddedMsi([string] $Payload, [string] $Portable, [string] $Msi
             $reader.BaseStream.Position = $start + $length + 32
         }
         $runner = [Text.Encoding]::UTF8.GetString($reader.ReadBytes($payloadBytes.Length - $reader.BaseStream.Position))
-        if ($runner -notin '.\YES_Desk.exe', './YES_Desk.exe' -or $runners -ne 1 -or $embedded -ne 1) {
-            throw 'The portable archive must contain one branded runner and one matching MSI.'
+        if ($runner -notin '.\YES_Desk.exe', './YES_Desk.exe' -or $runners -ne 1 -or $embedded -ne 1 -or $helpers -ne 1) {
+            throw 'The portable archive must contain one runner, matching MSI and matching terminal helper.'
         }
     } finally {
         $reader.Dispose()

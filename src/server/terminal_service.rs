@@ -23,7 +23,7 @@ use super::terminal_helper::{
     create_named_pipe_server, encode_helper_message, encode_resize_message,
     helper_exit_error, is_helper_process_running, launch_terminal_helper_with_token, startup_error,
     wait_for_pipe_connection,
-    HelperProcessGuard, OwnedHandle, SendableHandle, WinCloseHandle, WinTerminateProcess,
+    HelperProcessGuard, OwnedHandle, SendableHandle, WinCloseHandle, WinGetExitCodeProcess, WinTerminateProcess,
     WinWaitForSingleObject, MSG_TYPE_DATA, PIPE_CONNECTION_TIMEOUT_MS, WIN_WAIT_OBJECT_0,
 };
 
@@ -697,7 +697,10 @@ impl TerminalSession {
                 let wait_result = unsafe { WinWaitForSingleObject(handle, 100) };
 
                 if wait_result == WIN_WAIT_OBJECT_0 {
-                    log::debug!("Helper process exited gracefully");
+                    let mut code = 0;
+                    if unsafe { WinGetExitCodeProcess(handle, &mut code) }.is_ok() {
+                        log::info!("Terminal helper pid={} stage=helper_finished status=0x{code:08X}", self.pid);
+                    }
                 } else {
                     // Force terminate to unblock reader thread
                     log::debug!("Force terminating helper process to unblock reader thread");
