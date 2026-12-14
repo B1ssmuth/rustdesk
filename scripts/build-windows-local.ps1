@@ -138,6 +138,9 @@ with tarfile.open(archive) as snapshot:
             Invoke-BuildCommand $cargo @('fetch', '--locked', '--target', 'x86_64-pc-windows-msvc')
             # Same Windows Rust targets and features as build.py.
             Invoke-BuildCommand $cargo @('build', '--locked', '--release', '-p', 'dylib_virtual_display')
+            Invoke-BuildCommand $cargo @('build', '--locked', '--release', '--manifest-path',
+                'tools/terminal-helper/Cargo.toml', '--target-dir', 'target')
+            $env:YESDESK_TERMINAL_HELPER_SHA256 = (Get-FileHash -LiteralPath 'target/release/YesDeskTerminalHelper.exe').Hash
             Invoke-BuildCommand $cargo @('build', '--locked', '--release', '--lib', '--features', 'hwcodec,vram,flutter')
         }
         $rustLibrary = Join-Path $source 'target\release\librustdesk.dll'
@@ -154,6 +157,9 @@ with tarfile.open(archive) as snapshot:
 
         $release = Join-Path $source 'flutter\build\windows\x64\runner\Release'
         Copy-Item -LiteralPath $virtualDisplay -Destination $release -Force
+        $terminalHelper = Join-Path $source 'target/release/YesDeskTerminalHelper.exe'
+        Assert-X64Executable $terminalHelper
+        Copy-Item -LiteralPath $terminalHelper -Destination $release -Force
         foreach ($file in @('YES_Desk.exe', 'librustdesk.dll', 'dylib_virtual_display.dll', 'flutter_windows.dll',
                 'data\app.so', 'data\icudtl.dat')) {
             if (!(Test-Path -LiteralPath (Join-Path $release $file) -PathType Leaf)) { throw "Release is missing $file." }

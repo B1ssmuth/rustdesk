@@ -1,0 +1,18 @@
+[package]
+name = "yesdesk-terminal-helper"
+version = "4.5.8"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "YesDeskTerminalHelper"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+anyhow = "=1.0.98"
+log = "=0.4.22"
+windows = { version = "=0.61.1", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Environment", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+winapi = { version = "0.3.9", features = ["sysinfoapi", "processthreadsapi", "winuser", "libloaderapi", "errhandlingapi"] }
+portable-pty = { git = "https://github.com/rustdesk-org/wezterm", rev = "80174f8009f41565f0fa8c66dab90d4f9211ae16" }

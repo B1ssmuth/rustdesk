@@ -432,7 +432,13 @@ def build_flutter_arch_manjaro(version, features):
 
 
 def build_flutter_windows(version, features, skip_portable_pack):
+    import hashlib
+
+    helper = 'target/release/YesDeskTerminalHelper.exe'
     if not skip_cargo:
+        system2('cargo build --locked --release --manifest-path tools/terminal-helper/Cargo.toml --target-dir target')
+        with open(helper, 'rb') as binary:
+            os.environ['YESDESK_TERMINAL_HELPER_SHA256'] = hashlib.sha256(binary.read()).hexdigest()
         system2(f'cargo build --features {features} --lib --release')
         if not os.path.exists("target/release/librustdesk.dll"):
             print("cargo build failed, please check rust source code.")
@@ -442,6 +448,7 @@ def build_flutter_windows(version, features, skip_portable_pack):
     os.chdir('..')
     shutil.copy2('target/release/deps/dylib_virtual_display.dll',
                  flutter_build_dir_2)
+    shutil.copy2(helper, flutter_build_dir_2)
     if skip_portable_pack:
         return
     os.chdir('libs/portable')

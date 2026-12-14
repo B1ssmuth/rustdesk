@@ -753,7 +753,10 @@ fn decode_helper_exit(code: u32) -> hbb_common::anyhow::Error {
 pub fn helper_exit_error(helper: HANDLE) -> hbb_common::anyhow::Error {
     let mut code = 0;
     match unsafe { WinGetExitCodeProcess(helper, &mut code) }.map_err(win32_io) {
-        Ok(()) => decode_helper_exit(code),
+        Ok(()) => {
+            log::warn!("Terminal helper exited before readiness: status=0x{code:08X}");
+            decode_helper_exit(code)
+        }
         Err(error) => anyhow!(error).context("helper_exit"),
     }
 }
@@ -861,6 +864,28 @@ impl Drop for EnvironmentBlockGuard {
     }
 }
 
+#[cfg(not(yesdesk_standalone_helper))]
+fn pin_native_helper(path: &std::path::Path) -> Result<File> {
+    use sha2::{Digest, Sha256};
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+
+    let expected = option_env!("YESDESK_TERMINAL_HELPER_SHA256")
+        .filter(|value| value.len() == 64)
+        .context("Missing Client build identity for the native terminal helper")?;
+    // Keep write and delete sharing disabled until CreateProcessAsUserW has mapped the image.
+    let mut file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(path)?;
+    if file.metadata()?.len() > 32 * 1024 * 1024 {
+        return Err(anyhow!("Invalid native terminal helper size"));
+    }
+    let mut sha = Sha256::new();
+    std::io::copy(&mut file, &mut sha)?;
+    if !format!("{:x}", sha.finalize()).eq_ignore_ascii_case(expected) {
+        return Err(anyhow!("Native terminal helper SHA-256 mismatch"));
+    }
+    Ok(file)
+}
+
+#[cfg(not(yesdesk_standalone_helper))]
 pub fn launch_terminal_helper_with_token(
     user_token: UserToken,
     input_pipe_name: &str,
@@ -889,14 +914,16 @@ pub fn launch_terminal_helper_with_token(
     } else {
         None
     };
-    let exe_path =
-        std::env::current_exe().map_err(|e| anyhow!("Failed to get current exe path: {}", e))?;
-
-    // Build command line arguments (without exe path to avoid escaping issues)
-    // lpApplicationName will contain the exe path separately
+    let client = std::env::current_exe().context("helper_create")?;
+    let (exe_path, _pinned_helper, prefix) = if job.is_some() {
+        let helper = client.with_file_name("YesDeskTerminalHelper.exe");
+        let pinned = pin_native_helper(&helper).context("helper_loader")?;
+        (helper, Some(pinned), "")
+    } else {
+        (client, None, "--terminal-helper ")
+    };
     let cmd_args = format!(
-        "--terminal-helper {} {} {} {} {} {}",
-        input_pipe_name, output_pipe_name, rows, cols, terminal_id, shell
+        "{prefix}{input_pipe_name} {output_pipe_name} {rows} {cols} {terminal_id} {shell}"
     );
 
     let token = HANDLE(user_token.as_raw() as _);
