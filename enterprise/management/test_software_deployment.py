@@ -30,6 +30,9 @@ class PackageInspectionTests(unittest.TestCase):
                 result = inspect_msi(msi)
                 self.assertEqual((result["version"], result["architecture"]), ("24.0.37.92", "x86"))
                 self.assertEqual((result["product_code"], result["upgrade_code"]), (product, upgrade))
+            without_upgrade_code = properties.replace(f"UpgradeCode\t{upgrade}\n", "")
+            with patch("software_deployment.command", side_effect=[without_upgrade_code, "Template: Intel;0", "Property"]):
+                self.assertIsNone(inspect_msi(msi)["upgrade_code"])
             self.assertEqual(msi_version(result["version"]), msi_version("24.0.37.93"))
             self.assertLess(msi_version("23.01.00.0"), msi_version(result["version"]))
             self.assertIsNone(msi_version("256.0.37.92"))

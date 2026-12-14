@@ -54,8 +54,9 @@ def inspect_msi(path):
                  command(["msiinfo", "export", str(path), "Property"]).splitlines()[3:]
                  if "\t" in line)
     try:
-        product, upgrade = UUID(props["ProductCode"]), UUID(props["UpgradeCode"])
-        if not product.int or not upgrade.int or not props["ProductName"].strip():
+        product = UUID(props["ProductCode"])
+        upgrade = UUID(props["UpgradeCode"]) if props.get("UpgradeCode") else None
+        if not product.int or (upgrade is not None and not upgrade.int) or not props["ProductName"].strip():
             raise ValueError
         template = next(line.split(":", 1)[1].strip().split(";", 1)[0].lower()
                         for line in command(["msiinfo", "suminfo", str(path)]).splitlines()

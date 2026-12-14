@@ -29,9 +29,17 @@ static partial class NativeOperations
 
             if (kind == "msi" && !input.TryGetProperty("recipe", out _) &&
                 Guid.TryParseExact(Text(input, "product_code", 36), "D", out var product) &&
-                Guid.TryParseExact(Text(input, "upgrade_code", 36), "D", out var upgrade) &&
-                product != Guid.Empty && upgrade != Guid.Empty)
+                product != Guid.Empty)
+            {
+                Guid? upgrade = null;
+                if (input.TryGetProperty("upgrade_code", out var value) && value.ValueKind != JsonValueKind.Null)
+                {
+                    if (!Guid.TryParseExact(Text(input, "upgrade_code", 36), "D", out var identifier) ||
+                        identifier == Guid.Empty) throw new NativeFailure("software_policy");
+                    upgrade = identifier;
+                }
                 return new(kind, architecture, version, name, publisher, sha, size, product, upgrade);
+            }
             if (kind == "exe" && !input.TryGetProperty("product_code", out _) &&
                 !input.TryGetProperty("upgrade_code", out _) && Text(input, "recipe", 16) == "7zip" &&
                 name == "7-Zip" && publisher == "Igor Pavlov")
@@ -52,6 +60,7 @@ static partial class NativeOperations
     private static HashSet<Guid> RelatedProducts(InstallPackage package)
     {
         var codes = new HashSet<Guid> { package.ProductCode!.Value };
+        if (package.UpgradeCode is null) return codes;
         var buffer = new StringBuilder(39);
         for (uint index = 0; index < 256; index++)
         {

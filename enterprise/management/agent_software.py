@@ -176,6 +176,8 @@ def install_routes(app, Db, Cred, account, audit):
             sha256 = digest.hexdigest()
             metadata, signature = await run_in_threadpool(inspect, Path(scratch.name), kind, sha256)
             user = await run_in_threadpool(authorize, db, cred)
+            if await request.is_disconnected():
+                raise HTTPException(400, "software_upload_incomplete")
             if signature == "unsigned" and not accept_unsigned:
                 raise HTTPException(409, "msi_unsigned_confirmation_required")
 
@@ -231,11 +233,13 @@ def decorate_device_programs(db, programs):
     upgrades = {}
     for row in matches:
         item = row["metadata"]
-        related[item["product_code"]] = item["upgrade_code"]
+        family = item.get("upgrade_code") or item["product_code"]
+        related[item["product_code"]] = family
         version = msi_version(item["version"])
-        previous = upgrades.get((item["upgrade_code"], item["architecture"]))
+        key = (family, item["architecture"])
+        previous = upgrades.get(key)
         if version and (previous is None or version > previous[0]):
-            upgrades[(item["upgrade_code"], item["architecture"])] = (version, item["version"])
+            upgrades[key] = (version, item["version"])
     for entry in programs:
         upgrade = related.get(entry.get("product_code"))
         if upgrade is None:
