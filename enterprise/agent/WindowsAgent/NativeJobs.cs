@@ -59,6 +59,7 @@ static class NativeJobs
     {
         using var request = Request(new Uri(root, "poll"), token, JsonContent.Create(new { nonce }));
         request.Headers.Add("X-Yesdesk-Native-Protocol", "2");
+        request.Headers.Add("X-Yesdesk-Agent-Software", "1");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
         timeout.CancelAfter(TimeSpan.FromSeconds(6));
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
@@ -79,9 +80,94 @@ static class NativeJobs
         log($"Native job id={job?.Id.ToString() ?? "-"} operation={operation} stage={stage} type={error?.GetType().Name ?? "-"} code={code}");
     }
 
-    internal static async Task<bool> PollAsync(HttpClient client, Uri root, Guid device, string token,
-        CancellationToken stop, Action<string> log)
+    private static async Task<object> InstallAsync(HttpClient client, Uri root, Guid device, string token,
+        Job job, string stateRoot, CancellationToken stop)
     {
+        var package = NativeOperations.InstallPackage.Read(job.Arguments);
+        NativeOperations.ValidateInstall(package);
+        if (root.Scheme != Uri.UriSchemeHttps) throw new NativeFailure("installer_download");
+        var path = Path.Combine(stateRoot, $"package-{job.Id:N}-{Guid.NewGuid():N}.{package.Kind}");
+        var inProgress = false;
+        try
+        {
+            using var pinned = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read,
+                128 * 1024, FileOptions.Asynchronous);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            timeout.CancelAfter(TimeSpan.FromMinutes(10));
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(root, $"jobs/{job.Id}/installer"));
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                request.Headers.Add("X-Yesdesk-Job-Nonce", job.Nonce);
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+                response.EnsureSuccessStatusCode();
+                if (response.Content.Headers.ContentLength != package.Size)
+                    throw new NativeFailure("installer_integrity");
+                await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+                var buffer = new byte[128 * 1024];
+                var reported = Environment.TickCount64;
+                long size = 0;
+                while (true)
+                {
+                    var read = await stream.ReadAsync(buffer, timeout.Token);
+                    if (read == 0) break;
+                    size += read;
+                    if (size > package.Size) throw new NativeFailure("installer_integrity");
+                    await pinned.WriteAsync(buffer.AsMemory(0, read), timeout.Token);
+                    if (Environment.TickCount64 - reported >= 2_000)
+                    {
+                        using var progress = Request(new Uri(root, $"jobs/{job.Id}/installer-progress"), token,
+                            JsonContent.Create(new { nonce = job.Nonce, received = size }));
+                        using var update = await client.SendAsync(progress, timeout.Token);
+                        update.EnsureSuccessStatusCode();
+                        reported = Environment.TickCount64;
+                    }
+                }
+                await pinned.FlushAsync(timeout.Token);
+                if (size != package.Size) throw new NativeFailure("installer_integrity");
+            }
+            catch (Exception error) when (!stop.IsCancellationRequested &&
+                error is HttpRequestException or OperationCanceledException or IOException)
+            {
+                throw new NativeFailure("installer_download");
+            }
+
+            await pinned.DisposeAsync();
+            using var immutable = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (immutable.Length != package.Size || !CryptographicOperations.FixedTimeEquals(
+                    await SHA256.HashDataAsync(immutable, stop), Convert.FromHexString(package.Sha256)))
+                throw new NativeFailure("installer_integrity");
+            // Revalidate local policy before requesting the single-use execution permit.
+            NativeOperations.ValidateInstall(package);
+            using var activate = Request(new Uri(root, $"jobs/{job.Id}/installer-start"), token,
+                JsonContent.Create(new { nonce = job.Nonce }));
+            using var permit = await client.SendAsync(activate, stop);
+            if (!permit.IsSuccessStatusCode) throw new NativeFailure("installer_authorization");
+            var execution = await permit.Content.ReadFromJsonAsync<Reply>(Protocol, stop);
+            if (execution?.Job is null) throw new NativeFailure("installer_authorization");
+            var confirmed = Verify(execution.Job.Payload, execution.Job.Mac, token, device, job.Nonce,
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            if (confirmed.Id != job.Id || confirmed.Operation != job.Operation ||
+                confirmed.OperatorSid != job.OperatorSid || NativeOperations.InstallPackage.Read(confirmed.Arguments) != package)
+                throw new NativeFailure("installer_authorization");
+            stop.ThrowIfCancellationRequested();
+            return NativeOperations.InstallSoftware(package, path, confirmed.Expires, out inProgress);
+        }
+        finally
+        {
+            if (!inProgress)
+            {
+                try { File.Delete(path); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+
+    internal static async Task<bool> PollAsync(HttpClient client, Uri root, Guid device, string token,
+        CancellationToken stop, Action<string> log, string? stateRoot = null)
+    {
+        NativeOperations.CleanFinishedInstaller();
         var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
         Reply? reply;
         try { reply = await ReceiveAsync(client, root, token, nonce, stop); }
@@ -111,7 +197,11 @@ static class NativeJobs
             stop.ThrowIfCancellationRequested();
             if (job.Expires <= DateTimeOffset.UtcNow.ToUnixTimeSeconds()) throw new NativeFailure("timeout");
             Diagnostic(log, job, "started", null, "executing");
-            result = new(nonce, "completed", null, NativeOperations.Execute(job));
+            var data = job.Operation == "software_install"
+                ? await InstallAsync(client, root, device, token, job,
+                    stateRoot ?? throw new InvalidDataException(), stop)
+                : NativeOperations.Execute(job);
+            result = new(nonce, "completed", null, data);
         }
         catch (NativeFailure failure)
         {

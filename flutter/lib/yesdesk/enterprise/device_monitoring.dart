@@ -38,7 +38,18 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
   bool _removalBusy = false;
   String? _candidateJob;
   List<Map> _candidates = [];
+  List<Map> _blocked = [];
   String? _removalNotice;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.programs && widget.canRemoveSoftware) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _findRemovalOptions();
+      });
+    }
+  }
 
   String t(String en, String ru) => widget.text(en, ru);
   String _value(Object? value) => value?.toString() ?? '—';
@@ -188,6 +199,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       _removalBusy = true;
       _candidateJob = null;
       _candidates = [];
+      _blocked = [];
       _removalNotice = null;
     });
     try {
@@ -197,9 +209,10 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       setState(() {
         _candidateJob = result['candidate_job'] as String?;
         _candidates = rows;
+        _blocked = (result['blocked'] as List? ?? []).whereType<Map>().toList();
         if (rows.isEmpty) {
           _removalNotice = t(
-              'No approved removal options were found on this workstation.',
+              'The agent found no products it can safely uninstall.',
               'На рабочей станции нет разрешённых вариантов удаления.');
         }
       });
@@ -214,10 +227,36 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
     final matches = _candidates.where((candidate) =>
         candidate['name'] == row['name'] &&
         candidate['version'] == row['version'] &&
-        candidate['publisher'] == row['publisher'] &&
+        candidate['publisher'] == (row['publisher'] ?? '') &&
         (candidate['kind'] == 'exe' ||
             candidate['product_code'] == row['product_code']));
     return matches.length == 1 ? matches.first : null;
+  }
+
+  String _removalReason(Map row) {
+    final block = _blocked
+        .where((item) =>
+            item['name'] == row['name'] &&
+            item['version'] == row['version'] &&
+            item['publisher'] == (row['publisher'] ?? ''))
+        .firstOrNull;
+    return switch (block?['reason']) {
+      'windows_policy' =>
+        t('Managed by Windows policy', 'Управляется политикой Windows'),
+      'protected' => t('Protected component', 'Защищённый компонент'),
+      'untrusted_registration' => t('Unsafe registry permissions',
+          'Недоверенные права на запись в реестре'),
+      'msi_identity' => t(
+          'Windows Installer did not confirm the registered product',
+          'Windows Installer не подтвердил регистрацию продукта'),
+      'no_verified_uninstaller' => t('No verified silent uninstall method',
+          'Нет проверенного способа тихого удаления'),
+      _ => _candidateJob == null
+          ? t('Removal availability has not been verified',
+              'Доступность удаления не проверена')
+          : t('The agent could not verify a unique, safe removal target',
+              'Агент не подтвердил однозначную безопасную цель удаления'),
+    };
   }
 
   Future<void> _remove(Map product) async {
@@ -247,6 +286,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       _removalBusy = true;
       _candidateJob = null;
       _candidates = [];
+      _blocked = [];
       _removalNotice = null;
     });
     try {
@@ -320,7 +360,8 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
             ),
           TextButton(
             onPressed: () => _removalHistory(admin),
-            child: Text(t('Removal history', 'История удаления')),
+            child:
+                Text(t('Software operation history', 'История операций с ПО')),
           ),
         ]),
       if (metrics['programs_truncated'] == true)
@@ -373,12 +414,15 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         child: ManagementTable(
           headings: _columns.values.toList(),
           rowCount: rows.length,
-          action: _candidateJob == null
+          action: !widget.canRemoveSoftware
               ? null
               : (index) {
                   final product = _removalOption(rows[index]);
-                  return product == null || _removalBusy
-                      ? const SizedBox.shrink()
+                  if (_removalBusy) return const SizedBox.shrink();
+                  return product == null
+                      ? Tooltip(
+                          message: _removalReason(rows[index]),
+                          child: const Icon(Icons.info_outline))
                       : IconButton(
                           tooltip: t('Uninstall', 'Удалить'),
                           onPressed: () => _remove(product),

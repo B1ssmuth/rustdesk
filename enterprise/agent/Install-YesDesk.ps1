@@ -12,8 +12,6 @@ param(
     [ValidatePattern('^[A-Za-z0-9+/]{43}=$')][string] $TransportPublicKey,
     [switch] $PrepareOnly,
     [string] $IdentityFile,
-    [uri] $Broker,
-    [string] $CertificateIssuer,
     [ValidateRange(45, 600)][int] $WaitSeconds = 120,
     [ValidatePattern('^\d+\.\d+\.\d+$')][string] $ExpectedVersion
 )
@@ -23,9 +21,6 @@ if (!$IsWindows -or ![Environment]::Is64BitProcess -or !$Api.IsAbsoluteUri -or
     $Api.Scheme -ne 'https' -or $Api.UserInfo -or $Api.Query -or $Api.Fragment) {
     throw 'Use elevated PowerShell x64 and an approved HTTPS Management API URL.'
 }
-if (($CertificateIssuer -and !$Broker) -or ($Broker -and (!$CertificateIssuer -or
-    !$Broker.IsAbsoluteUri -or $Broker.Scheme -ne 'https' -or $Broker.UserInfo -or
-    $Broker.Query -or $Broker.Fragment))) { throw 'Specify an approved HTTPS broker and its certificate issuer together.' }
 foreach ($server in @($IdServer, $RelayServer) | Where-Object { $_ }) {
     $endpoint = $null
     if (![uri]::TryCreate("https://$server", [UriKind]::Absolute, [ref] $endpoint) -or $endpoint.Port -eq 0) {
@@ -241,9 +236,7 @@ try {
         & (Join-Path $PSScriptRoot 'Provision-Agent.ps1') -Api $Api -VerifyExisting
     } else {
         Write-Host ($report.identity | ConvertTo-Json -Compress)
-        $provision = @{ Api = $Api }
-        if ($Broker) { $provision.Broker = $Broker; $provision.CertificateIssuer = $CertificateIssuer }
-        & (Join-Path $PSScriptRoot 'Provision-Agent.ps1') @provision
+        & (Join-Path $PSScriptRoot 'Provision-Agent.ps1') -Api $Api -Managed
     }
     $began = [DateTimeOffset]::UtcNow
     Start-AutomaticService 'YESDeskAgent'

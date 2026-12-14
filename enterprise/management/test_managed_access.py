@@ -520,7 +520,7 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertEqual(queue("software_remove", confirmed=True, arguments={
                 **msi_args, "command": "ignored",
             }).status_code, 422)
-            with patch("native_windows.live_gpsi_codes", return_value={msi_code}):
+            with patch("native_windows.known_gpsi", return_value=True):
                 self.assertEqual(queue("software_remove", confirmed=True, arguments=msi_args).status_code, 409)
             removal = enqueue("software_remove", confirmed=True, arguments=msi_args)
             signed = json.loads(base64.b64decode(poll()["payload"]))
@@ -553,6 +553,65 @@ class ManagedAccessTests(unittest.TestCase):
             history = cli.get(route + "/software-history", headers=auth).json()["rows"]
             self.assertEqual([(row["product"]["kind"], row["state"]) for row in history],
                              [("exe", "unconfirmed"), ("msi", "completed")])
+            with psycopg.connect(database_url()) as db:
+                db.execute("UPDATE native_windows_jobs SET created_at=now()-interval '11 minutes' WHERE id=%s", (exe,))
+            with TemporaryDirectory() as storage, patch.dict(os.environ, {"YESDESK_SOFTWARE_STORAGE": storage}):
+                private = Path(storage) / "private"
+                private.mkdir()
+                installer = b"fixture package bytes"
+                digest = hashlib.sha256(installer).hexdigest()
+                (private / (digest + ".msi")).write_bytes(installer)
+                package = uuid4()
+                metadata = dict(name="Fixture MSI", publisher="Fixture", version="24.0.37.92",
+                                architecture="x64", product_code=msi_code, upgrade_code=str(uuid4()))
+                with psycopg.connect(database_url()) as db:
+                    db.execute("""INSERT INTO agent_software_packages
+                                  (id,sha256,size_bytes,filename,kind,metadata,signature,uploaded_by)
+                                  VALUES (%s,%s,%s,'fixture.msi','msi',%s::jsonb,'verified','fixture')""",
+                               (package, digest, len(installer), json.dumps(metadata)))
+                args = {"package": str(package)}
+                self.assertEqual(queue("software_install", confirmed=True, arguments=args).status_code, 409)
+                agent = {**agent, "X-Yesdesk-Agent-Software": "1"}
+                self.assertIsNone(poll())
+                self.assertEqual(queue("software_install", arguments=args).status_code, 422)
+                job = enqueue("software_install", confirmed=True, arguments=args)
+                signed = json.loads(base64.b64decode(poll()["payload"]))
+                self.assertEqual(signed["arguments"]["sha256"], digest)
+                self.assertIsNone(poll())
+                job_route = agent_route + f"/jobs/{job}"
+                self.assertEqual(cli.get(job_route + "/installer", headers={
+                    **agent, "X-Yesdesk-Job-Nonce": "1" * 48,
+                }).status_code, 403)
+                downloaded = cli.get(job_route + "/installer", headers={**agent, "X-Yesdesk-Job-Nonce": nonce})
+                self.assertEqual(downloaded.status_code, 200, downloaded.text)
+                self.assertEqual(downloaded.content, installer)
+                self.assertEqual(cli.post(job_route + "/installer-progress", headers=agent, json={
+                    "nonce": nonce, "received": 4,
+                }).status_code, 200)
+                self.assertEqual(cli.get(route + "/jobs/" + job, headers=auth).json()["received"], 4)
+                start = job_route + "/installer-start"
+                member.return_value = {"workstations"}
+                self.assertEqual(cli.post(start, headers=agent, json={"nonce": nonce}).status_code, 403)
+                member.return_value = {"workstations", "deployment"}
+                permit = cli.post(start, headers=agent, json={"nonce": nonce})
+                self.assertEqual(permit.status_code, 200, permit.text)
+                self.assertEqual(cli.post(start, headers=agent, json={"nonce": nonce}).status_code, 403)
+                self.assertEqual(cli.post(job_route + "/result", headers=agent, json={
+                    "nonce": nonce, "outcome": "completed", "data": {
+                        "installed": True, "exit_code": 3010, "timed_out": False, "reboot_required": True,
+                    },
+                }).status_code, 200)
+                self.assertEqual(cli.get(route + "/jobs/" + job, headers=auth).json()["state"], "scheduled")
+                self.assertEqual(cli.post("/v2/agents/monitoring", headers=agent, json={
+                    **inventory, "programs_truncated": False, "programs": [
+                        {"name": "Fixture MSI", "version": "24.0.37", "publisher": "Fixture",
+                         "product_code": msi_code, "registry_view": "64"},
+                    ],
+                }).status_code, 200)
+                final = cli.get(route + "/jobs/" + job, headers=auth).json()
+                self.assertEqual(final["state"], "completed")
+                self.assertTrue(final["result"]["inventory_confirmed"])
+                self.assertTrue(final["result"]["reboot_required"])
         finally:
             member.return_value = old_roles
 

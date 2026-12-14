@@ -24,7 +24,6 @@ from psycopg.rows import dict_row
 from app import create_app, get_db, production_app, role_for
 from ad_sync import update as sync_directory
 from local_auth import hash_password, local_session_hash, start_local_session, token_hash, totp_code
-from enrollment_broker import register
 from migrate import migrate
 from provision import apply_directory, issue_test_code, pin_transport
 from settings import database_url
@@ -923,7 +922,7 @@ class PostgresTests(unittest.TestCase):
             db.execute("DELETE FROM ad_workstations WHERE object_id=ANY(%s)", (identifiers,))
             db.execute("DELETE FROM local_accounts WHERE username=%s", (username,))
 
-    def test_workspace_sources_and_certificate_bootstrap(self):
+    def test_workspace_sources_and_registered_agent(self):
         client = TestClient(create_app(None, None, None, {}, enrolled_agents=True))
         operator = "ls_" + "Y" * 43
         matched, ad_only = uuid4(), uuid4()
@@ -952,13 +951,7 @@ class PostgresTests(unittest.TestCase):
         with psycopg.connect(database_url()) as db:
             db.execute("UPDATE devices SET windows_enrollment=true,metadata='{\"addresses\":[\"192.0.2.41\"]}' "
                        "WHERE id=%s", (self.device,))
-            db.execute("INSERT INTO device_enrollment_certificates(fingerprint,device_id,enrollment_until) "
-                       "VALUES (%s,%s,now()+interval '1 hour')", ("a"*64, self.device))
-            self.assertFalse(register(db, "b"*64, UUID(self.device), "f"*64))
-            self.assertFalse(register(db, "a"*64, uuid4(), "f"*64))
-            self.assertTrue(register(db, "a"*64, UUID(self.device), "f"*64))
-            self.assertTrue(register(db, "a"*64, UUID(self.device), "f"*64))
-            self.assertFalse(register(db, "a"*64, UUID(self.device), "e"*64))
+            db.execute("UPDATE devices SET agent_hash=%s WHERE id=%s", ("f" * 64, self.device))
         self.assertEqual(client.get("/v2/workspace").status_code, 401)
         with psycopg.connect(database_url()) as db:
             db.execute("UPDATE devices SET last_heartbeat=now(),dns_name='WORKSTATION.example.test.' WHERE id=%s",
@@ -1044,7 +1037,7 @@ class PostgresTests(unittest.TestCase):
         self.assertIn(str(matched), {row["ad_id"] for row in rows})
         self.assertEqual(client.post(f"/v2/devices/{self.device}/revoke-agent", headers=headers).status_code, 200)
         with psycopg.connect(database_url()) as db:
-            self.assertFalse(register(db, "a"*64, UUID(self.device), "f"*64))
+            self.assertIsNone(db.execute("SELECT agent_hash FROM devices WHERE id=%s", (self.device,)).fetchone()[0])
 
 
 if __name__ == "__main__":

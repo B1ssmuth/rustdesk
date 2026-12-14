@@ -4,17 +4,24 @@ import '../date_time.dart';
 import 'windows_admin.dart';
 
 String softwareRemovalOutcome(
-    Object? state, Map result, String Function(String, String) t) {
+    Object? state, Map result, String Function(String, String) t,
+    {bool installing = false}) {
   final label = switch (state) {
     'queued' => t('Queued', 'В очереди'),
     'running' => t('Running', 'Выполняется'),
     'scheduled' => t('Waiting for refreshed inventory',
         'Ожидается обновлённая инвентаризация'),
+    'completed' when installing => t('Installation confirmed by inventory',
+        'Установка подтверждена инвентаризацией'),
     'completed' => t('Removal confirmed by inventory',
         'Удаление подтверждено инвентаризацией'),
     'cancelled' => t('Cancelled', 'Отменено'),
     'expired' => t('Expired', 'Срок задания истёк'),
+    'failed' when installing =>
+      t('Installation failed', 'Установка завершилась ошибкой'),
     'failed' => t('Removal failed', 'Удаление завершилось ошибкой'),
+    _ when installing =>
+      t('Installation unconfirmed', 'Установка не подтверждена'),
     _ => t('Removal unconfirmed', 'Удаление не подтверждено'),
   };
   return [
@@ -56,7 +63,7 @@ class _WindowsSoftwareHistoryState extends State<WindowsSoftwareHistory> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-        title: Text(t('Removal history', 'История удаления')),
+        title: Text(t('Software operation history', 'История операций с ПО')),
         content: SizedBox(
           width: 580,
           height: 400,
@@ -76,8 +83,8 @@ class _WindowsSoftwareHistoryState extends State<WindowsSoftwareHistory> {
                 Expanded(
                   child: rows.isEmpty
                       ? Center(
-                          child: Text(t(
-                              'No removal jobs', 'Заданий удаления пока нет')))
+                          child: Text(t('No software jobs',
+                              'Заданий по управлению ПО пока нет')))
                       : ListView.builder(
                           itemCount: rows.length,
                           itemBuilder: (_, index) {
@@ -95,7 +102,9 @@ class _WindowsSoftwareHistoryState extends State<WindowsSoftwareHistory> {
                                     seconds: true),
                                 row['username'],
                                 softwareRemovalOutcome(row['state'],
-                                    row['result'] as Map? ?? {}, t),
+                                    row['result'] as Map? ?? {}, t,
+                                    installing:
+                                        row['operation'] == 'software_install'),
                               ].whereType<String>().join(' · ')),
                             );
                           }),

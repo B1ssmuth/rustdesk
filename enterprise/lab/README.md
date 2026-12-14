@@ -59,20 +59,7 @@ docker compose exec api python local_auth.py bootstrap lab-admin
 1. Передайте обеим Windows VM только публичный `state/server-ca.cer` и его SHA-256, сверенный на Linux-консоли. Выполните `Configure-WindowsGuest.ps1 -Role Operator` или `-Role Endpoint` с параметрами `-CaCertificate <путь>` и `-CaSha256 <digest>` от администратора соответствующего гостя. Проверьте `Invoke-RestMethod https://192.168.237.10:8443/health/ready` и отсутствие маршрутов по умолчанию. Сертификат доверен только на тестовых гостях.
 2. Установите пилотный MSI внутри VM и сохраните лог каждого запуска. Для `msiexec.exe` используйте `/i`, `/norestart` и `/l*v` с абсолютными путями. В сетевых настройках обоих клиентов задайте ID-сервер `192.168.237.10:21116`, ретранслятор `192.168.237.10:21117` и проверенный публичный ключ из hbbs. Поле API-сервера RustDesk оставьте пустым. Management API задан при сборке.
 3. На принимающей VM возьмите YES Desk ID из GUI, MachineGuid из `HKLM:\SOFTWARE\Microsoft\Cryptography` и префикс SID интерактивного **локального** пользователя до последнего дефиса из `whoami /user`. Используйте имя `YD38-ENDPOINT` и лабораторное имя `yd38-endpoint.yesdesk.test` для записи каталога. DNS-запись для этого имени не нужна.
-4. На Linux выполните `bash issue-endpoint-certificate.sh <MachineGuid>`. Скопируйте SHA-256 DER из вывода в CSV `state/approvals/endpoint.csv` с заголовком `machine_guid,computer_sid,hostname,dns_name,yesdesk_id,certificate_sha256`. Внесите только проверенные данные принимающей VM и примените одобрение.
-
-~~~bash
-docker compose exec broker python enrollment_broker.py --approve-csv /approvals/endpoint.csv
-docker compose exec api python local_auth.py grant-device lab-admin --device-id <MachineGuid>
-~~~
-
-5. Передайте зашифрованный `endpoint.pfx` только принимающей VM, а пароль передайте отдельно. Импортируйте PFX через `Import-PfxCertificate -CertStoreLocation Cert:\LocalMachine\My` с паролем из `Read-Host -AsSecureString`. Убедитесь, что закрытый ключ доступен SYSTEM. Передайте скрипту агента отдельные адреса API и брокера и перезапустите агент. После успешной регистрации проверьте каталог и heartbeat из учётки `lab-admin`.
-
-~~~powershell
-pwsh -File .\enterprise\agent\Provision-Agent.ps1 -Api 'https://192.168.237.10:8443' `
-    -Broker 'https://192.168.237.10:18443' -CertificateIssuer 'CN=YESDesk 38 Lab Device CA'
-Restart-Service -Name YESDeskAgent
-~~~
+4. Для проверки регистрации используйте доменную Windows VM и настройте Managed Enrollment с Kerberos. Это изолированное окружение без AD пригодно для проверки HTTPS и обычного подключения по ID. Опорная инструкция для доменного стенда находится в `docs/YESDESK-4.5.8-FINAL-REWORK.md`.
 
 Для проверки допуска выдайте политику для GUID устройства через существующий аутентифицированный `PUT /v2/devices/{id}/corporate-policy` с `attended: true` и коротким `unattended_until` в UTC. Используйте токен лабораторной админской сессии только в памяти. Отдельную локальную учётку с ролью support без права на это устройство используйте для проверки отказа. Точная схема API доступна через `/openapi.json` на стенде.
 

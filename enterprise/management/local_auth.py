@@ -26,8 +26,7 @@ from psycopg.rows import dict_row
 
 from ad_login import verify_ad
 import managed_ad
-import software_deployment
-import software_gpo
+import agent_software
 from settings import database_url
 
 
@@ -307,8 +306,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
     def account(db: Db, cred: Cred):
         return current_local(db, cred.credentials)
 
-    require_software = software_deployment.install_routes(app, Db, Cred, account, write_audit)
-    software_gpo.install_routes(app, Db, Annotated[dict, Depends(account)], require_software, write_audit)
+    agent_software.install_routes(app, Db, Cred, account, write_audit)
 
     def auditor(user: Annotated[dict, Depends(account)]):
         if not has_ad_permission(user, "audit") and (user.get("managed_ad") or user["role"] != "admin"):
@@ -950,9 +948,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         if row is None:
             raise HTTPException(404, "Device unavailable")
         if programs and row["metrics"] and row["metrics"].get("programs"):
-            from software_gpo import decorate_device_programs
-
-            decorate_device_programs(db, device_id, row["metrics"]["programs"])
+            agent_software.decorate_device_programs(db, row["metrics"]["programs"])
         write_audit(db, user["username"],
                     "read_device_programs" if programs else "read_device_monitoring", device_id, "allowed")
         return row

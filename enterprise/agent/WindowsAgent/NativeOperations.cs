@@ -67,7 +67,7 @@ static partial class NativeOperations
         "service_restart" or "service_pause" or "service_continue" or "service_mode" or "events_system" or "events_application" or
         "events_security" or "diagnostics" or "power_restart" or "power_shutdown" or
         "network_ping" or "network_dns" or "print_cancel" or "session_notify" or
-        "session_disconnect" or "session_logoff" or "software_candidates" or "software_remove";
+        "session_disconnect" or "session_logoff" or "software_candidates" or "software_remove" or "software_install";
 
     internal static object Execute(NativeJobs.Job job) => job.Operation switch
     {
@@ -82,7 +82,7 @@ static partial class NativeOperations
         "print_cancel" => CancelPrint(Arguments(job.Arguments, "target"), job.Expires),
         "session_notify" or "session_disconnect" or "session_logoff" =>
             ChangeSession(job.Operation, Arguments(job.Arguments, "session", "target", "message"), job.Expires),
-        "software_candidates" => RemovalCandidates(Arguments(job.Arguments)),
+        "software_candidates" => RemovalCandidates(Arguments(job.Arguments, "explain")),
         "software_remove" => RemoveSoftware(Arguments(job.Arguments, "target"), job.Expires),
         "events_system" => Events("System", EventArgs(job.Arguments)),
         "events_application" => Events("Application", EventArgs(job.Arguments)),

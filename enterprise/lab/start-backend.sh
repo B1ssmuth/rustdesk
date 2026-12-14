@@ -47,9 +47,8 @@ if [[ ! -e state ]]; then
     chmod 0444 "$staging/db-password"
     printf 'postgresql://yesdesk_lab:%s@db/yesdesk_lab\n' "$(< "$staging/db-password")" > "$staging/database-url"
     openssl rand -base64 32 | tr '+/' '-_' > "$staging/mfa-key"
-    for ca in server device; do
+    for ca in server; do
         issuer='Server'
-        [[ $ca == device ]] && issuer='Device'
         openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days 30 \
             -subj "/CN=YESDesk 38 Lab $issuer CA" \
             -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
@@ -59,7 +58,7 @@ if [[ ! -e state ]]; then
     openssl x509 -in "$staging/server-ca.crt" -outform DER -out "$staging/server-ca.cer"
     printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature,keyEncipherment' \
         'extendedKeyUsage=serverAuth' 'subjectAltName=IP:192.168.237.10' > "$staging/server.ext"
-    for service in api broker; do
+    for service in api; do
         openssl req -new -newkey rsa:3072 -nodes -subj "/CN=YESDesk 38 Lab $service" \
             -keyout "$staging/$service.key" -out "$staging/$service.csr"
         openssl x509 -req -sha256 -days 14 -in "$staging/$service.csr" \

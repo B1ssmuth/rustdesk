@@ -13,7 +13,6 @@ from ad_sync import dn_parts, normalized, organizational_path, read_directory, s
 OPERATOR_GROUPS = {
     "workstations": ("YESDESK_AD_WORKSTATION_GROUP", "YESDesk-IT-Admins"),
     "deployment": ("YESDESK_AD_DEPLOYMENT_GROUP", "YESDesk-Deployment-Admins"),
-    "package_approval": ("YESDESK_AD_PACKAGE_APPROVER_GROUP", "YESDesk-Package-Approvers"),
     "servers": ("YESDESK_AD_SERVER_GROUP", "YESDesk-Server-Admins"),
     "vmware": ("YESDESK_AD_VMWARE_GROUP", "YESDesk-VMware-Admins"),
     "certificates": ("YESDESK_AD_CERTIFICATE_GROUP", "YESDesk-Certificate-Admins"),
@@ -21,7 +20,7 @@ OPERATOR_GROUPS = {
     "windows_terminal": ("YESDESK_AD_WINDOWS_TERMINAL_GROUP", ""),
     "windows_security": ("YESDESK_AD_WINDOWS_SECURITY_GROUP", ""),
 }
-ACTIVE_ROLES = {"workstations", "deployment", "package_approval", "audit"}
+ACTIVE_ROLES = {"workstations", "deployment", "audit"}
 DOMAIN = "mcm.ru"
 DOMAIN_DN = "DC=mcm,DC=ru"
 ENABLED = "(!(userAccountControl:1.2.840.113556.1.4.803:=2))"

@@ -530,27 +530,20 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               ]),
               _deviceInventory(deviceId, programs: false),
               Column(children: [
-                if (adId is String &&
+                if (deviceId is String &&
                     Platform.isWindows &&
-                    _session.canManageSoftware)
+                    _session.canUseSoftware)
                   Wrap(spacing: 8, children: [
                     TextButton(
-                        onPressed: () => _openSoftware(0, adId),
-                        child: Text(t(
-                            'Install from catalog', 'Установить из каталога'))),
+                      onPressed: () => _openSoftware(0, deviceId),
+                      child: Text(
+                          t('Install or update', 'Установить или обновить')),
+                    ),
                     TextButton(
-                        onPressed: () => _openSoftware(3, adId),
-                        child:
-                            Text(t('Check updates', 'Проверить обновления'))),
-                    TextButton(
-                      onPressed: () => _requestSoftwareInventory(adId),
+                      onPressed: () => _requestSoftwareInventory(deviceId),
                       child: Text(
                           t('Request inventory', 'Запросить инвентаризацию')),
                     ),
-                    TextButton(
-                        onPressed: () => _openSoftware(4, adId),
-                        child: Text(
-                            t('Installation history', 'История установки'))),
                   ]),
                 Expanded(
                   child: _deviceInventory(deviceId,
@@ -615,7 +608,8 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   Future<void> _requestSoftwareInventory(String computer) async {
     String message;
     try {
-      await request('/v2/software/inventory/$computer/refresh', method: 'POST');
+      await request('/v2/software/agent/devices/$computer/refresh',
+          method: 'POST');
       message = t('Software inventory queued for the next agent check-in.',
           'Запрос передан. Инвентаризация обновится после связи с агентом.');
     } catch (error) {
@@ -1052,7 +1046,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
         api: request,
         session: _session,
         text: t,
-        initialTab: _softwareTab!,
         computer: _softwareComputer,
         close: () => setState(() => _softwareTab = null),
       );

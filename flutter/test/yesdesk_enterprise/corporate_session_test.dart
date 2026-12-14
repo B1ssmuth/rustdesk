@@ -162,7 +162,7 @@ void main() {
     );
   });
 
-  test('a renewed session can lose directory access and retain approval',
+  test('a renewed session loses deployment access when AD roles are revoked',
       () async {
     final domain = client((uri, _, bearer, __) async {
       switch (uri.path) {
@@ -178,13 +178,11 @@ void main() {
           final result = session('renewed-access');
           final profile = result['profile'] as Map<String, dynamic>;
           profile['role'] = 'user';
-          profile['permissions'] = ['audit', 'package_approval'];
+          profile['permissions'] = ['audit'];
           return result;
-        case '/pilot/v2/software/settings':
+        case '/pilot/v2/software/agent/packages':
           expect(bearer, 'renewed-access');
-          return {
-            'permissions': ['approve']
-          };
+          return {'rows': []};
         default:
           fail('Unexpected path: ${uri.path}');
       }
@@ -192,11 +190,11 @@ void main() {
     await domain.signIn('operator', 'domain password', '123456');
     expect(domain.canReadDirectory, isTrue);
     expect(domain.canManageSoftware, isTrue);
-    expect(domain.canApprovePackages, isFalse);
-    await domain.api('/v2/software/settings');
+    expect(domain.canUseSoftware, isTrue);
+    await domain.api('/v2/software/agent/packages');
     expect(domain.canReadDirectory, isFalse);
     expect(domain.canManageSoftware, isFalse);
-    expect(domain.canApprovePackages, isTrue);
+    expect(domain.canUseSoftware, isFalse);
     expect(domain.canReadAudit, isTrue);
     expect(domain.hasAdMfa, isTrue);
   });

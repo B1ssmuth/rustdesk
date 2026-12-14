@@ -2,19 +2,9 @@ services:
   api:
     environment:
       YESDESK_SOFTWARE_STORAGE: /srv/software
-      YESDESK_SOFTWARE_GPO_CONFIG: /run/software/gpo.json
-      YESDESK_SOFTWARE_SINGLE_APPROVER_PILOT: ${YESDESK_SOFTWARE_SINGLE_APPROVER_PILOT:-0}
-      YESDESK_SOFTWARE_PILOT_SCOPE: ${YESDESK_SOFTWARE_PILOT_SCOPE:-}
-      YESDESK_SOFTWARE_PILOT_UNC: ${YESDESK_SOFTWARE_PILOT_UNC:-}
     volumes:
       - type: bind
         source: ${YESDESK_SOFTWARE_DATA_HOST:?Set the persistent package directory}
         target: /srv/software
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ${YESDESK_SOFTWARE_GPO_CONFIG_HOST:?Set the GPSI scope configuration}
-        target: /run/software/gpo.json
-        read_only: true
         bind:
           create_host_path: false

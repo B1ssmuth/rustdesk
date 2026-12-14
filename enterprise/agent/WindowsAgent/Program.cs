@@ -239,7 +239,7 @@ sealed class AgentService : ServiceBase
         {
             try
             {
-                if (!await NativeJobs.PollAsync(client, connection.Url, connection.Device, connection.Token, cancel, WriteStatus))
+                if (!await NativeJobs.PollAsync(client, connection.Url, connection.Device, connection.Token, cancel, WriteStatus, Root))
                     break;
             }
             catch (Exception error) when (!cancel.IsCancellationRequested &&

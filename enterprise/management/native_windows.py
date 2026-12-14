@@ -10,25 +10,27 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, HTTPException, Header, Request
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.concurrency import run_in_threadpool
 
+import agent_software
 import managed_ad
 
 OP = Literal["process_list", "process_stop", "process_restart", "service_list", "service_start", "service_stop",
              "service_restart", "service_pause", "service_continue", "service_mode", "events_system", "events_application", "events_security",
              "power_restart", "power_shutdown", "diagnostics", "network_ping", "network_dns", "print_cancel",
-             "session_notify", "session_disconnect", "session_logoff", "software_candidates", "software_remove"]
+             "session_notify", "session_disconnect", "session_logoff", "software_candidates", "software_remove", "software_install"]
 PREFIX = "/v2/devices/{device_id}/native-windows"
 AGENT_PREFIX = "/v2/agents/{device_id}/native-windows"
 MAC_PREFIX = b"YES Desk native job v1\n"
 NONCE = r"^[0-9a-f]{48}$"
 MUTATIONS = {"process_stop", "process_restart", "service_start", "service_stop", "service_restart",
              "service_pause", "service_continue", "service_mode", "power_restart", "power_shutdown",
-             "print_cancel", "session_notify", "session_disconnect", "session_logoff", "software_remove"}
-SOFTWARE = {"software_candidates", "software_remove"}
+             "print_cancel", "session_notify", "session_disconnect", "session_logoff", "software_remove", "software_install"}
+SOFTWARE = {"software_candidates", "software_remove", "software_install"}
+INSTALLER = {"software_remove", "software_install"}
 NETWORK = {"network_ping", "network_dns"}
 SESSION = {"session_notify", "session_disconnect", "session_logoff"}
 EXTENDED = SOFTWARE | NETWORK | SESSION | {"print_cancel"}
@@ -38,7 +40,8 @@ POWER = {"power_restart", "power_shutdown"}
 MAX_RESULT = 768 * 1024
 FAILURES = {"protected", "process_changed", "not_found", "windows_permission", "timeout",
             "service_state", "service_dependents", "operation_failed", "result_too_large", "restart_unsupported", "restart_context", "restart_launch_failed", "network_scope",
-            "target_changed", "result_unconfirmed", "software_policy", "installer_busy"}
+            "target_changed", "result_unconfirmed", "software_policy", "installer_busy", "installer_integrity",
+            "installer_download", "installer_architecture", "installer_authorization", "installer_already_current"}
 
 
 class Payload(BaseModel):
@@ -80,12 +83,28 @@ class RemovalTarget(HashedTarget):
     candidate_job: str = Field(pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 
 
+class InstallTarget(Payload):
+    package: str = Field(pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+
+
+class InstallProgress(Payload):
+    nonce: str = Field(pattern=NONCE)
+    received: int = Field(ge=0, le=agent_software.LIMIT)
+
+
 class RemovalProduct(HashedTarget):
     name: str = Field(min_length=1, max_length=256)
     version: str = Field(min_length=1, max_length=128)
-    publisher: str = Field(min_length=1, max_length=256)
+    publisher: str = Field(max_length=256)
     kind: Literal["msi", "exe"]
     product_code: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+
+
+class RemovalBlock(Payload):
+    name: str = Field(min_length=1, max_length=256)
+    version: str = Field(min_length=1, max_length=128)
+    publisher: str = Field(max_length=256)
+    reason: Literal["protected", "untrusted_registration", "windows_policy", "msi_identity", "no_verified_uninstaller"]
 
 
 class RemovalResult(Payload):
@@ -153,6 +172,8 @@ class JobRequest(Payload):
                 raise ValueError("Invalid session message")
         elif self.operation == "software_remove":
             model = RemovalTarget.model_validate(self.arguments)
+        elif self.operation == "software_install":
+            model = InstallTarget.model_validate(self.arguments)
         elif self.operation in POWER:
             model = PowerTarget.model_validate(self.arguments)
         elif self.operation.startswith("events_"):
@@ -237,41 +258,44 @@ def summary(row):
     return {"id": row["id"], "state": row["state"], "result": row["result"]}
 
 
-def known_gpsi(db, product):
+def known_gpsi(db, device_id, product):
     return bool(product.get("product_code") and db.execute(
         """SELECT 1 FROM software_jobs j JOIN software_packages p ON p.id=j.package_id
+           JOIN software_job_targets t ON t.job_id=j.id JOIN ad_workstations a ON a.object_id=t.ad_id
+           JOIN devices d ON d.id=%s AND d.computer_sid=a.computer_sid
            WHERE p.msi_product_code=%s AND j.operation IN ('install','upgrade')
-             AND j.state<>'cancelled' LIMIT 1""", (product["product_code"],),
+             AND j.state IN ('assigned','completed')
+             AND NOT EXISTS (
+                 SELECT 1 FROM software_jobs removal JOIN software_job_targets rt ON rt.job_id=removal.id
+                 WHERE removal.package_id=j.package_id AND removal.gpo_id=j.gpo_id AND rt.ad_id=t.ad_id
+                   AND removal.operation='remove' AND removal.state='completed'
+                   AND removal.finished_at>=j.assigned_at
+             ) LIMIT 1""", (device_id, product["product_code"]),
     ).fetchone())
 
 
-def live_gpsi_codes():
-    from software_gpo import configuration, live_scope, value
-
-    domain, scopes = configuration()
-    return {value(package, "productCode").strip("{}").lower()
-            for scope in scopes for package in live_scope(domain, scope)["packages"]}
-
-
-def gpsi_managed(db, product):
-    return known_gpsi(db, product) or (
-        product.get("product_code") is not None and product["product_code"] in live_gpsi_codes())
-
-
-def validate_candidates(db, data):
+def validate_candidates(db, device_id, data):
     try:
-        if set(data) != {"rows"} or not isinstance(data["rows"], list) or len(data["rows"]) > 128:
+        if set(data) not in ({"rows"}, {"rows", "blocked"}) or not isinstance(data["rows"], list) or len(data["rows"]) > 128:
             raise ValueError("Invalid product list")
         rows = [RemovalProduct.model_validate(item).model_dump() for item in data["rows"]]
+        blocked_data = data.get("blocked", [])
+        if not isinstance(blocked_data, list) or len(blocked_data) > 256:
+            raise ValueError("Invalid blocked product list")
+        blocked = [RemovalBlock.model_validate(item).model_dump() for item in blocked_data]
         if len({product["target"] for product in rows}) != len(rows):
             raise ValueError("Duplicate product identity")
         if any(product["kind"] == "msi" and product["product_code"] is None for product in rows):
             raise ValueError("Missing MSI identity")
     except ValueError:
         raise HTTPException(422, "Invalid software candidates") from None
-    live_codes = live_gpsi_codes() if any(product["product_code"] for product in rows) else set()
-    return {"rows": [product for product in rows
-                     if product["product_code"] not in live_codes and not known_gpsi(db, product)]}
+    permitted = []
+    for product in rows:
+        if known_gpsi(db, device_id, product):
+            blocked.append({key: product[key] for key in ("name", "version", "publisher")} | {"reason": "windows_policy"})
+        else:
+            permitted.append(product)
+    return {"rows": permitted, **({"blocked": blocked} if "blocked" in data or blocked else {})}
 
 
 def choose_removal_product(db, device_id, agent_hash, username, session_hash, args):
@@ -281,7 +305,7 @@ def choose_removal_product(db, device_id, agent_hash, username, session_hash, ar
            AND expires_at>clock_timestamp()""", (args["candidate_job"], device_id, agent_hash, username, session_hash),
     ).fetchone()
     product = next((item for item in candidate["result"]["rows"] if item["target"] == args["target"]), None) if candidate else None
-    if product is None or gpsi_managed(db, product):
+    if product is None or known_gpsi(db, device_id, product):
         raise HTTPException(409, "Software removal policy or inventory changed")
     return product
 
@@ -332,6 +356,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
         if row["ready"] and managed_ad.device_lease(db, device_id, row["agent_hash"]):
             return {"status": "ready", "power": os.getenv("YESDESK_AGENT_POWER_ENABLED") == "1",
                     **({"power_delay": True} if agent_at_least(row["agent_version"], (4, 5, 7)) else {}),
+                    **({"software_install": "deployment" in roles} if row["protocol"] >= 3 else {}),
                     **({"extended": True, "software_removal": "deployment" in roles,
                         "ping": bool(os.getenv("YESDESK_WINDOWS_PING_NETWORKS", "").strip()),
                         "dns": bool(os.getenv("YESDESK_WINDOWS_DNS_SUFFIXES", "").strip())}
@@ -364,6 +389,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
                 raise HTTPException(409, "Agent update required")
         if payload.operation in EXTENDED and device["protocol"] < 2:
             raise HTTPException(409, "Agent update required")
+        if payload.operation == "software_install" and device["protocol"] < 3:
+            raise HTTPException(409, "Agent update required")
         expire(db, device_id)
         session_hash = local_session_hash(cred.credentials)
         product = None
@@ -375,14 +402,19 @@ def install_routes(app, Db, Cred, windows_agent_device):
             product = choose_removal_product(db, device_id, device["agent_hash"], user["username"],
                                              session_hash, payload.arguments)
             payload.arguments = {"target": product["target"]}
+        if payload.operation == "software_install":
+            product = agent_software.ticket(agent_software.lookup(db, UUID(payload.arguments["package"])))
+            if known_gpsi(db, device_id, product):
+                raise HTTPException(409, "software_managed_by_policy")
+        if payload.operation in INSTALLER:
             if db.execute(
-                """SELECT 1 FROM native_windows_jobs WHERE device_id=%s AND operation='software_remove'
+                """SELECT 1 FROM native_windows_jobs WHERE device_id=%s AND operation IN ('software_remove','software_install')
                    AND (state IN ('queued','running','scheduled') OR
                         (state='unconfirmed' AND (result IS NULL OR result->>'timed_out'='true')
                          AND created_at>clock_timestamp()-interval '10 minutes'))
                    LIMIT 1""", (device_id,),
             ).fetchone():
-                raise HTTPException(409, "Software removal already pending")
+                raise HTTPException(409, "Software operation already pending")
         if payload.operation not in MUTATIONS:
             existing = db.execute(
                 """SELECT id,state,result FROM native_windows_jobs
@@ -449,6 +481,9 @@ def install_routes(app, Db, Cred, windows_agent_device):
                     and item.get("manageable") is True and isinstance(item.get("name"), str)
                 } if isinstance(rows, list) else set()
             row["result"]["allowed"] = sorted(policy)
+        if row["operation"] == "software_install":
+            return summary(row) | {"received": row["installer_progress"], "size": row["software_product"]["size_bytes"],
+                                   "installer_started": row["installer_started_at"] is not None}
         return summary(row)
 
     @app.get(PREFIX + "/software-history")
@@ -460,8 +495,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
             raise HTTPException(422, "Invalid offset")
         expire(db, device_id)
         rows = db.execute(
-            """SELECT id, device_id, username, created_at, state, software_product AS product, result
-               FROM native_windows_jobs WHERE device_id=%s AND operation='software_remove'
+            """SELECT id, device_id, username, created_at, state, software_product AS product, result, operation
+               FROM native_windows_jobs WHERE device_id=%s AND operation IN ('software_remove','software_install')
                ORDER BY created_at DESC,id LIMIT 51 OFFSET %s""", (device_id, offset),
         ).fetchall()
         return {"rows": rows[:50], "more": len(rows) > 50}
@@ -473,6 +508,16 @@ def install_routes(app, Db, Cred, windows_agent_device):
             raise HTTPException(409, "Job can no longer be cancelled")
         return transition(db, row, "cancelled")
 
+    def active_operator(db, row):
+        return db.execute(
+            """SELECT 1 FROM local_sessions s JOIN local_accounts a USING(username)
+               JOIN managed_ad_accounts m USING(username) JOIN local_ad_identities i USING(username)
+               JOIN local_ad_mfa_sessions f ON f.token_hash=s.token_hash AND f.sid=i.sid
+               WHERE s.token_hash=%s AND a.enabled AND a.username=%s
+                 AND i.sid=%s AND s.expires_at>clock_timestamp()""",
+            (row["session_hash"], row["username"], row["operator_sid"]),
+        ).fetchone()
+
     @app.post(AGENT_PREFIX + "/poll")
     def poll(device_id: UUID, payload: Poll, db: Db, cred: Cred, request: Request):
         windows_agent_device(device_id, db, cred)
@@ -481,6 +526,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
         if not managed_ad.device_lease(db, device_id, agent_hash):
             raise HTTPException(403, "Managed device lease required")
         protocol = 2 if request.headers.get("X-Yesdesk-Native-Protocol") == "2" else 1
+        if protocol == 2 and request.headers.get("X-Yesdesk-Agent-Software") == "1":
+            protocol = 3
         db.execute(
             """INSERT INTO native_windows_agents (device_id,agent_hash,seen_at,protocol)
                VALUES (%s,%s,clock_timestamp(),%s)
@@ -490,7 +537,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
         expire(db, device_id)
         db.execute("""DELETE FROM native_windows_jobs WHERE id IN (
                           SELECT id FROM native_windows_jobs
-                          WHERE device_id=%s AND operation<>'software_remove' AND expires_at<clock_timestamp()-interval '1 day'
+                          WHERE device_id=%s AND operation NOT IN ('software_remove','software_install') AND expires_at<clock_timestamp()-interval '1 day'
                           ORDER BY expires_at LIMIT 64
                       )""", (device_id,))
         row = db.execute(
@@ -499,14 +546,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
         ).fetchone()
         if not row:
             return {"job": None}
-        anchor = db.execute(
-            """SELECT 1 FROM local_sessions s JOIN local_accounts a USING(username)
-               JOIN managed_ad_accounts m USING(username) JOIN local_ad_identities i USING(username)
-               JOIN local_ad_mfa_sessions f ON f.token_hash=s.token_hash AND f.sid=i.sid
-               WHERE s.token_hash=%s AND a.enabled AND a.username=%s
-                 AND i.sid=%s AND s.expires_at>clock_timestamp()""",
-            (row["session_hash"], row["username"], row["operator_sid"]),
-        ).fetchone()
+        anchor = active_operator(db, row)
         if anchor and row["agent_hash"] == agent_hash:
             try:
                 roles = managed_ad.operator_roles(row["operator_sid"])
@@ -518,9 +558,11 @@ def install_routes(app, Db, Cred, windows_agent_device):
                 permit = arguments == network_scope(operation, arguments["target"])
             if permit and operation == "software_remove":
                 try:
-                    permit = not gpsi_managed(db, row["software_product"])
+                    permit = not known_gpsi(db, device_id, row["software_product"])
                 except HTTPException:
                     permit = False
+            if operation == "software_install":
+                permit = permit and protocol >= 3 and not known_gpsi(db, device_id, row["software_product"])
             if permit:
                 # Commit the one-time authorization before exposing the operation to the agent.
                 issued = db.execute(
@@ -531,7 +573,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
                                      WHERE s.token_hash=native_windows_jobs.session_hash
                                        AND s.expires_at>clock_timestamp())
                        RETURNING floor(extract(epoch FROM clock_timestamp()))::bigint AS issued_at""",
-                    (payload.nonce, 165 if operation == "software_remove" else 60, row["id"]),
+                    (payload.nonce, 660 if operation == "software_install" else
+                     165 if operation == "software_remove" else 60, row["id"]),
                 ).fetchone()
                 if issued:
                     if row["operation"] in MUTATIONS:
@@ -541,12 +584,80 @@ def install_routes(app, Db, Cred, windows_agent_device):
                     return {"job": sign(token, {
                         "id": str(row["id"]), "device_id": str(device_id), "nonce": payload.nonce,
                         "operator_sid": row["operator_sid"], "operation": row["operation"],
-                        "arguments": row["arguments"], "expires": issued["issued_at"] + 8,
+                        "arguments": (row["software_product"] if operation == "software_install" else
+                                      {"explain": True} if operation == "software_candidates" and protocol >= 3 else
+                                      row["arguments"]),
+                        "expires": issued["issued_at"] + 8,
                     })}
                 expire(db, device_id)
                 return {"job": None}
         transition(db, row, "cancelled")
         return {"job": None}
+
+    def installer_claim(db, cred, device_id, job_id, nonce):
+        windows_agent_device(device_id, db, cred)
+        agent_hash = hashlib.sha256(cred.credentials.encode("ascii")).hexdigest()
+        row = db.execute(
+            """SELECT * FROM native_windows_jobs WHERE device_id=%s AND id=%s AND agent_hash=%s
+               AND claim_nonce=%s AND operation='software_install' AND state='running'
+               AND expires_at>clock_timestamp() AND installer_started_at IS NULL FOR UPDATE""",
+            (device_id, job_id, agent_hash, nonce),
+        ).fetchone()
+        if not row or not managed_ad.device_lease(db, device_id, agent_hash):
+            raise HTTPException(403, "Installer claim unavailable")
+        return row
+
+    @app.get(AGENT_PREFIX + "/jobs/{job_id}/installer")
+    def installer_download(device_id: UUID, job_id: UUID, db: Db, cred: Cred,
+                           nonce: Annotated[str, Header(alias="X-Yesdesk-Job-Nonce", pattern=NONCE)]):
+        row = installer_claim(db, cred, device_id, job_id, nonce)
+        if not active_operator(db, row):
+            raise HTTPException(403, "Installer claim unavailable")
+        response = agent_software.download(row["software_product"])
+        audit(db, row, "download")
+        db.commit()
+        return response
+
+    @app.post(AGENT_PREFIX + "/jobs/{job_id}/installer-progress")
+    def installer_progress(device_id: UUID, job_id: UUID, payload: InstallProgress, db: Db, cred: Cred):
+        row = installer_claim(db, cred, device_id, job_id, payload.nonce)
+        if payload.received > row["software_product"]["size_bytes"]:
+            raise HTTPException(422, "Invalid installer byte count")
+        db.execute("""UPDATE native_windows_jobs SET installer_progress=greatest(installer_progress,%s)
+                      WHERE id=%s""", (payload.received, job_id))
+        return {"status": "ok"}
+
+    @app.post(AGENT_PREFIX + "/jobs/{job_id}/installer-start")
+    def installer_start(device_id: UUID, job_id: UUID, payload: Poll, db: Db, cred: Cred):
+        row = installer_claim(db, cred, device_id, job_id, payload.nonce)
+        try:
+            permitted = (active_operator(db, row) and allowed(
+                managed_ad.operator_roles(row["operator_sid"]), "software_install", row["arguments"]))
+        except managed_ad.DirectoryUnavailable:
+            raise HTTPException(503, "Directory unavailable") from None
+        if not permitted or known_gpsi(db, device_id, row["software_product"]):
+            audit(db, row, "denied")
+            db.commit()
+            raise HTTPException(403, "Installer authorization denied")
+        issued = db.execute(
+            """UPDATE native_windows_jobs SET installer_started_at=clock_timestamp(),
+                   installer_progress=(software_product->>'size_bytes')::bigint,
+                   expires_at=clock_timestamp()+interval '320 seconds'
+               WHERE id=%s AND expires_at>clock_timestamp()
+                 AND EXISTS (SELECT 1 FROM local_sessions s
+                             WHERE s.token_hash=native_windows_jobs.session_hash
+                               AND s.expires_at>clock_timestamp())
+               RETURNING floor(extract(epoch FROM installer_started_at))::bigint AS issued_at""", (job_id,),
+        ).fetchone()
+        if not issued:
+            raise HTTPException(403, "Installer authorization expired")
+        audit(db, row, "installer_start_authorized")
+        db.commit()
+        return {"job": sign(cred.credentials, {
+            "id": str(job_id), "device_id": str(device_id), "nonce": payload.nonce,
+            "operator_sid": row["operator_sid"], "operation": "software_install",
+            "arguments": row["software_product"], "expires": issued["issued_at"] + 8,
+        })}
 
     def accept_result(device_id, job_id, result, db, cred):
         windows_agent_device(device_id, db, cred)
@@ -577,7 +688,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
                 raise HTTPException(422, "Invalid process restart result")
             if row["operation"] == "software_candidates":
                 try:
-                    result.data = validate_candidates(db, result.data)
+                    result.data = validate_candidates(db, device_id, result.data)
                 except HTTPException as error:
                     if error.status_code != 503:
                         raise
@@ -585,16 +696,22 @@ def install_routes(app, Db, Cred, windows_agent_device):
                     return {"status": "ok"}
                 db.execute("UPDATE native_windows_jobs SET expires_at=clock_timestamp()+interval '10 minutes' WHERE id=%s",
                            (row["id"],))
-            if row["operation"] == "software_remove":
+            if row["operation"] in INSTALLER:
                 try:
-                    removal = RemovalResult.model_validate(result.data)
-                except ValueError:
-                    raise HTTPException(422, "Invalid software removal result") from None
+                    checked = dict(result.data)
+                    if row["operation"] == "software_install":
+                        if row["installer_started_at"] is None:
+                            raise ValueError("Installer did not start")
+                        checked["removed"] = checked.pop("installed")
+                    removal = RemovalResult.model_validate(checked)
+                except (ValueError, KeyError):
+                    raise HTTPException(422, "Invalid software installer result") from None
                 db.execute(
                     """INSERT INTO software_inventory_refresh(device_id) VALUES (%s)
                        ON CONFLICT(device_id) DO UPDATE SET requested_at=excluded.requested_at""", (device_id,),
                 )
-                state = ("scheduled" if removal.removed and removal.exit_code in {0, 3010, 1641}
+                state = ("scheduled" if (removal.removed or row["operation"] == "software_install")
+                         and removal.exit_code in {0, 3010, 1641}
                          else "unconfirmed" if removal.timed_out or removal.exit_code in {0, 3010, 1641}
                          else "failed")
                 if state == "scheduled":
@@ -602,7 +719,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
                         """UPDATE native_windows_jobs SET scheduled_at=clock_timestamp(),
                            expires_at=clock_timestamp()+interval '5 minutes' WHERE id=%s""", (row["id"],),
                     )
-                transition(db, row, state, removal.model_dump())
+                transition(db, row, state, result.data)
                 return {"status": "ok"}
             if row["operation"] in POWER:
                 if (set(result.data) != {"scheduled", "seconds", "restart"}
@@ -663,9 +780,9 @@ def observe_software_removal(db, device_id, programs):
     from local_auth import write_audit
 
     rows = db.execute(
-        """SELECT j.id,j.username,j.software_product,j.result FROM native_windows_jobs j
+        """SELECT j.id,j.username,j.operation,j.software_product,j.result FROM native_windows_jobs j
            JOIN devices d ON d.id=j.device_id AND d.agent_hash=j.agent_hash
-           WHERE j.device_id=%s AND j.operation='software_remove' AND j.state='scheduled'
+           WHERE j.device_id=%s AND j.operation IN ('software_remove','software_install') AND j.state='scheduled'
              AND j.scheduled_at IS NOT NULL AND j.expires_at>clock_timestamp() FOR UPDATE OF j""",
         (device_id,),
     ).fetchall()
@@ -673,14 +790,17 @@ def observe_software_removal(db, device_id, programs):
         product = row["software_product"]
         code = product.get("product_code")
         still_present = any(
-            (code is not None and item.product_code is not None and str(item.product_code) == code)
-            or (item.name.casefold() == product["name"].casefold()
-                and (item.publisher or "").casefold() == product["publisher"].casefold())
+            (str(item.product_code) == code if code and item.product_code else
+             item.name.casefold() == product["name"].casefold()
+             and (item.publisher or "").casefold() == product["publisher"].casefold()
+             and (code is None or item.version == product["version"]))
             for item in programs
         )
-        if not still_present:
+        observed = (agent_software.observed_install(product, programs)
+                    if row["operation"] == "software_install" else not still_present)
+        if observed:
             result = row["result"] | {"inventory_confirmed": True}
             db.execute("UPDATE native_windows_jobs SET state='completed',result=%s WHERE id=%s",
                        (Jsonb(result), row["id"]))
-            write_audit(db, row["username"], "windows_software_remove", device_id,
+            write_audit(db, row["username"], f"windows_{row['operation']}", device_id,
                         f"completed:job={row['id']}")

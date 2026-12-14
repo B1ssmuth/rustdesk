@@ -91,9 +91,8 @@ class CorporateSession extends ChangeNotifier {
   bool get hasAdMfa => profile?['ad_mfa'] == true;
   bool get canReadAudit => hasPermission('audit');
   bool get canManageSoftware => hasPermission('deployment');
-  bool get canApprovePackages => hasPermission('package_approval');
-  bool get canUseSoftware => canManageSoftware || canApprovePackages;
-  Object get softwarePermissions => (canManageSoftware, canApprovePackages);
+  bool get canUseSoftware => isAdmin && canManageSoftware;
+  Object get softwarePermissions => canUseSoftware;
 
   String? get _validAccess {
     if (_accessExpiry?.isAfter(DateTime.now()) != true) return null;
@@ -356,8 +355,8 @@ class CorporateSession extends ChangeNotifier {
     return result;
   }
 
-  Future<void> uploadInstaller(
-      String path, File file, Map<String, String> query) async {
+  Future<Map> uploadInstaller(String path, File file, Map<String, String> query,
+      {void Function(double)? onProgress, Future<void>? cancelled}) async {
     final generation = _generation;
     if (_refreshToken != null && _needsRenewal) await _renew();
     final token = _validAccess;
@@ -367,24 +366,47 @@ class CorporateSession extends ChangeNotifier {
     final length = await file.length();
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 10);
+    var aborted = false;
+    cancelled?.then((_) {
+      aborted = true;
+      client.close(force: true);
+    });
     try {
-      final request = await client.postUrl(_uri(path, query));
+      final url = _uri(path, query);
+      if (url.scheme != 'https') throw StateError('HTTPS required');
+      final request = await client.postUrl(url);
       request.followRedirects = false;
       request.headers.set('Authorization', 'Bearer $token');
       request.headers.contentType = ContentType.binary;
       request.contentLength = length;
-      await request
-          .addStream(file.openRead().timeout(const Duration(minutes: 2)));
+      var sent = 0;
+      var lastPercent = -1;
+      await request.addStream(
+          file.openRead().timeout(const Duration(minutes: 2)).map((bytes) {
+        if (aborted || generation != _generation)
+          throw StateError('Upload cancelled');
+        sent += bytes.length;
+        final percent = sent * 100 ~/ length;
+        if (percent != lastPercent) {
+          lastPercent = percent;
+          onProgress?.call(sent / length);
+        }
+        return bytes;
+      }));
       final response =
           await request.close().timeout(const Duration(minutes: 3));
       if (response.statusCode != 201) {
         throw CorporateApiError(
             response.statusCode, await _softwareDetail(response));
       }
-      await response.drain<void>().timeout(const Duration(seconds: 10));
-      if (generation != _generation) {
+      final result = jsonDecode(await response
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 10)));
+      if (aborted || generation != _generation) {
         throw StateError('Corporate session ended');
       }
+      return result as Map;
     } finally {
       client.close(force: true);
     }

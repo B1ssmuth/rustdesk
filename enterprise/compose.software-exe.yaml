@@ -1,0 +1,11 @@
+services:
+  api:
+    environment:
+      YESDESK_SOFTWARE_EXE_RELEASES: /run/software/exe-releases.json
+    volumes:
+      - type: bind
+        source: ${YESDESK_SOFTWARE_EXE_RELEASES_HOST:?Set the verified EXE release manifest}
+        target: /run/software/exe-releases.json
+        read_only: true
+        bind:
+          create_host_path: false

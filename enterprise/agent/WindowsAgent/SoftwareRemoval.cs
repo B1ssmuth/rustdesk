@@ -12,6 +12,7 @@ static partial class NativeOperations
     private const string UninstallRoot = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
     private const string AppManagement = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Group Policy\AppMgmt";
     private static Process? pendingInstaller;
+    private static string? pendingInstallerPath;
 
     private sealed record RemovalProduct(string Target, string Name, string Version, string Publisher,
         string Kind, Guid? ProductCode, RegistryView View, string Key, string? Executable,
@@ -27,7 +28,7 @@ static partial class NativeOperations
         key is { Length: > 0 and <= 200 } && !key.Contains('\\') && !key.Contains('/') &&
         !key.Any(char.IsControl) && key is not ("." or "..");
 
-    private static IList<RemovalProduct> ReadRemovalPolicy()
+    private static IList<RemovalProduct> ReadLegacyRemovalPolicy()
     {
         using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
         using var rules = machine.OpenSubKey(RemovalPolicy);
@@ -83,7 +84,7 @@ static partial class NativeOperations
                         StringComparison.Ordinal) || !SameQuietCommand(quiet, executable, arguments)) continue;
             }
             else continue;
-            if (GpsiProduct(machine, key!, productCode, name)) continue;
+            if (!TrustedRegistryEntry(entry) || ExternallyManaged(key!, productCode, name)) continue;
             var target = Fingerprint([id, view.ToString(), key, name, version, publisher, kind,
                 executable, sha256, .. arguments]);
             products.Add(new(target, name, version, publisher, kind, productCode, view, key!, executable, arguments, sha256));
@@ -92,6 +93,134 @@ static partial class NativeOperations
         return products.GroupBy(product => (product.View, product.Key.ToUpperInvariant()))
             .Where(group => group.Count() == 1).Select(group => group.Single()).ToArray();
     }
+
+    private static bool ProtectedSoftware(string name, string publisher) =>
+        YesDeskBinary.IsMatch(name) || YesDeskBinary.IsMatch(publisher) ||
+        SecurityService.IsMatch(name) || SecurityService.IsMatch(publisher) ||
+        System.Text.RegularExpressions.Regex.IsMatch(name, @"\b(?:driver|firmware|chipset)\b",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    private static bool SafeProductEntry(RegistryKey entry) =>
+        entry.GetValue("SystemComponent") is not 1 &&
+        entry.GetValue("ParentKeyName") is not string { Length: > 0 } &&
+        entry.GetValue("ReleaseType") is not string { Length: > 0 } &&
+        entry.GetValue("NoRemove") is not 1 &&
+        TrustedRegistryEntry(entry);
+
+    private static bool TrustedRegistryEntry(RegistryKey entry)
+    {
+        const RegistryRights write = RegistryRights.SetValue | RegistryRights.CreateSubKey |
+            RegistryRights.Delete | RegistryRights.ChangePermissions | RegistryRights.TakeOwnership;
+        var acl = entry.GetAccessControl();
+        return TrustedWriter(acl.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier) &&
+            !acl.GetAccessRules(true, true, typeof(SecurityIdentifier)).OfType<RegistryAccessRule>()
+                .Any(rule => rule.AccessControlType == AccessControlType.Allow &&
+                    !rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly) &&
+                    (rule.RegistryRights & write) != 0 && !TrustedWriter(rule.IdentityReference as SecurityIdentifier));
+    }
+
+    private sealed record RemovalBlock(string Name, string Version, string Publisher, string Reason);
+
+    private static IList<RemovalProduct> ReadRemovalPolicy(string? target = null, List<RemovalBlock>? blocked = null)
+    {
+        var products = new Dictionary<(RegistryView, string), RemovalProduct>();
+        foreach (var legacy in ReadLegacyRemovalPolicy())
+            products[(legacy.View, legacy.Key.ToUpperInvariant())] = legacy;
+
+        foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+        {
+            using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+            using var root = machine.OpenSubKey(UninstallRoot);
+            if (root is null || !TrustedRegistryEntry(root)) continue;
+            foreach (var key in root.GetSubKeyNames())
+            {
+                if (!SafeRegistryName(key)) continue;
+                try
+                {
+                    using var entry = root.OpenSubKey(key);
+                    if (entry is null) continue;
+                    var name = entry.GetValue("DisplayName") as string;
+                    var version = entry.GetValue("DisplayVersion") as string;
+                    var publisher = entry.GetValue("Publisher") as string ?? "";
+                    if (name is not { Length: > 0 and <= 256 } || version is not { Length: > 0 and <= 128 } ||
+                        publisher.Length > 256) continue;
+                    var msi = entry.GetValue("WindowsInstaller") is 1;
+                    Guid? product = Guid.TryParse(key, out var guid) && guid != Guid.Empty ? guid : null;
+                    if (ProtectedSoftware(name, publisher) || entry.GetValue("SystemComponent") is 1 ||
+                        entry.GetValue("ParentKeyName") is string { Length: > 0 } ||
+                        entry.GetValue("ReleaseType") is string { Length: > 0 } || entry.GetValue("NoRemove") is 1)
+                    {
+                        blocked?.Add(new(name, version, publisher, "protected"));
+                        continue;
+                    }
+                    if (!TrustedRegistryEntry(entry))
+                    {
+                        blocked?.Add(new(name, version, publisher, "untrusted_registration"));
+                        continue;
+                    }
+                    if (ExternallyManaged(key, product, name))
+                    {
+                        blocked?.Add(new(name, version, publisher, "windows_policy"));
+                        continue;
+                    }
+                    if (msi && product.HasValue && MsiQueryProductState(guid.ToString("B")) == 5)
+                    {
+                        var id = Fingerprint(["msi", view.ToString(), key, name, version, publisher]);
+                        products.TryAdd((view, key.ToUpperInvariant()),
+                            new(id, name, version, publisher, "msi", guid, view, key, null, [], null));
+                    }
+                    else if (!msi && IsSevenZip(name, publisher))
+                    {
+                        foreach (var folder in SevenZipFolders())
+                        {
+                            var executable = Path.Combine(folder, "Uninstall.exe");
+                            var command = entry.GetValue("UninstallString", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+                            var quiet = entry.GetValue("QuietUninstallString", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+                            if (!(command is not null && SameQuietCommand(command, executable, []) ||
+                                  quiet is not null && SameQuietCommand(quiet, executable, ["/S"])) ||
+                                !AllowedUninstallerPath(executable)) continue;
+                            using var pinned = new FileStream(executable, FileMode.Open, FileAccess.Read, FileShare.Read);
+                            if (pinned.Length > 32L * 1024 * 1024) continue;
+                            var hash = Convert.ToHexString(SHA256.HashData(pinned));
+                            var id = Fingerprint(["7zip", view.ToString(), key, name, version, publisher, executable, hash]);
+                            products.TryAdd((view, key.ToUpperInvariant()),
+                                new(id, name, version, publisher, "exe", null, view, key, executable, ["/S"], hash));
+                        }
+                    }
+                    if (!products.ContainsKey((view, key.ToUpperInvariant())))
+                        blocked?.Add(new(name, version, publisher, msi ? "msi_identity" : "no_verified_uninstaller"));
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+                {
+                    // A single unreadable registry entry or executable cannot invalidate the inventory.
+                }
+            }
+        }
+        var result = products.Values.GroupBy(value => (value.Name, value.Version, value.Publisher)).Where(group => group.Count() == 1)
+            .Select(group => group.Single()).Where(value => target is null || value.Target == target).ToArray();
+        return target is null ? result.Take(128).ToArray() : result;
+    }
+
+    private static bool ExternallyManaged(string key, Guid? productCode, string name)
+    {
+        foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+        {
+            using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+            if (GpsiProduct(machine, key, productCode, name)) return true;
+        }
+        return false;
+    }
+
+    private static bool IsSevenZip(string name, string publisher) =>
+        System.Text.RegularExpressions.Regex.IsMatch(name,
+            @"\A7-Zip(?: [\d.]+)?(?: \((?:x64|x86|arm64)(?: edition)?\))?\z",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant) &&
+        publisher.Equals("Igor Pavlov", StringComparison.OrdinalIgnoreCase);
+
+    private static IEnumerable<string> SevenZipFolders() =>
+        new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 }
+            .Select(Environment.GetFolderPath).Where(path => path.Length != 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase).Select(path => Path.Combine(path, "7-Zip"));
 
     private static bool GpsiProduct(RegistryKey machine, string uninstallKey, Guid? productCode, string name)
     {
@@ -187,24 +316,23 @@ static partial class NativeOperations
     [DllImport("kernel32.dll")]
     private static extern IntPtr LocalFree(IntPtr address);
 
-    private static object RemovalCandidates(JsonElement _) => new
+    private static object RemovalCandidates(JsonElement args)
     {
-        rows = ReadRemovalPolicy().Select(product => new
+        if (args.TryGetProperty("explain", out var value) && value.ValueKind != JsonValueKind.True)
+            throw new InvalidDataException();
+        List<RemovalBlock>? blocked = args.TryGetProperty("explain", out _) ? [] : null;
+        var rows = ReadRemovalPolicy(blocked: blocked).Select(product => new
         {
             product.Target, product.Name, product.Version, product.Publisher, product.Kind, product.ProductCode,
-        }).ToArray(),
-    };
+        }).ToArray();
+        return blocked is null ? new { rows } : (object)new { rows, blocked = blocked.Distinct().Take(256).ToArray() };
+    }
 
     private static object RemoveSoftware(JsonElement args, long expires)
     {
         var target = Target(args);
-        if (pendingInstaller is not null)
-        {
-            if (!pendingInstaller.HasExited) throw new NativeFailure("installer_busy");
-            pendingInstaller.Dispose();
-            pendingInstaller = null;
-        }
-        var product = ReadRemovalPolicy().SingleOrDefault(item => item.Target == target)
+        RequireInstallerIdle();
+        var product = ReadRemovalPolicy(target).SingleOrDefault()
             ?? throw new NativeFailure("software_policy");
         using var pinned = product.Executable is null ? null :
             new FileStream(product.Executable, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -237,6 +365,26 @@ static partial class NativeOperations
             removed, exit_code = code, timed_out = !exited,
             reboot_required = code is 3010 or 1641,
         };
+    }
+
+    private static void RequireInstallerIdle()
+    {
+        CleanFinishedInstaller();
+        if (pendingInstaller is not null) throw new NativeFailure("installer_busy");
+    }
+
+    internal static void CleanFinishedInstaller()
+    {
+        if (pendingInstaller is null || !pendingInstaller.HasExited) return;
+        pendingInstaller.Dispose();
+        pendingInstaller = null;
+        if (pendingInstallerPath is not null)
+        {
+            try { File.Delete(pendingInstallerPath); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            pendingInstallerPath = null;
+        }
     }
 
     private static bool RemovalObserved(RemovalProduct product)

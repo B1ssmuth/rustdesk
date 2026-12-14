@@ -11,9 +11,7 @@ param(
     [Parameter(Mandatory)][uri] $Api,
     [Parameter(Mandatory)][string] $IdServer,
     [string] $RelayServer,
-    [string] $TransportPublicKey,
-    [uri] $Broker,
-    [string] $CertificateIssuer
+    [string] $TransportPublicKey
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,7 +43,7 @@ $install = @{
     IdServer = $IdServer
     ExpectedVersion = $job.version
 }
-foreach ($key in @('RelayServer', 'TransportPublicKey', 'Broker', 'CertificateIssuer')) {
+foreach ($key in @('RelayServer', 'TransportPublicKey')) {
     if ($PSBoundParameters.ContainsKey($key)) { $install[$key] = $PSBoundParameters[$key] }
 }
 $statusPath = 'HKLM:\SOFTWARE\YES Apart\YES Desk\Deployment'

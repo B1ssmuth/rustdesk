@@ -375,6 +375,21 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
       'software_policy' => text(
           'The product or its approved removal method changed.',
           'Продукт или разрешённый способ удаления изменился.'),
+      'installer_download' => text(
+          'The agent could not download the installer.',
+          'Агент не смог загрузить установщик.'),
+      'installer_integrity' => text(
+          'The installer failed the size or SHA-256 check.',
+          'Размер или SHA-256 установщика не совпали.'),
+      'installer_architecture' => text(
+          'The installer architecture is incompatible.',
+          'Архитектура установщика несовместима.'),
+      'installer_authorization' => text(
+          'Installation authorization expired or was revoked.',
+          'Разрешение на установку истекло или отозвано.'),
+      'installer_already_current' => text(
+          'The same or a newer version is installed.',
+          'Уже установлена эта или более новая версия.'),
       'installer_busy' => text('The previous installer is still running.',
           'Предыдущий установщик ещё работает.'),
       'agent_unsupported' => text('An enrolled agent is required.',

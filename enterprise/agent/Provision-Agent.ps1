@@ -3,8 +3,7 @@
 param(
     [Parameter(Mandatory)][uri] $Api,
     [securestring] $EnrollmentCode,
-    [uri] $Broker,
-    [string] $CertificateIssuer,
+    [switch] $Managed,
     [switch] $VerifyExisting
 )
 
@@ -13,10 +12,6 @@ if (!$IsWindows -or !$Api.IsAbsoluteUri -or $Api.Scheme -ne 'https' -or $Api.Use
     $Api.Query -or $Api.Fragment) { throw 'An approved HTTPS Management API URL is required.' }
 if (!(Get-CimInstance -ClassName Win32_ComputerSystem).PartOfDomain) {
     throw 'The inventory agent requires a managed, domain-joined computer.'
-}
-if ($Broker -and ($EnrollmentCode -or !$CertificateIssuer -or !$Broker.IsAbsoluteUri -or
-    $Broker.Scheme -ne 'https' -or $Broker.UserInfo -or $Broker.Query -or $Broker.Fragment)) {
-    throw 'Certificate enrollment requires HTTPS and an approved issuer without a manual code.'
 }
 $root = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'YESDeskAgent'
 $admin = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
@@ -70,13 +65,11 @@ if ($VerifyExisting) {
 if (Test-Path -LiteralPath $agentToken) {
     throw 'This device already has an identity. Rotate it using the documented operator procedure.'
 }
-if ($Broker) {
+if ($Managed) {
+    if ($EnrollmentCode) { throw 'Managed enrollment uses the Windows computer account.' }
     $config = Join-Path $root 'config.json'
-    @{
-        api = $Api.AbsoluteUri.TrimEnd('/')
-        broker = $Broker.AbsoluteUri.TrimEnd('/')
-        client_certificate_issuer = $CertificateIssuer
-    } | ConvertTo-Json -Compress | Set-Content -LiteralPath $config -Encoding utf8NoBOM
+    @{ api = $Api.AbsoluteUri.TrimEnd('/') } | ConvertTo-Json -Compress |
+        Set-Content -LiteralPath $config -Encoding utf8NoBOM
     $configAcl = Get-Acl -LiteralPath $config
     $configAcl.SetOwner($admin)
     Set-Acl -LiteralPath $config -AclObject $configAcl

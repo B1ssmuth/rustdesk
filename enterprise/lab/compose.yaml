@@ -53,27 +53,6 @@ services:
         condition: service_completed_successfully
     ports: ["192.168.237.10:8443:8443"]
     networks: [database, private_lab]
-  broker:
-    <<: *management
-    command: [python, enrollment_broker.py]
-    environment:
-      YESDESK_ENV: dev
-      YESDESK_DATABASE_URL_FILE: /lab/database-url
-      YESDESK_BROKER_BIND: 0.0.0.0
-      YESDESK_BROKER_CERT: /lab/broker.crt
-      YESDESK_BROKER_KEY: /lab/broker.key
-      YESDESK_BROKER_CLIENT_CA: /lab/device-ca.crt
-    volumes:
-      - ./state/database-url:/lab/database-url:ro
-      - ./state/broker.key:/lab/broker.key:ro
-      - ./state/broker.crt:/lab/broker.crt:ro
-      - ./state/device-ca.crt:/lab/device-ca.crt:ro
-      - ./state/approvals:/approvals:ro
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-    ports: ["192.168.237.10:18443:18443"]
-    networks: [database, private_lab]
   hbbs:
     image: yesdesk38-lab/rustdesk-server:local
     pull_policy: never
