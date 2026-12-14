@@ -401,6 +401,7 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
                 ].whereType<String>().join(' · ')),
                 SelectableText('SHA-256 ${selected['sha256']}'),
               ],
+              for (final row in _jobs.values) _job(row),
               TextField(
                 controller: _query,
                 onSubmitted: (_) => _findDevices(),
@@ -432,8 +433,9 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
                       ? null
                       : (checked) => setState(() {
                             final id = row['id'] as String;
-                            if (checked == true && _targets.length < 25)
+                            if (checked == true && _targets.length < 25) {
                               _targets[id] = row['hostname'] as String;
+                            }
                             if (checked == false) _targets.remove(id);
                           }),
                 ),
@@ -452,9 +454,17 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
                       tooltip: t('Next page', 'Следующая страница'),
                       icon: const Icon(Icons.chevron_right)),
                 ]),
-              Align(
-                  alignment: Alignment.centerLeft,
-                  child: FilledButton(
+            ])),
+        SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(t('Selected ${_targets.length} / 25',
+                      'Выбрано ${_targets.length} / 25')),
+                  FilledButton(
                     onPressed: _dispatching ||
                             _cancelUpload != null ||
                             selected == null ||
@@ -462,9 +472,10 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
                         ? null
                         : _dispatch,
                     child: Text(t('Install', 'Установить')),
-                  )),
-              for (final row in _jobs.values) _job(row),
-            ])),
+                  ),
+                ]),
+          ),
+        ),
       ]),
     );
   }

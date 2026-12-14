@@ -82,7 +82,10 @@ const _actions = {
     'Check removal options',
     'Проверка возможности удаления'
   ),
-  'windows_software_install': ('Install or update software', 'Установка и обновление ПО'),
+  'windows_software_install': (
+    'Install or update software',
+    'Установка и обновление ПО'
+  ),
   'windows_software_remove': ('Uninstall software', 'Удаление программы'),
   'windows_power_restart': (
     'Restart workstation',
