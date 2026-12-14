@@ -1061,24 +1061,55 @@ fn process_session(pid: u32) -> std::io::Result<u32> {
 }
 
 fn verify_noninteractive_desktop() -> std::io::Result<()> {
-    use winapi::um::{processthreadsapi::GetCurrentThreadId, winuser::*};
-
-    let station = unsafe { GetProcessWindowStation() };
-    if station.is_null() || unsafe { GetThreadDesktop(GetCurrentThreadId()) }.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut flags: USEROBJECTFLAGS = unsafe { std::mem::zeroed() };
-    let mut returned = 0;
-    let ok = unsafe {
-        GetUserObjectInformationW(station.cast(), UOI_FLAGS as i32,
-            (&mut flags as *mut USEROBJECTFLAGS).cast(), std::mem::size_of_val(&flags) as u32,
-            &mut returned)
+    use winapi::{
+        shared::{minwindef::{BOOL, DWORD, HMODULE, HWINSTA}, windef::HDESK},
+        um::{
+            libloaderapi::{FreeLibrary, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+            processthreadsapi::GetCurrentThreadId,
+            winuser::{USEROBJECTFLAGS, UOI_FLAGS, WSF_VISIBLE},
+        },
     };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
+
+    // Delay the window-station API until after the authenticated entry
+    // frame. A USER32 loader failure can then be distinguished from image
+    // startup, without adding a GUI dependency to the helper's import table.
+    struct Module(HMODULE);
+    impl Drop for Module {
+        fn drop(&mut self) {
+            unsafe { FreeLibrary(self.0); }
+        }
     }
-    if flags.dwFlags & WSF_VISIBLE != 0 {
-        return Err(std::io::Error::from_raw_os_error(5));
+
+    let name: Vec<u16> = "user32.dll".encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let module = LoadLibraryExW(name.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if module.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let module = Module(module);
+        let station_api = GetProcAddress(module.0, b"GetProcessWindowStation\0".as_ptr().cast());
+        let desktop_api = GetProcAddress(module.0, b"GetThreadDesktop\0".as_ptr().cast());
+        let flags_api = GetProcAddress(module.0, b"GetUserObjectInformationW\0".as_ptr().cast());
+        if station_api.is_null() || desktop_api.is_null() || flags_api.is_null() {
+            return Err(std::io::Error::from_raw_os_error(127));
+        }
+        let station_fn: unsafe extern "system" fn() -> HWINSTA = std::mem::transmute(station_api);
+        let desktop_fn: unsafe extern "system" fn(DWORD) -> HDESK = std::mem::transmute(desktop_api);
+        let flags_fn: unsafe extern "system" fn(*mut c_void, i32, *mut c_void, DWORD, *mut DWORD) -> BOOL =
+            std::mem::transmute(flags_api);
+        let station = station_fn();
+        if station.is_null() || desktop_fn(GetCurrentThreadId()).is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut flags: USEROBJECTFLAGS = std::mem::zeroed();
+        let mut returned = 0;
+        if flags_fn(station.cast(), UOI_FLAGS as i32, (&mut flags as *mut USEROBJECTFLAGS).cast(),
+                    std::mem::size_of_val(&flags) as u32, &mut returned) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if flags.dwFlags & WSF_VISIBLE != 0 {
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
     }
     Ok(())
 }
