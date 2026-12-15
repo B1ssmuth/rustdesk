@@ -18,7 +18,7 @@ void main() {
     final admin = WindowsAdmin('fixture', (path,
         {query, String method = 'GET', body}) async {
       if (path.endsWith('native-windows')) {
-        return {'status': 'ready', 'file_browser': allowed};
+        return {'status': 'ready', 'file_operator_browser': allowed};
       }
       if (method == 'POST') {
         requests.add(body!);
@@ -30,7 +30,7 @@ void main() {
             ? {'changed': true}
             : path.endsWith('/1')
                 ? {
-                    'drives': ['C'],
+                    'drives': ['C', 'D'],
                   }
                 : {
                     'truncated': false,
@@ -52,7 +52,7 @@ void main() {
     ));
     await tester.tap(find.text('Managed drives'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text(r'C:\YESDeskFiles'));
+    await tester.tap(find.text('C:\\'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Инвентарь'));
     await tester.pumpAndSettle();
@@ -70,6 +70,7 @@ void main() {
     expect(requests[3], {
       'operation': 'file_change',
       'confirmed': true,
+      'operator_paths': true,
       'arguments': {
         'drive': 'C',
         'components': ['Инвентарь'],
@@ -77,10 +78,36 @@ void main() {
         'name': 'Папка',
       },
     });
+    await tester.tap(find.byType(PopupMenuButton<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Move'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(DropdownButtonFormField<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('D:').last);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField).last, 'Архив');
+    await tester.tap(find.text('Confirm'));
+    await tester.pumpAndSettle();
+    expect(requests[5], {
+      'operation': 'file_change',
+      'confirmed': true,
+      'operator_paths': true,
+      'arguments': {
+        'drive': 'C',
+        'components': ['Инвентарь'],
+        'action': 'move',
+        'name': 'Инвентарь',
+        'recursive': true,
+        'destination': 'Инвентарь',
+        'destination_drive': 'D',
+        'destination_components': ['Архив'],
+      },
+    });
     allowed = false;
     await tester.tap(find.byTooltip('Refresh'));
     await tester.pumpAndSettle();
-    expect(requests, hasLength(5));
+    expect(requests, hasLength(7));
     expect(find.text('Инвентарь'), findsNothing);
     expect(find.textContaining('File browsing is unavailable'), findsOneWidget);
   });

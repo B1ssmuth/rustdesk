@@ -61,7 +61,7 @@ static class NativeJobs
         using var request = Request(new Uri(root, "poll"), token, JsonContent.Create(new { nonce }));
         request.Headers.Add("X-Yesdesk-Native-Protocol", "2");
         request.Headers.Add("X-Yesdesk-Agent-Software", "1");
-        request.Headers.Add("X-Yesdesk-Agent-Files", "2");
+        request.Headers.Add("X-Yesdesk-Agent-Files", "3");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
         timeout.CancelAfter(TimeSpan.FromSeconds(6));
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
@@ -203,7 +203,7 @@ static class NativeJobs
             {
                 "software_install" => await InstallAsync(client, root, device, token, job,
                     stateRoot ?? throw new InvalidDataException(), stop),
-                "file_transfer" => await NativeOperations.TransferManagedFile(root, token, job, stop),
+                "file_list" or "file_change" or "file_transfer" => await NativeOperations.ExecuteOperatorFile(root, token, job, stop),
                 _ => NativeOperations.Execute(job),
             };
             result = new(nonce, "completed", null, data);
@@ -222,6 +222,12 @@ static class NativeJobs
         {
             Diagnostic(log, job, "execute", error, "windows_permission");
             result = new(nonce, "failed", "windows_permission", null);
+        }
+        catch (OperationCanceledException error) when (!stop.IsCancellationRequested &&
+            job.Operation is "file_list" or "file_change" or "file_transfer")
+        {
+            Diagnostic(log, job, "execute", error, "timeout");
+            result = new(nonce, "failed", "timeout", null);
         }
         catch (Exception error) when (error is TimeoutException or System.ServiceProcess.TimeoutException)
         {

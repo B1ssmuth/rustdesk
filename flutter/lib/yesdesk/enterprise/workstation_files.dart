@@ -174,7 +174,7 @@ class _FilePaneState extends State<_FilePane> {
     try {
       final status = await widget.admin.agentStatus();
       if (!mounted || !widget.active) return;
-      if (status['file_browser'] != true) {
+      if (status['file_operator_browser'] != true) {
         widget.folder.value = null;
         setState(() {
           _entries = [];
@@ -246,7 +246,8 @@ class _FilePaneState extends State<_FilePane> {
     final needsName = action != 'delete';
     var target = action == 'mkdir' || action == 'delete' ? '' : names.single;
     final other = widget.destination?.value;
-    var folder = (other?.drive == _drive ? other!.path : _path).join('\\');
+    var destinationDrive = other?.drive ?? _drive!;
+    var folder = (other?.path ?? _path).join('\\');
     return showDialog<Map<String, String>>(
       context: context,
       builder: (context) => AlertDialog(
@@ -256,8 +257,8 @@ class _FilePaneState extends State<_FilePane> {
           children: [
             if (!needsName)
               Text(t(
-                  'Permanently delete the selected items (${names.length})? Only empty folders can be deleted.',
-                  'Удалить выбранные записи без возможности восстановления (${names.length})? Удаляются только пустые папки.')),
+                  'Permanently delete the selected items (${names.length})? Folder contents will also be deleted.',
+                  'Удалить выбранные записи без возможности восстановления (${names.length})? Содержимое папок также будет удалено.')),
             if (needsName)
               TextFormField(
                 initialValue: target,
@@ -266,15 +267,28 @@ class _FilePaneState extends State<_FilePane> {
                 decoration: InputDecoration(labelText: t('Name', 'Название')),
                 onChanged: (value) => target = value,
               ),
-            if (transfer)
+            if (transfer) ...[
+              DropdownButtonFormField<String>(
+                value: destinationDrive,
+                decoration: InputDecoration(
+                    labelText: t('Destination drive', 'Диск назначения')),
+                items: [
+                  for (final drive in {..._drives, destinationDrive})
+                    DropdownMenuItem(value: drive, child: Text('$drive:')),
+                ],
+                onChanged: (value) {
+                  if (value != null) destinationDrive = value;
+                },
+              ),
               TextFormField(
                 initialValue: folder,
                 maxLength: 3500,
                 decoration: InputDecoration(
-                    labelText: t('Destination folder relative to YESDeskFiles',
-                        'Папка назначения относительно YESDeskFiles')),
+                    labelText: t('Folder relative to the drive root',
+                        'Папка относительно корня диска')),
                 onChanged: (value) => folder = value,
               ),
+            ],
           ],
         ),
         actions: [
@@ -285,7 +299,11 @@ class _FilePaneState extends State<_FilePane> {
           FilledButton(
             onPressed: () {
               if (needsName && target.isEmpty) return;
-              Navigator.pop(context, {'name': target, 'folder': folder});
+              Navigator.pop(context, {
+                'name': target,
+                'folder': folder,
+                'drive': destinationDrive
+              });
             },
             child: Text(t('Confirm', 'Подтвердить')),
           ),
@@ -317,12 +335,16 @@ class _FilePaneState extends State<_FilePane> {
           'drive': drive,
           'components': path,
           'action': action,
+          if (action == 'delete' || action == 'move' || action == 'copy')
+            'recursive': true,
           'name': name,
           if (action == 'rename' || action == 'copy' || action == 'move')
             'destination': options['name']!,
-          if (action == 'copy' || action == 'move')
+          if (action == 'copy' || action == 'move') ...{
+            'destination_drive': options['drive']!,
             'destination_components':
                 folder.isEmpty ? <String>[] : folder.split('\\'),
+          },
         });
         completed++;
       }
@@ -682,7 +704,8 @@ class _FilePaneState extends State<_FilePane> {
               Text(t('Part of this directory is displayed.',
                   'Показана часть содержимого папки.')),
             if (drive != null)
-              SelectableText(['$drive:', 'YESDeskFiles', ..._path].join('\\')),
+              SelectableText(
+                  ['$drive:', if (_path.isEmpty) '' else ..._path].join('\\')),
             Expanded(
               child: drive == null
                   ? ListView(children: [
@@ -693,7 +716,7 @@ class _FilePaneState extends State<_FilePane> {
                       for (final item in _drives)
                         ListTile(
                           leading: const Icon(Icons.storage_outlined),
-                          title: Text('$item:\\YESDeskFiles'),
+                          title: Text('$item:\\'),
                           onTap: enabled ? () => _browse(item) : null,
                         ),
                     ])
@@ -756,7 +779,7 @@ class _FilePaneState extends State<_FilePane> {
                                   for (final action in [
                                     'rename',
                                     'move',
-                                    if (item['directory'] != true) 'copy',
+                                    'copy',
                                     'delete'
                                   ])
                                     PopupMenuItem(

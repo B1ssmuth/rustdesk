@@ -54,6 +54,9 @@ class WindowsAdmin {
     final queued = await request('$_nativePath/jobs', method: 'POST', body: {
       'operation': operation,
       'arguments': arguments,
+      if (const {'file_list', 'file_change', 'file_transfer'}
+          .contains(operation))
+        'operator_paths': true,
       'confirmed': const {
             'process_stop',
             'process_restart',
@@ -463,12 +466,26 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
           'Адрес целевой машины изменился. Обновите каталог.'),
       'windows_identity' => text('Windows authenticated a different account.',
           'Windows приняла учётную запись с другим SID. Укажите доменную учётную запись оператора YES Desk.'),
+      'file_identity' => text(
+          'Windows could not create the authorized operator token.',
+          'Windows не удалось получить персональный токен оператора.'),
+      'file_tree_limit' => text('The folder exceeds the file operation limits.',
+          'Каталог превышает ограничения файловой операции.'),
+      'file_integrity' => text('The destination failed integrity verification.',
+          'Не удалось подтвердить целостность копии.'),
+      'file_delete_incomplete' => text(
+          'Folder deletion stopped. Refresh to see the remaining entries.',
+          'Удаление папки прервано. Обновите список оставшихся записей.'),
+      'file_move_incomplete' => text(
+          'The verified copy was saved. Some source entries could not be removed.',
+          'Проверенная копия сохранена. Часть исходных записей удалить не удалось.'),
       'file_conflict' => text('An item with that name already exists.',
           'Запись с таким именем уже существует.'),
       'file_not_empty' =>
         text('The directory is not empty.', 'Папка не пуста.'),
-      'file_unsupported' => text('Copy supports regular files up to 64 MiB.',
-          'Копирование поддерживается для обычных файлов размером до 64 МиБ.'),
+      'file_unsupported' => text(
+          'This object uses file features that cannot be copied safely.',
+          'Файл использует возможности, которые нельзя безопасно скопировать.'),
       'file_changed' => text('The file changed after it was opened.',
           'Файл изменился после открытия.'),
       'file_transfer' =>

@@ -78,9 +78,6 @@ static partial class NativeOperations
             ChangeService(job.Operation, Arguments(job.Arguments, "service")),
         "service_mode" => ChangeService(job.Operation, Arguments(job.Arguments, "service", "mode")),
         "diagnostics" => Diagnostics(Arguments(job.Arguments, "category")),
-        "file_list" => ListManagedFiles(Arguments(job.Arguments, "drive", "components"), job.Expires),
-        "file_change" => ChangeManagedFile(Arguments(job.Arguments, "action", "drive", "components", "name",
-            "destination", "destination_components"), job.Expires),
         "network_ping" or "network_dns" => NetworkProbe(job.Operation, Arguments(job.Arguments, "target", "scope")),
         "print_cancel" => CancelPrint(Arguments(job.Arguments, "target"), job.Expires),
         "session_notify" or "session_disconnect" or "session_logoff" =>

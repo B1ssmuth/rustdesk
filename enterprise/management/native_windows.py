@@ -45,7 +45,8 @@ FAILURES = {"protected", "process_changed", "not_found", "windows_permission", "
             "service_state", "service_dependents", "operation_failed", "result_too_large", "restart_unsupported", "restart_context", "restart_launch_failed", "network_scope",
             "target_changed", "result_unconfirmed", "software_policy", "installer_busy", "installer_integrity",
             "installer_download", "installer_architecture", "installer_authorization", "installer_already_current", "file_scope",
-            "file_conflict", "file_not_empty", "file_unsupported", "file_transfer", "file_too_large", "file_changed"}
+            "file_conflict", "file_not_empty", "file_unsupported", "file_transfer", "file_too_large", "file_changed",
+            "file_identity", "file_tree_limit", "file_integrity", "file_move_incomplete", "file_delete_incomplete"}
 
 
 class Payload(BaseModel):
@@ -123,9 +124,13 @@ class FileChangeTarget(FileListTarget):
     name: str
     destination: str | None = None
     destination_components: list[str] | None = Field(default=None, max_length=32)
+    destination_drive: str | None = Field(default=None, pattern=r"^[A-Z]$")
+    recursive: bool = False
 
     @model_validator(mode="after")
     def check_change(self):
+        if self.recursive and self.action not in {"copy", "move", "delete"}:
+            raise ValueError("Unexpected recursive action")
         names = [self.name, *self.components]
         if self.action in {"mkdir", "delete"}:
             if self.destination is not None:
@@ -134,7 +139,8 @@ class FileChangeTarget(FileListTarget):
             raise ValueError("Destination name required")
         else:
             names.append(self.destination)
-        if (self.destination_components is not None) != (self.action in {"copy", "move"}):
+        if ((self.destination_components is not None) != (self.action in {"copy", "move"})
+                or self.destination_drive is not None and self.destination_components is None):
             raise ValueError("Invalid destination directory")
         names.extend(self.destination_components or [])
         if (any(not valid_file_component(name) for name in names)
@@ -233,8 +239,9 @@ class EventFilter(Payload):
 
 class JobRequest(Payload):
     operation: OP
-    arguments: dict = Field(default_factory=dict, max_length=7)
+    arguments: dict = Field(default_factory=dict, max_length=8)
     confirmed: bool = False
+    operator_paths: bool = False
 
     @model_validator(mode="after")
     def check_arguments(self):
@@ -457,9 +464,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
         if row["ready"] and managed_ad.device_lease(db, device_id, row["agent_hash"]):
             return {"status": "ready", "power": os.getenv("YESDESK_AGENT_POWER_ENABLED") == "1",
                     **({"power_delay": True} if agent_at_least(row["agent_version"], (4, 5, 7)) else {}),
-                    **({"file_browser": True,
-                        **({"file_transfer_limit": workstation_transfer.limit()} if row["protocol"] >= 5 else {})}
-                       if row["protocol"] >= 4 and "windows_files" in roles else {}),
+                    **({"file_operator_browser": True, "file_transfer_limit": workstation_transfer.limit()}
+                       if row["protocol"] >= 6 and "windows_files" in roles else {}),
                     **({"software_install": "deployment" in roles} if row["protocol"] >= 3 else {}),
                     **({"extended": True, "software_removal": "deployment" in roles,
                         "ping": bool(os.getenv("YESDESK_WINDOWS_PING_NETWORKS", "").strip()),
@@ -493,14 +499,14 @@ def install_routes(app, Db, Cred, windows_agent_device):
                 raise HTTPException(409, "Agent update required")
         if payload.operation in EXTENDED and device["protocol"] < 2:
             raise HTTPException(409, "Agent update required")
-        if payload.operation in FILES and device["protocol"] < 4:
-            raise HTTPException(409, "Agent update required")
-        if payload.operation == "file_transfer":
-            maximum = workstation_transfer.limit()
-            maximum = maximum if device["protocol"] >= 5 else min(maximum, workstation_transfer.LIMIT)
-            if payload.arguments.get("size", 0) > maximum:
-                raise HTTPException(413, "file_too_large")
-            if device["protocol"] >= 5:
+        if payload.operation in FILES:
+            if device["protocol"] < 6 or not payload.operator_paths:
+                raise HTTPException(409, "Client and Agent must support operator drive paths")
+            payload.arguments["operator_context"] = True
+            if payload.operation in {"file_transfer", "file_change"}:
+                maximum = workstation_transfer.limit()
+                if payload.arguments.get("size", 0) > maximum:
+                    raise HTTPException(413, "file_too_large")
                 payload.arguments["limit"] = maximum
         if payload.operation == "software_install" and device["protocol"] < 3:
             raise HTTPException(409, "Agent update required")
@@ -578,7 +584,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
         if not row:
             raise HTTPException(404, "Job unavailable")
         if row["operation"] in FILES and (
-                not allowed(roles, row["operation"], row["arguments"])
+                row["arguments"].get("operator_context") is not True
+                or not allowed(roles, row["operation"], row["arguments"])
                 or not active_operator(db, row)
                 or not db.execute("SELECT 1 FROM devices WHERE id=%s AND enabled AND agent_hash=%s",
                                   (device_id, row["agent_hash"])).fetchone()
@@ -625,7 +632,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
     @app.delete(PREFIX + "/jobs/{job_id}")
     def cancel(device_id: UUID, job_id: UUID, db: Db, cred: Cred):
         row = owned_job(device_id, job_id, db, cred)
-        cancellable_transfer = (row["operation"] == "file_transfer" and row["state"] == "running"
+        cancellable_transfer = (row["operation"] in {"file_change", "file_transfer"} and row["state"] == "running"
                                 and row["installer_started_at"] is None)
         if row["state"] != "queued" and not cancellable_transfer:
             raise HTTPException(409, "Job can no longer be cancelled")
@@ -650,7 +657,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
             raise HTTPException(403, "Managed device lease required")
         protocol = 2 if request.headers.get("X-Yesdesk-Native-Protocol") == "2" else 1
         if protocol == 2 and request.headers.get("X-Yesdesk-Agent-Software") == "1":
-            protocol = {"1": 4, "2": 5}.get(request.headers.get("X-Yesdesk-Agent-Files"), 3)
+            protocol = {"1": 4, "2": 5, "3": 6}.get(request.headers.get("X-Yesdesk-Agent-Files"), 3)
         if protocol >= 4 and os.getenv("YESDESK_AD_WINDOWS_FILES_GROUP", "").strip():
             workstation_transfer.cleanup(db)
         db.execute(
@@ -681,7 +688,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
             operation, arguments = row["operation"], row["arguments"]
             permit = (operation not in EXTENDED or protocol >= 2) and allowed(roles, operation, arguments)
             if operation in FILES:
-                permit = permit and protocol >= (5 if "limit" in arguments else 4)
+                permit = permit and protocol >= 6 and arguments.get("operator_context") is True
             if permit and operation in NETWORK:
                 permit = arguments == network_scope(operation, arguments["target"])
             if permit and operation == "software_remove":
@@ -726,21 +733,22 @@ def install_routes(app, Db, Cred, windows_agent_device):
     def active_transfer(db, row):
         try:
             valid = active_operator(db, row) and allowed(
-                managed_ad.operator_roles(row["operator_sid"]), "file_transfer", row["arguments"])
+                managed_ad.operator_roles(row["operator_sid"]), row["operation"], row["arguments"])
         except managed_ad.DirectoryUnavailable:
             raise HTTPException(503, "Directory unavailable") from None
-        if not valid or row["expires_at"].timestamp() <= time.time() or not managed_ad.device_lease(db, row["device_id"], row["agent_hash"]):
+        if row["arguments"].get("operator_context") is not True or not valid or row["expires_at"].timestamp() <= time.time() or not managed_ad.device_lease(db, row["device_id"], row["agent_hash"]):
             raise HTTPException(403, "Managed file transfer denied")
 
-    def agent_transfer(device_id, job_id, nonce, db, cred, direction):
+    def agent_transfer(device_id, job_id, nonce, db, cred, direction=None):
+        operation = "file_change" if direction is None else "file_transfer"
         windows_agent_device(device_id, db, cred)
         agent_hash = hashlib.sha256(cred.credentials.encode("ascii")).hexdigest()
         row = db.execute(
             """SELECT * FROM native_windows_jobs
                WHERE id=%s AND device_id=%s AND agent_hash=%s AND claim_nonce=%s
-                 AND state='running' AND operation='file_transfer' AND arguments->>'direction'=%s
+                 AND state='running' AND operation=%s AND (%s::text IS NULL OR arguments->>'direction'=%s)
                  AND expires_at>clock_timestamp() FOR UPDATE""",
-            (job_id, device_id, agent_hash, nonce, direction),
+            (job_id, device_id, agent_hash, nonce, operation, direction, direction),
         ).fetchone()
         if not row:
             raise HTTPException(403, "File transfer claim unavailable")
@@ -777,6 +785,27 @@ def install_routes(app, Db, Cred, windows_agent_device):
             raise HTTPException(409, "File write already authorized")
         db.execute("UPDATE native_windows_jobs SET installer_started_at=clock_timestamp() WHERE id=%s", (job_id,))
         audit(db, row, "write_authorized")
+        return {"authorized": True}
+
+    @app.post(AGENT_PREFIX + "/jobs/{job_id}/change-commit")
+    def authorize_workstation_change(device_id: UUID, job_id: UUID, db: Db, cred: Cred,
+                                     nonce: Annotated[str, Header(alias="X-Yesdesk-Job-Nonce", pattern=NONCE)]):
+        row = agent_transfer(device_id, job_id, nonce, db, cred)
+        if row["installer_started_at"] is not None:
+            raise HTTPException(409, "File change already authorized")
+        db.execute("UPDATE native_windows_jobs SET installer_started_at=clock_timestamp() WHERE id=%s", (job_id,))
+        audit(db, row, "write_authorized")
+        return {"authorized": True}
+
+    @app.post(AGENT_PREFIX + "/jobs/{job_id}/move-delete")
+    def authorize_workstation_move_delete(device_id: UUID, job_id: UUID, db: Db, cred: Cred,
+                                          nonce: Annotated[str, Header(alias="X-Yesdesk-Job-Nonce", pattern=NONCE)]):
+        row = agent_transfer(device_id, job_id, nonce, db, cred)
+        if (row["arguments"]["action"] != "move" or row["installer_started_at"] is None
+                or row["scheduled_at"] is not None):
+            raise HTTPException(409, "Source deletion is unavailable")
+        db.execute("UPDATE native_windows_jobs SET scheduled_at=clock_timestamp() WHERE id=%s", (job_id,))
+        audit(db, row, "source_delete_authorized")
         return {"authorized": True}
 
     @app.post(AGENT_PREFIX + "/jobs/{job_id}/download", status_code=201)
@@ -893,9 +922,12 @@ def install_routes(app, Db, Cred, windows_agent_device):
                     or "sha256" not in row["arguments"]
                     or row["arguments"]["direction"] == "upload" and row["installer_started_at"] is None):
                 raise HTTPException(422, "Invalid file transfer result")
-            if row["operation"] == "file_change" and (
-                    result.data.keys() != {"changed"} or result.data["changed"] is not True):
-                raise HTTPException(422, "Invalid file operation result")
+            if row["operation"] == "file_change":
+                args = row["arguments"]
+                cross_move = args["action"] == "move" and args.get("destination_drive", args["drive"]) != args["drive"]
+                if (result.data.keys() != {"changed"} or result.data["changed"] is not True
+                        or row["installer_started_at"] is None or cross_move and row["scheduled_at"] is None):
+                    raise HTTPException(422, "Invalid file operation result")
             if row["operation"] == "file_list":
                 try:
                     if "drive" in row["arguments"]:

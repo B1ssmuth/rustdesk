@@ -306,7 +306,8 @@ class ManagedAccessTests(unittest.TestCase):
             return response.json()["job"]
 
         def queue(operation="process_list", **kwargs):
-            return cli.post(route + "/jobs", headers=auth, json={"operation": operation, **kwargs})
+            marker = {"operator_paths": True} if operation.startswith("file_") else {}
+            return cli.post(route + "/jobs", headers=auth, json={"operation": operation, **marker, **kwargs})
 
         def enqueue(operation="process_list", **kwargs):
             response = queue(operation, **kwargs)
@@ -620,13 +621,19 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertEqual(queue("file_list").status_code, 403)
             member.return_value = {"workstations", "windows_files"}
             self.assertEqual(queue("file_list").status_code, 409)
-            agent = {**agent, "X-Yesdesk-Agent-Files": "1"}
+            agent = {**agent, "X-Yesdesk-Agent-Files": "2"}
             self.assertIsNone(poll())
-            self.assertTrue(cli.get(route, headers=auth).json()["file_browser"])
+            self.assertNotIn("file_operator_browser", cli.get(route, headers=auth).json())
+            self.assertEqual(queue("file_list").status_code, 409)
+            agent = {**agent, "X-Yesdesk-Agent-Files": "3"}
+            self.assertIsNone(poll())
+            self.assertTrue(cli.get(route, headers=auth).json()["file_operator_browser"])
+            self.assertNotIn("file_browser", cli.get(route, headers=auth).json())
+            self.assertEqual(queue("file_list", operator_paths=False).status_code, 409)
             arguments = {"drive": "C", "components": ["Отчёт"]}
             job = enqueue("file_list", arguments=arguments)
             envelope = json.loads(base64.b64decode(poll()["payload"]))
-            self.assertEqual((envelope["operation"], envelope["arguments"]), ("file_list", arguments))
+            self.assertEqual((envelope["operation"], envelope["arguments"]), ("file_list", arguments | {"operator_context": True}))
             self.assertIsNone(poll())
             result_route = agent_route + "/jobs/" + job + "/result"
             folder = dict(name="Архив", directory=True, size=None, modified="2026-01-01T10:00:00Z")
@@ -640,13 +647,30 @@ class ManagedAccessTests(unittest.TestCase):
             create = arguments | {"action": "mkdir", "name": "Проверка"}
             self.assertEqual(queue("file_change", arguments=create).status_code, 422)
             self.assertEqual(queue("file_change", confirmed=True,
+                                   arguments=create | {"recursive": True}).status_code, 422)
+            self.assertEqual(queue("file_change", confirmed=True,
                                    arguments=create | {"name": "COM¹"}).status_code, 422)
-            change = enqueue("file_change", confirmed=True, arguments=create)
-            self.assertEqual(json.loads(base64.b64decode(poll()["payload"]))["arguments"], create)
-            expired = agent_route + "/jobs/" + change + "/result"
-            self.assertEqual(cli.post(expired, headers=agent, json={
-                "nonce": nonce, "outcome": "completed", "data": {"changed": True},
-            }).status_code, 200)
+            change_args = arguments | {"action": "move", "name": "Проверка", "destination": "Копия",
+                                       "destination_components": ["Архив"], "destination_drive": "D", "recursive": True}
+            change = enqueue("file_change", confirmed=True, arguments=change_args)
+            signed_change = json.loads(base64.b64decode(poll()["payload"]))["arguments"]
+            self.assertEqual(signed_change, change_args | {"operator_context": True, "limit": 64 * 1024**2})
+            change_route = agent_route + "/jobs/" + change
+            result = {"nonce": nonce, "outcome": "completed", "data": {"changed": True}}
+            self.assertEqual(cli.post(change_route + "/result", headers=agent, json=result).status_code, 422)
+            headers = {**agent, "X-Yesdesk-Job-Nonce": nonce}
+            member.return_value = {"workstations"}
+            self.assertEqual(cli.post(change_route + "/change-commit", headers=headers).status_code, 403)
+            member.return_value = {"workstations", "windows_files"}
+            self.assertEqual(cli.post(change_route + "/change-commit", headers=headers).status_code, 200)
+            self.assertEqual(cli.post(change_route + "/change-commit", headers=headers).status_code, 409)
+            self.assertEqual(cli.post(change_route + "/result", headers=agent, json=result).status_code, 422)
+            member.return_value = {"workstations"}
+            self.assertEqual(cli.post(change_route + "/move-delete", headers=headers).status_code, 403)
+            member.return_value = {"workstations", "windows_files"}
+            self.assertEqual(cli.post(change_route + "/move-delete", headers=headers).status_code, 200)
+            self.assertEqual(cli.post(change_route + "/move-delete", headers=headers).status_code, 409)
+            self.assertEqual(cli.post(change_route + "/result", headers=agent, json=result).status_code, 200)
             self.assertEqual(cli.get(route + "/jobs/" + change, headers=auth).json()["state"], "completed")
             with TemporaryDirectory() as storage, patch.dict(os.environ, {"YESDESK_SOFTWARE_STORAGE": storage}):
                 Path(storage, "private").mkdir()
@@ -686,12 +710,9 @@ class ManagedAccessTests(unittest.TestCase):
                 self.assertEqual(cli.post(agent_job + "/upload-commit", headers=machine_headers).status_code, 409)
                 self.assertEqual(cli.post(agent_job + "/result", headers=agent, json=done).status_code, 200)
                 with patch.dict(os.environ, {"YESDESK_WORKSTATION_TRANSFER_MAX_MIB": "128"}):
-                    oversized_for_old = payload | {"size": 65 * 1024**2}
-                    self.assertEqual(queue("file_transfer", confirmed=True, arguments=oversized_for_old).status_code, 413)
-                    agent = {**agent, "X-Yesdesk-Agent-Files": "2"}
-                    self.assertIsNone(poll())
+                    large = payload | {"size": 65 * 1024**2}
                     self.assertEqual(cli.get(route, headers=auth).json()["file_transfer_limit"], 128 * 1024**2)
-                    oversized = enqueue("file_transfer", confirmed=True, arguments=oversized_for_old)
+                    oversized = enqueue("file_transfer", confirmed=True, arguments=large)
                     self.assertEqual(cli.delete(route + "/jobs/" + oversized, headers=auth).json()["state"], "cancelled")
                     self.assertEqual(queue("file_transfer", confirmed=True,
                                            arguments=payload | {"size": 129 * 1024**2}).status_code, 413)

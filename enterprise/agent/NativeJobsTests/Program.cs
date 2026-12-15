@@ -3,6 +3,21 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
+if (args is ["--operator-files", string operatorSid])
+{
+    if (!OperatingSystem.IsWindows() || !NativeOperations.IsOperatorSid(operatorSid))
+        throw new ArgumentException("Run the Windows token probe with the operator SID from an authorized test service.");
+    var deadline = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 8;
+    var job = new NativeJobs.Job(Guid.NewGuid(), Guid.NewGuid(), new string('0', 48), operatorSid,
+        "file_list", JsonSerializer.SerializeToElement(new { operator_context = true }), deadline);
+    var result = JsonSerializer.SerializeToElement(await NativeOperations.ExecuteOperatorFile(
+        new Uri("https://unused.invalid/"), "", job, CancellationToken.None));
+    if (result.GetProperty("drives").GetArrayLength() == 0)
+        throw new Exception("The personal token could not list any supported local volumes.");
+    Console.WriteLine("S4U token matched the operator SID and listed local volumes.");
+    return;
+}
+
 const string token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const long now = 1730000000;
 var device = Guid.NewGuid();
@@ -86,6 +101,19 @@ if (NativeOperations.BuiltInUninstaller("VLC media player", "VideoLAN")?.Id != "
     NativeOperations.BuiltInUninstaller("VLC media player updater", "VideoLAN") is not null)
     throw new Exception("VLC uninstall recipe must match the registered product.");
 Console.WriteLine("VLC recipe identity checks passed.");
+foreach (var protectedName in new[] { "Windows", "AppData", ".SSH", ".env.production", "private.PFX", "NTUSER.DAT.LOG1" })
+    if (!NativeOperations.ProtectedManagedFileComponent(protectedName))
+        throw new Exception("Protected entry accepted by the file policy.");
+if (NativeOperations.ProtectedManagedFileComponent(".project-notes.txt"))
+    throw new Exception("An ordinary hidden file was blocked.");
+try
+{
+    await NativeOperations.ExecuteOperatorFile(new Uri("https://unused.invalid/"), token,
+        Decode(Issue(operation: "file_list")), CancellationToken.None);
+    throw new Exception("A legacy SYSTEM-context file job was accepted.");
+}
+catch (NativeFailure failure) when (failure.Code == "file_identity") { }
+Console.WriteLine("Personal file context and protected-path boundaries passed.");
 Console.WriteLine("18 managed-file path and dispatch checks passed.");
 static void RefusedProbe(Action operation)
 {
