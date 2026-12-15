@@ -117,7 +117,8 @@ internal static class Monitoring
                             DateTimeStyles.None, out var installed)
                             ? installed.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : null,
                         view == RegistryView.Registry64 ? "64" : "32",
-                        program.GetValue("WindowsInstaller") is 1 && Guid.TryParse(key, out var productCode)
+                        Guid.TryParse(key, out var productCode) && productCode != Guid.Empty &&
+                        (program.GetValue("WindowsInstaller") is 1 || NativeOperations.IsInstalledMachineMsi(productCode))
                             ? productCode : null,
                         programSizes && program.GetValue("EstimatedSize") is int kib && kib >= 0
                             ? kib * 1024L : null);

@@ -104,6 +104,7 @@ class RemovalBlock(Payload):
     name: str = Field(min_length=1, max_length=256)
     version: str = Field(min_length=1, max_length=128)
     publisher: str = Field(max_length=256)
+    product_code: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
     reason: Literal["protected", "untrusted_registration", "windows_policy", "msi_identity", "no_verified_uninstaller"]
 
 
@@ -292,7 +293,7 @@ def validate_candidates(db, device_id, data):
     permitted = []
     for product in rows:
         if known_gpsi(db, device_id, product):
-            blocked.append({key: product[key] for key in ("name", "version", "publisher")} | {"reason": "windows_policy"})
+            blocked.append({key: product[key] for key in ("name", "version", "publisher", "product_code")} | {"reason": "windows_policy"})
         else:
             permitted.append(product)
     return {"rows": permitted, **({"blocked": blocked} if "blocked" in data or blocked else {})}

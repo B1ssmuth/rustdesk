@@ -75,6 +75,12 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
       'msi_signature_untrusted' => t(
           'The signing certificate chain is untrusted.',
           'Цепочка подписи не является доверенной.'),
+      'msi_timestamp_untrusted' => t(
+          'The timestamp authority chain is untrusted.',
+          'Цепочка службы отметок времени не является доверенной.'),
+      'msi_timestamp_invalid' => t(
+          'The installer timestamp could not be verified.',
+          'Не удалось проверить отметку времени установщика.'),
       'msi_signing_ca_unavailable' || 'msi_signature_verifier_unavailable' => t(
           'Signature verification is unavailable.',
           'Проверка подписи недоступна.'),
@@ -302,7 +308,15 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
 
   String _packageLabel(Map row) {
     final metadata = row['metadata'] as Map;
-    return '${metadata['name']} ${metadata['version']} · ${metadata['architecture']}';
+    final name = metadata['name'].toString();
+    final version = metadata['version'].toString();
+    final vendorVersions = RegExp(r'\d+(?:\.\d+){1,3}').allMatches(name);
+    List<int?> parts(String value) =>
+        (value.split('.') + ['0', '0', '0']).take(4).map(int.tryParse).toList();
+    final normalized = parts(version).join('.');
+    final includesVersion =
+        vendorVersions.any((match) => parts(match[0]!).join('.') == normalized);
+    return '${includesVersion ? name : '$name $version'} · ${metadata['architecture']}';
   }
 
   Widget _job(Map row) {
@@ -313,9 +327,12 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
       dense: true,
       title: Text(row['name'].toString()),
       subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(row['error'] as String? ??
-            softwareRemovalOutcome(row['state'], row['result'] as Map? ?? {}, t,
-                installing: true)),
+        Text(
+            row['error'] as String? ??
+                softwareRemovalOutcome(
+                    row['state'], row['result'] as Map? ?? {}, t,
+                    installing: true),
+            style: const TextStyle(fontWeight: FontWeight.w600)),
         if (row['state'] == 'running' && row['installer_started'] != true)
           LinearProgressIndicator(value: progress.clamp(0, 1).toDouble()),
       ]),
@@ -399,7 +416,18 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
                       ? t('Signature verified', 'Подпись проверена')
                       : t('Unsigned', 'Без подписи'),
                 ].whereType<String>().join(' · ')),
-                SelectableText('SHA-256 ${selected['sha256']}'),
+                ExpansionTile(
+                  title: Text(t('Package details', 'Подробности пакета')),
+                  children: [
+                    ListTile(
+                      dense: true,
+                      title: Text(t('Version', 'Версия')),
+                      subtitle: SelectableText(
+                          (selected['metadata'] as Map)['version'].toString()),
+                    ),
+                    SelectableText('SHA-256 ${selected['sha256']}'),
+                  ],
+                ),
               ],
               for (final row in _jobs.values) _job(row),
               TextField(

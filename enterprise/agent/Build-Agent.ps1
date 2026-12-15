@@ -16,15 +16,40 @@ $packages = Join-Path $run 'artifacts'
 $log = Start-BuildLog $layout 'agent-build'
 try {
     $source = 'https://api.nuget.org/v3/index.json'
-    Invoke-BuildCommand $dotnet @('publish', (Join-Path $PSScriptRoot 'WindowsAgent\WindowsAgent.csproj'),
+    $agentProject = Join-Path $run 'agent-source'
+    $wixProject = Join-Path $run 'wix-source'
+    foreach ($project in @(@{ Name = 'WindowsAgent'; Destination = $agentProject },
+                           @{ Name = 'msi'; Destination = $wixProject })) {
+        New-Item -ItemType Directory -Path $project.Destination | Out-Null
+        Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot $project.Name) |
+            Where-Object { $_.Name -notin 'bin', 'obj' } |
+            Copy-Item -Destination $project.Destination -Recurse
+    }
+    Invoke-BuildCommand $dotnet @('publish', (Join-Path $agentProject 'WindowsAgent.csproj'),
         '-c', 'Release', '-o', $agent, "-p:RestoreSources=$source")
     $exe = Join-Path $agent 'YesDeskAgent.exe'
     Assert-X64Executable $exe
     Invoke-BuildCommand $exe @('--version')
-    Invoke-BuildCommand $dotnet @('build', (Join-Path $PSScriptRoot 'msi\Agent.wixproj'),
+    Invoke-BuildCommand $dotnet @('build', (Join-Path $wixProject 'Agent.wixproj'),
         '-c', 'Release', '-o', $packages, "-p:AgentOutput=$agent", "-p:RestoreSources=$source")
     $msi = Get-Item -LiteralPath (Join-Path $packages 'YESDesk-Agent-x64.msi')
     Assert-YesDeskAgentMsi $msi.FullName
+    # Administrative extraction uses the MSI's embedded cabinet without installing the service.
+    $extract = Join-Path $run 'msi-payload'
+    $extractLog = Join-Path $run 'msi-payload.log'
+    $extractArgs = @('/a', ('"' + $msi.FullName + '"'), '/qn', ('TARGETDIR="' + $extract + '"'),
+                     '/L*v', ('"' + $extractLog + '"'))
+    $msiexec = Join-Path $env:SystemRoot 'System32\msiexec.exe'
+    $extractProcess = Start-Process -FilePath $msiexec -ArgumentList $extractArgs -Wait -PassThru
+    if ($extractProcess.ExitCode -ne 0) {
+        throw "Cannot extract Agent MSI, exit code $($extractProcess.ExitCode). See $extractLog"
+    }
+    $payload = @(Get-ChildItem -LiteralPath $extract -Filter 'YesDeskAgent.exe' -File -Recurse)
+    $agentHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+    if ($payload.Count -ne 1 -or (Get-FileHash -LiteralPath $payload[0].FullName -Algorithm SHA256).Hash -ne $agentHash) {
+        throw 'The Agent MSI payload differs from the executable just published.'
+    }
+    Write-Host "Verified embedded Agent SHA-256: $agentHash"
     $checksum = (Get-FileHash -LiteralPath $msi.FullName).Hash.ToLowerInvariant()
     "$checksum  $($msi.Name)" | Set-Content -LiteralPath (Join-Path $packages 'SHA256SUMS.txt') -Encoding ascii
     Write-Host "Verified Windows service MSI: $($msi.FullName)"

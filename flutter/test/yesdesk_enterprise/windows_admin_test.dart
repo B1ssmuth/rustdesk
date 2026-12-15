@@ -1,9 +1,75 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_hbb/yesdesk/enterprise/device_monitoring.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/corporate_session.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/windows_admin.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   String russian(String _, String text) => text;
+
+  testWidgets(
+      'machine MSI gets a row action by ProductCode despite display differences',
+      (tester) async {
+    const code = '23170f69-40c1-2702-2301-000001000000';
+    final admin = WindowsAdmin(
+      'directory-row',
+      (path, {query, String method = 'GET', body}) async {
+        if (method == 'POST') {
+          expect(body?['operation'], 'software_candidates');
+          return {'id': 'options'};
+        }
+        return {
+          'state': 'completed',
+          'result': {
+            'candidate_job': 'options',
+            'rows': [
+              {
+                'kind': 'msi',
+                'product_code': code,
+                'target': 'stable-msi-target',
+                'name': '7-Zip',
+                'version': '23.01.00',
+                'publisher': 'Igor Pavlov'
+              }
+            ]
+          }
+        };
+      },
+      deviceId: 'target',
+      native: true,
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: DeviceMonitoring(
+          load: () async => {
+            'metrics': {
+              'programs': [
+                {
+                  'name': '7-Zip 23.01 (x64 edition)',
+                  'version': '23.01.00.0',
+                  'publisher': 'Igor Pavlov',
+                  'product_code': '{${code.toUpperCase()}}',
+                }
+              ]
+            }
+          },
+          text: russian,
+          programs: true,
+          canRemoveSoftware: true,
+          softwareAdmin: admin,
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('Проверить возможность удаления'), findsNothing);
+    expect(find.text('Обновить список программ'), findsOneWidget);
+    expect(find.byTooltip('Удалить'), findsOneWidget);
+    await tester.tap(find.byTooltip('Удалить'));
+    await tester.pumpAndSettle();
+    expect(find.text('Удалить программу'), findsOneWidget);
+    await tester.tap(find.text('Отмена'));
+    await tester.pumpAndSettle();
+  });
 
   test('native operations submit typed jobs and use the persisted result',
       () async {

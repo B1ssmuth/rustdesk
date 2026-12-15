@@ -404,7 +404,7 @@ fn create_restricted_dacl(user_sid: &[u8], client_access: u32) -> Result<*mut c_
             Some(PSID(system_sid_buffer.as_mut_ptr() as *mut c_void)),
             &mut system_sid_size,
         )
-        .map_err(|e| anyhow!("Failed to create SYSTEM SID: {}", e))?;
+        .map_err(win32_io)?;
     }
 
     // Build EXPLICIT_ACCESS entries for SYSTEM and user
@@ -452,10 +452,7 @@ fn create_restricted_dacl(user_sid: &[u8], client_access: u32) -> Result<*mut c_
     };
 
     if result.0 != 0 {
-        return Err(anyhow!(
-            "SetEntriesInAclW failed with error code: {}",
-            result.0
-        ));
+        return Err(std::io::Error::from_raw_os_error(result.0 as i32).into());
     }
 
     if new_acl.is_null() {
@@ -481,10 +478,40 @@ fn create_restricted_dacl(user_sid: &[u8], client_access: u32) -> Result<*mut c_
 ///
 /// This function requires a valid user_token and will fail if DACL creation fails,
 /// rather than falling back to a less secure NULL DACL.
-// SYNCHRONIZE plus FILE_READ_DATA or FILE_WRITE_DATA. GENERIC_WRITE
+// SYNCHRONIZE and FILE_READ_ATTRIBUTES plus directional data access. GENERIC_WRITE
 // also requests FILE_CREATE_PIPE_INSTANCE on named pipes.
 fn pipe_client_access(read: bool) -> u32 {
-    0x0010_0000 | if read { 0x0001 } else { 0x0002 }
+    0x0010_0080 | if read { 0x0001 } else { 0x0002 }
+}
+
+#[cfg(not(yesdesk_standalone_helper))]
+pub fn terminal_diagnostic(stage: &str, code: i32) {
+    use std::{fs::OpenOptions, os::windows::fs::{MetadataExt, OpenOptionsExt}, path::PathBuf};
+    use winapi::um::sysinfoapi::GetSystemDirectoryW;
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, time::{SystemTime, UNIX_EPOCH}};
+
+    let mut system = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
+    if len == 0 || len >= system.len() {
+        return;
+    }
+    let path = PathBuf::from(OsString::from_wide(&system[..len]))
+        .join("LogFiles").join("YESDesk-Terminal.log");
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true)
+        .custom_flags(OPEN_REPARSE_POINT).open(path)
+    {
+        if let Ok(metadata) = file.metadata() {
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                && metadata.len() < 4 * 1024 * 1024
+            {
+                let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                let _ = writeln!(file, "{}.{:03} pid={} stage={stage} windows={code}",
+                    timestamp.as_secs(), timestamp.subsec_millis(), std::process::id());
+            }
+        }
+    }
 }
 
 pub fn create_named_pipe_server(
@@ -498,10 +525,9 @@ pub fn create_named_pipe_server(
         .map_err(win32_io).context("pipe_create")?;
 
     // Create restricted DACL - fail if this doesn't work (no NULL DACL fallback)
-    let user_sid = get_user_sid_from_token(user_token)
-        .context("Failed to get user SID from token for pipe DACL")?;
-    let acl_ptr =
-        create_restricted_dacl(&user_sid, pipe_client_access(!read_by_server)).context("Failed to create restricted DACL for pipe")?;
+    let user_sid = get_user_sid_from_token(user_token).context("pipe_token_sid")?;
+    let acl_ptr = create_restricted_dacl(&user_sid, pipe_client_access(!read_by_server))
+        .context("pipe_dacl")?;
 
     // Set DACL on security descriptor
     unsafe {
@@ -524,11 +550,9 @@ pub fn create_named_pipe_server(
         .chain(std::iter::once(0))
         .collect();
 
-    let access_mode = if read_by_server {
-        FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED.0)
-    } else {
-        FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED.0)
-    };
+    const FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+    let direction = if read_by_server { PIPE_ACCESS_INBOUND } else { PIPE_ACCESS_OUTBOUND };
+    let access_mode = FILE_FLAGS_AND_ATTRIBUTES(direction | FILE_FLAG_OVERLAPPED.0 | FIRST_PIPE_INSTANCE);
 
     let handle = unsafe {
         CreateNamedPipeW(
@@ -546,8 +570,10 @@ pub fn create_named_pipe_server(
     let error = (handle == INVALID_HANDLE_VALUE).then(std::io::Error::last_os_error);
     unsafe { let _ = LocalFree(Some(HLOCAL(acl_ptr))); }
     if let Some(error) = error {
-        return Err(error).context("pipe_create");
+        return Err(error).context(if read_by_server { "pipe_create_output" } else { "pipe_create_input" });
     }
+    #[cfg(not(yesdesk_standalone_helper))]
+    terminal_diagnostic(if read_by_server { "pipe_created_output" } else { "pipe_created_input" }, 0);
     Ok(handle)
 }
 
@@ -730,6 +756,8 @@ pub fn helper_exit_status(stage: &str, code: i32) -> i32 {
         "conpty_io" => 0x5946,
         "helper_desktop" => 0x5947,
         "helper_session" => 0x5948,
+        "pipe_open_input" => 0x5949,
+        "pipe_open_output" => 0x594a,
         _ => return if code == 0 { 1 } else { code },
     };
     (tag << 16) | code.clamp(0, 0xffff)
@@ -745,6 +773,8 @@ fn decode_helper_exit(code: u32) -> hbb_common::anyhow::Error {
         0x5946 => "conpty_io",
         0x5947 => "helper_desktop",
         0x5948 => "helper_session",
+        0x5949 => "pipe_open_input",
+        0x594a => "pipe_open_output",
         _ => return anyhow!(std::io::Error::from_raw_os_error(code as i32)).context("helper_exit"),
     };
     anyhow!(std::io::Error::from_raw_os_error((code & 0xffff) as i32)).context(stage)
@@ -765,7 +795,11 @@ pub fn wait_for_pipe_connection(
     pipe_handle: OwnedHandle, helper: HANDLE, helper_pid: u32, read_by_helper: bool,
     timeout_ms: u32,
 ) -> Result<ServerPipe> {
-    let stage = if read_by_helper { "pipe_input" } else { "pipe_output" };
+    let (stage, pid_stage) = if read_by_helper {
+        ("pipe_connect_input", "pipe_pid_input")
+    } else {
+        ("pipe_connect_output", "pipe_pid_output")
+    };
     let event = pipe_event().context(stage)?;
     let mut operation = OVERLAPPED { hEvent: event.as_raw(), ..Default::default() };
     let handle = pipe_handle.as_raw();
@@ -797,11 +831,13 @@ pub fn wait_for_pipe_connection(
     }
     let mut client = 0;
     unsafe { GetNamedPipeClientProcessId(handle, &mut client) }
-        .map_err(win32_io).context(stage)?;
+        .map_err(win32_io).context(pid_stage)?;
     if client != helper_pid {
-        return Err(std::io::Error::from_raw_os_error(5)).context(stage);
+        return Err(std::io::Error::from_raw_os_error(5)).context(pid_stage);
     }
-    log::info!("Terminal helper pid={helper_pid} stage={stage} status=ok");
+    log::info!("Terminal helper pid={helper_pid} stage={pid_stage} status=ok");
+    #[cfg(not(yesdesk_standalone_helper))]
+    terminal_diagnostic(pid_stage, 0);
     Ok(ServerPipe(pipe_handle))
 }
 
@@ -813,6 +849,16 @@ pub fn startup_error(error: &hbb_common::anyhow::Error) -> (&'static str, i32) {
         "pipe_create" => "pipe_create",
         "pipe_input" => "pipe_input",
         "pipe_output" => "pipe_output",
+        "pipe_token_sid" => "pipe_token_sid",
+        "pipe_dacl" => "pipe_dacl",
+        "pipe_create_input" => "pipe_create_input",
+        "pipe_create_output" => "pipe_create_output",
+        "pipe_open_input" => "pipe_open_input",
+        "pipe_open_output" => "pipe_open_output",
+        "pipe_connect_input" => "pipe_connect_input",
+        "pipe_connect_output" => "pipe_connect_output",
+        "pipe_pid_input" => "pipe_pid_input",
+        "pipe_pid_output" => "pipe_pid_output",
         "helper_exit" => "helper_exit",
         "helper_arguments" => "helper_arguments",
         "helper_bootstrap" => "helper_bootstrap",
@@ -1135,8 +1181,8 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
 
     // Report startup through the existing PID-verified pipe. The operator
     // profile and a writable log directory are not required.
-    let input_pipe = open_pipe(input_pipe_name, true).context("pipe_input")?;
-    let mut output_pipe = open_pipe(output_pipe_name, false).context("pipe_output")?;
+    let input_pipe = open_pipe(input_pipe_name, true).context("pipe_open_input")?;
+    let mut output_pipe = open_pipe(output_pipe_name, false).context("pipe_open_output")?;
     if corporate {
         let session = session.context("helper_session")?;
         helper_startup_frame(&mut output_pipe, b"ENT1", session as i32).context("helper_ready")?;
@@ -1425,7 +1471,9 @@ fn open_pipe(pipe_name: &str, for_read: bool) -> Result<File> {
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
+            // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION keeps the
+            // server from impersonating the operator on the client handle.
+            FILE_FLAGS_AND_ATTRIBUTES(0x0011_0000),
             None,
         )
     };

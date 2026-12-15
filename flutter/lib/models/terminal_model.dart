@@ -511,7 +511,17 @@ class TerminalModel with ChangeNotifier {
           'pipe_create' ||
           'pipe_connect' ||
           'pipe_input' ||
-          'pipe_output' =>
+          'pipe_output' ||
+          'pipe_token_sid' ||
+          'pipe_dacl' ||
+          'pipe_create_input' ||
+          'pipe_create_output' ||
+          'pipe_open_input' ||
+          'pipe_open_output' ||
+          'pipe_connect_input' ||
+          'pipe_connect_output' ||
+          'pipe_pid_input' ||
+          'pipe_pid_output' =>
             'yesdesk_terminal_pipe',
           'helper_loader' => 'yesdesk_terminal_helper_integrity',
           'helper_exit' ||
@@ -529,9 +539,8 @@ class TerminalModel with ChangeNotifier {
           'shell_spawn' || 'shell_exit' => 'yesdesk_terminal_shell',
           _ => 'yesdesk_terminal_service',
         };
-        terminalStatus = stage[2] == '0'
-            ? translate(reason)
-            : '${translate(reason)} · Windows ${stage[2]}';
+        final errorCode = stage[2] == '0' ? '' : ' · Windows ${stage[2]}';
+        terminalStatus = '${translate(reason)} · ${stage[1]}$errorCode';
         notifyListeners();
         return;
       }

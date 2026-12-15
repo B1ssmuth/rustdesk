@@ -49,6 +49,10 @@ class PackageInspectionTests(unittest.TestCase):
             ("\x05DigitalSignature", b"Signature Index: 0\nSignature verification: ok\n", 0, True),
             ("\x05DigitalSignature", b"Certificate verify error\n", 1, "msi_signature_untrusted"),
             ("\x05DigitalSignature", b"Certificate verify error\nmismatch!!!\n", 1, "msi_signature_invalid"),
+            ("\x05DigitalSignature", b"Certificate verify error\nTimestamp Server Signature verification: failed\n",
+             1, "msi_timestamp_untrusted"),
+            ("\x05DigitalSignature", b"Signature Index: 0\nSignature verification: ok\n"
+             b"Timestamp Server Signature verification: failed\n", 0, "msi_timestamp_invalid"),
             ("\x05DigitalSignature", b"MSI file has no signature\n", 1, "msi_signature_invalid"),
         ]
         for streams, output, status, expected in cases:

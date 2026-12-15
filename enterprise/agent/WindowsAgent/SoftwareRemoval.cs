@@ -68,7 +68,7 @@ static partial class NativeOperations
             if (kind == "msi")
             {
                 if (entry.GetValue("WindowsInstaller") is not 1 || productCode is null ||
-                    MsiQueryProductState(productCode.Value.ToString("B")) != 5) continue;
+                    !IsInstalledMachineMsi(productCode.Value)) continue;
             }
             else if (kind == "exe")
             {
@@ -111,19 +111,27 @@ static partial class NativeOperations
     {
         const RegistryRights write = RegistryRights.SetValue | RegistryRights.CreateSubKey |
             RegistryRights.Delete | RegistryRights.ChangePermissions | RegistryRights.TakeOwnership;
-        var acl = entry.GetAccessControl();
-        return TrustedWriter(acl.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier) &&
-            !acl.GetAccessRules(true, true, typeof(SecurityIdentifier)).OfType<RegistryAccessRule>()
-                .Any(rule => rule.AccessControlType == AccessControlType.Allow &&
-                    !rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly) &&
-                    (rule.RegistryRights & write) != 0 && !TrustedWriter(rule.IdentityReference as SecurityIdentifier));
+        try
+        {
+            var acl = entry.GetAccessControl();
+            return TrustedWriter(acl.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier) &&
+                !acl.GetAccessRules(true, true, typeof(SecurityIdentifier)).OfType<RegistryAccessRule>()
+                    .Any(rule => rule.AccessControlType == AccessControlType.Allow &&
+                        !rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly) &&
+                        (rule.RegistryRights & write) != 0 && !TrustedWriter(rule.IdentityReference as SecurityIdentifier));
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+        {
+            return false;
+        }
     }
 
-    private sealed record RemovalBlock(string Name, string Version, string Publisher, string Reason);
+    private sealed record RemovalBlock(string Name, string Version, string Publisher, string Reason, Guid? ProductCode);
 
     private static IList<RemovalProduct> ReadRemovalPolicy(string? target = null, List<RemovalBlock>? blocked = null)
     {
         var products = new Dictionary<(RegistryView, string), RemovalProduct>();
+        var blockedProducts = new HashSet<Guid>();
         foreach (var legacy in ReadLegacyRemovalPolicy())
             products[(legacy.View, legacy.Key.ToUpperInvariant())] = legacy;
 
@@ -131,7 +139,8 @@ static partial class NativeOperations
         {
             using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
             using var root = machine.OpenSubKey(UninstallRoot);
-            if (root is null || !TrustedRegistryEntry(root)) continue;
+            if (root is null) continue;
+            var trustedRoot = TrustedRegistryEntry(root);
             foreach (var key in root.GetSubKeyNames())
             {
                 if (!SafeRegistryName(key)) continue;
@@ -139,35 +148,47 @@ static partial class NativeOperations
                 {
                     using var entry = root.OpenSubKey(key);
                     if (entry is null) continue;
-                    var name = entry.GetValue("DisplayName") as string;
-                    var version = entry.GetValue("DisplayVersion") as string;
-                    var publisher = entry.GetValue("Publisher") as string ?? "";
-                    if (name is not { Length: > 0 and <= 256 } || version is not { Length: > 0 and <= 128 } ||
-                        publisher.Length > 256) continue;
-                    var msi = entry.GetValue("WindowsInstaller") is 1;
                     Guid? product = Guid.TryParse(key, out var guid) && guid != Guid.Empty ? guid : null;
-                    if (ProtectedSoftware(name, publisher) || entry.GetValue("SystemComponent") is 1 ||
+                    var installedMsi = product.HasValue && IsInstalledMachineMsi(guid);
+                    var msi = installedMsi || entry.GetValue("WindowsInstaller") is 1;
+                    var name = (entry.GetValue("DisplayName") as string)?.Trim();
+                    var version = (entry.GetValue("DisplayVersion") as string)?.Trim();
+                    var publisher = (entry.GetValue("Publisher") as string)?.Trim() ?? "";
+                    var msiName = installedMsi ? MachineMsiProperty(guid, "InstalledProductName") : null;
+                    var msiVersion = installedMsi ? MachineMsiProperty(guid, "VersionString") : null;
+                    if (string.IsNullOrEmpty(name)) name = msiName ?? key;
+                    if (string.IsNullOrEmpty(version)) version = msiVersion ?? "";
+                    if (ProtectedSoftware(name, publisher) || installedMsi && ProtectedSoftware(
+                            msiName ?? name,
+                            MachineMsiProperty(guid, "Publisher") ?? publisher) ||
+                        entry.GetValue("SystemComponent") is 1 ||
                         entry.GetValue("ParentKeyName") is string { Length: > 0 } ||
                         entry.GetValue("ReleaseType") is string { Length: > 0 } || entry.GetValue("NoRemove") is 1)
                     {
-                        blocked?.Add(new(name, version, publisher, "protected"));
+                        if (product.HasValue) blockedProducts.Add(guid);
+                        blocked?.Add(new(name, version, publisher, "protected", product));
                         continue;
                     }
-                    if (!TrustedRegistryEntry(entry))
+                    // MSI executes the machine registration by ProductCode. No command or path
+                    // from the uninstall tree is used. EXE removals still require the trusted root.
+                    if (!TrustedRegistryEntry(entry) || !msi && !trustedRoot)
                     {
-                        blocked?.Add(new(name, version, publisher, "untrusted_registration"));
+                        if (product.HasValue) blockedProducts.Add(guid);
+                        blocked?.Add(new(name, version, publisher, "untrusted_registration", product));
                         continue;
                     }
                     if (ExternallyManaged(key, product, name))
                     {
-                        blocked?.Add(new(name, version, publisher, "windows_policy"));
+                        if (product.HasValue) blockedProducts.Add(guid);
+                        blocked?.Add(new(name, version, publisher, "windows_policy", product));
                         continue;
                     }
-                    if (msi && product.HasValue && MsiQueryProductState(guid.ToString("B")) == 5)
+                    if (name.Length > 256 || version.Length is 0 or > 128 || publisher.Length > 256) continue;
+                    if (installedMsi)
                     {
-                        var id = Fingerprint(["msi", view.ToString(), key, name, version, publisher]);
-                        products.TryAdd((view, key.ToUpperInvariant()),
-                            new(id, name, version, publisher, "msi", guid, view, key, null, [], null));
+                        var id = Fingerprint(["msi-machine", guid.ToString("D"), msiVersion ?? version]);
+                        products[(view, key.ToUpperInvariant())] =
+                            new(id, name, version, publisher, "msi", guid, view, key, null, [], null);
                     }
                     else if (!msi && IsSevenZip(name, publisher))
                     {
@@ -188,7 +209,7 @@ static partial class NativeOperations
                         }
                     }
                     if (!products.ContainsKey((view, key.ToUpperInvariant())))
-                        blocked?.Add(new(name, version, publisher, msi ? "msi_identity" : "no_verified_uninstaller"));
+                        blocked?.Add(new(name, version, publisher, msi ? "msi_identity" : "no_verified_uninstaller", product));
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
                 {
@@ -196,8 +217,15 @@ static partial class NativeOperations
                 }
             }
         }
-        var result = products.Values.GroupBy(value => (value.Name, value.Version, value.Publisher)).Where(group => group.Count() == 1)
-            .Select(group => group.Single()).Where(value => target is null || value.Target == target).ToArray();
+        blocked?.RemoveAll(item => item.Name.Length > 256 || item.Version.Length is 0 or > 128 ||
+            item.Publisher.Length > 256);
+        var result = products.Values
+            .Where(value => value.Kind != "msi" || !blockedProducts.Contains(value.ProductCode!.Value))
+            .GroupBy(value => value.Kind == "msi"
+                ? (value.Kind, value.ProductCode.ToString(), "", "")
+                : (value.Kind, value.Name, value.Version, value.Publisher))
+            .Where(group => group.Select(value => value.Target).Distinct().Count() == 1)
+            .Select(group => group.First()).Where(value => target is null || value.Target == target).ToArray();
         return target is null ? result.Take(128).ToArray() : result;
     }
 
@@ -325,7 +353,11 @@ static partial class NativeOperations
         {
             product.Target, product.Name, product.Version, product.Publisher, product.Kind, product.ProductCode,
         }).ToArray();
-        return blocked is null ? new { rows } : (object)new { rows, blocked = blocked.Distinct().Take(256).ToArray() };
+        return blocked is null ? new { rows } : (object)new
+        {
+            rows,
+            blocked = blocked.Distinct().Take(256).Select(item => new { item.Name, item.Version, item.Publisher, item.Reason }).ToArray(),
+        };
     }
 
     private static object RemoveSoftware(JsonElement args, long expires)
@@ -394,8 +426,29 @@ static partial class NativeOperations
             using var entry = ProductKey(view, product.Key);
             if (entry is not null) return false;
         }
-        return product.Kind != "msi" || MsiQueryProductState(product.ProductCode!.Value.ToString("B")) is -1 or 2;
+        if (product.Kind != "msi") return true;
+        var status = ReadMachineMsiProperty(product.ProductCode!.Value, "State", out var state);
+        return status == 1605 || status == 0 && state == "1";
     }
+
+    internal static bool IsInstalledMachineMsi(Guid product) => MachineMsiProperty(product, "State") == "5";
+
+    private static string? MachineMsiProperty(Guid product, string property) =>
+        ReadMachineMsiProperty(product, property, out var value) == 0 ? value : null;
+
+    private static uint ReadMachineMsiProperty(Guid product, string property, out string value)
+    {
+        const uint machineContext = 4;
+        var buffer = new System.Text.StringBuilder(512);
+        uint size = (uint)buffer.Capacity;
+        var status = MsiGetProductInfoEx(product.ToString("B"), null, machineContext, property, buffer, ref size);
+        value = buffer.ToString();
+        return status;
+    }
+
+    [DllImport("msi.dll", EntryPoint = "MsiGetProductInfoExW", CharSet = CharSet.Unicode)]
+    private static extern uint MsiGetProductInfoEx(string product, string? userSid, uint context,
+        string property, System.Text.StringBuilder value, ref uint length);
 
     [DllImport("msi.dll", EntryPoint = "MsiQueryProductStateW", CharSet = CharSet.Unicode)]
     private static extern int MsiQueryProductState(string product);

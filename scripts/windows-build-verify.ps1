@@ -104,6 +104,16 @@ function Assert-YesDeskAgentMsi([string] $Path, [string] $Version = "4.5.8") {
                 $controls.Count -ne 1 -or $controls[0] -ne 'YESDeskAgent') {
                 throw 'The agent MSI must own only YESDeskAgent and contain only its executable.'
             }
+            $upgradeFlags = Get-MsiStrings $database 'SELECT `Attributes` FROM `Upgrade` WHERE `ActionProperty` = ''WIX_UPGRADE_DETECTED'''
+            # msidbUpgradeAttributesVersionMaxInclusive includes the installed version.
+            if (!$upgradeFlags -or ([int]$upgradeFlags -band 512) -eq 0) {
+                throw 'The Agent MSI must discover an installed product with the same version.'
+            }
+            $remove = Get-MsiStrings $database 'SELECT `Sequence` FROM `InstallExecuteSequence` WHERE `Action` = ''RemoveExistingProducts'''
+            $copy = Get-MsiStrings $database 'SELECT `Sequence` FROM `InstallExecuteSequence` WHERE `Action` = ''InstallFiles'''
+            if (!$remove -or !$copy -or [int]$remove -ge [int]$copy) {
+                throw 'The old Agent must be removed before the new executable is copied.'
+            }
             $summary = $database.GetType().InvokeMember('SummaryInformation', 'GetProperty', $null, $database, @(0))
             try {
                 $template = $summary.GetType().InvokeMember('Property', 'GetProperty', $null, $summary, @(7))

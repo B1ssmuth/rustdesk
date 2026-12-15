@@ -5384,6 +5384,7 @@ impl Connection {
                     return;
                 };
                 log::info!("Corporate terminal id={id} stage=grant");
+                crate::server::terminal_helper::terminal_diagnostic("grant", 0);
                 let identity = match timeout(2_000, grant.terminal_identity(&transport)).await {
                     Ok(Ok(identity)) => identity,
                     Ok(Err(CorporateDenial::EndpointRedemptionDenied)) => {
@@ -5417,11 +5418,13 @@ impl Connection {
                             _ => 0,
                         };
                         log::warn!("Corporate terminal id={id} stage=windows_auth code={code}");
+                        crate::server::terminal_helper::terminal_diagnostic("windows_auth_failed", code);
                         self.send_corporate_terminal_error(id, "yesdesk_terminal_windows").await;
                         return;
                     }
                 };
                 log::info!("Corporate terminal id={id} stage=windows_auth status=ok");
+                crate::server::terminal_helper::terminal_diagnostic("windows_auth_ok", 0);
                 if !matches!(timeout(2_000, grant.check(&transport, "terminal-status")).await, Ok(Ok(()))) {
                     self.send_corporate_terminal_error(id, "yesdesk_terminal_denied").await;
                     return;
@@ -5460,6 +5463,7 @@ impl Connection {
                             _ => ("service", 0),
                         };
                         log::warn!("Corporate terminal id={id} stage={stage} code={code}");
+                        crate::server::terminal_helper::terminal_diagnostic(stage, code);
                         if !has_service {
                             self.close_corporate_terminal();
                         }
@@ -5486,6 +5490,7 @@ impl Connection {
                     return;
                 }
                 log::info!("Corporate terminal id={id} stage=shell_spawn status=ok");
+                crate::server::terminal_helper::terminal_diagnostic("shell_ready", 0);
                 opened.service_id.clear();
                 opened.persistent_sessions.clear();
                 self.corporate_terminals.insert(id);

@@ -502,7 +502,7 @@ class ManagedAccessTests(unittest.TestCase):
             member.return_value = {"workstations", "deployment"}
             candidate = enqueue("software_candidates")
             self.assertIsNotNone(poll())
-            msi_code = str(uuid4())
+            msi_code = "23170f69-40c1-2702-2301-000001000000"
             exe_target = "b" * 64
             rows = [
                 {"target": target, "name": "Fixture MSI", "version": "1.0", "publisher": "Fixture",

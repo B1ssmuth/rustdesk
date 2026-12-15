@@ -16,6 +16,7 @@ class DeviceMonitoring extends StatefulWidget {
     this.programs = false,
     this.softwareAdmin,
     this.canRemoveSoftware = false,
+    this.refreshPrograms,
   });
 
   final Future<dynamic> Function() load;
@@ -23,6 +24,7 @@ class DeviceMonitoring extends StatefulWidget {
   final bool programs;
   final WindowsAdmin? softwareAdmin;
   final bool canRemoveSoftware;
+  final Future<void> Function()? refreshPrograms;
 
   @override
   State<DeviceMonitoring> createState() => _DeviceMonitoringState();
@@ -36,7 +38,10 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
   Map? _lastSnapshot;
   bool _ascending = true;
   bool _removalBusy = false;
+  bool _refreshingPrograms = false;
+  String? _refreshNotice;
   String? _candidateJob;
+  DateTime? _candidateExpiry;
   List<Map> _candidates = [];
   List<Map> _blocked = [];
   String? _removalNotice;
@@ -208,6 +213,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       if (!mounted) return;
       setState(() {
         _candidateJob = result['candidate_job'] as String?;
+        _candidateExpiry = DateTime.now().add(const Duration(minutes: 8));
         _candidates = rows;
         _blocked = (result['blocked'] as List? ?? []).whereType<Map>().toList();
         if (rows.isEmpty) {
@@ -223,22 +229,30 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
     }
   }
 
+  String _productCode(Map row) => (row['product_code'] as String? ?? '')
+      .replaceAll(RegExp(r'[{}]'), '')
+      .trim()
+      .toLowerCase();
+
+  bool _sameLabels(Map item, Map row) =>
+      ['name', 'version', 'publisher'].every((key) =>
+          (item[key]?.toString() ?? '').trim().toLowerCase() ==
+          (row[key]?.toString() ?? '').trim().toLowerCase());
+
   Map? _removalOption(Map row) {
-    final matches = _candidates.where((candidate) =>
-        candidate['name'] == row['name'] &&
-        candidate['version'] == row['version'] &&
-        candidate['publisher'] == (row['publisher'] ?? '') &&
-        (candidate['kind'] == 'exe' ||
-            candidate['product_code'] == row['product_code']));
+    final code = _productCode(row);
+    final matches = _candidates.where((candidate) => code.isNotEmpty
+        ? candidate['kind'] == 'msi' && _productCode(candidate) == code
+        : candidate['kind'] == 'exe' && _sameLabels(candidate, row));
     return matches.length == 1 ? matches.first : null;
   }
 
   String _removalReason(Map row) {
+    final code = _productCode(row);
     final block = _blocked
-        .where((item) =>
-            item['name'] == row['name'] &&
-            item['version'] == row['version'] &&
-            item['publisher'] == (row['publisher'] ?? ''))
+        .where((item) => _productCode(item).isNotEmpty
+            ? _productCode(item) == code
+            : _sameLabels(item, row))
         .firstOrNull;
     return switch (block?['reason']) {
       'windows_policy' =>
@@ -261,8 +275,19 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
 
   Future<void> _remove(Map product) async {
     final admin = widget.softwareAdmin;
+    if (admin == null || _removalBusy) return;
+    if (_candidateExpiry?.isAfter(DateTime.now()) != true) {
+      await _findRemovalOptions();
+      if (!mounted) return;
+      final refreshed = _removalOption(product);
+      if (refreshed == null) {
+        setState(() => _removalNotice = _removalReason(product));
+        return;
+      }
+      product = refreshed;
+    }
     final job = _candidateJob;
-    if (admin == null || job == null || _removalBusy) return;
+    if (job == null) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -303,6 +328,39 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       if (mounted) setState(() => _removalNotice = windowsAdminError(error, t));
     } finally {
       if (mounted) setState(() => _removalBusy = false);
+    }
+  }
+
+  Future<void> _refreshPrograms() async {
+    if (_refreshingPrograms) return;
+    final previous =
+        (_lastSnapshot?['metrics'] as Map?)?['software_received_at'];
+    setState(() {
+      _refreshingPrograms = true;
+      _refreshNotice = null;
+    });
+    try {
+      await widget.refreshPrograms?.call();
+      for (var attempt = 0; attempt < 20 && mounted; attempt++) {
+        final next = await widget.load() as Map;
+        if (!mounted) return;
+        final observed = (next['metrics'] as Map?)?['software_received_at'];
+        if (widget.refreshPrograms == null ||
+            observed != null && observed != previous) {
+          setState(() => _snapshot = Future.value(next));
+          if (widget.canRemoveSoftware) await _findRemovalOptions();
+          return;
+        }
+        await Future<void>.delayed(const Duration(seconds: 3));
+      }
+      if (mounted)
+        setState(() => _refreshNotice = t(
+            'The agent has not reported a fresh list yet.',
+            'Агент пока не передал обновлённый список программ.'));
+    } catch (error) {
+      if (mounted) setState(() => _refreshNotice = windowsAdminError(error, t));
+    } finally {
+      if (mounted) setState(() => _refreshingPrograms = false);
     }
   }
 
@@ -352,12 +410,6 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           'Программы, зарегистрированные в Windows для всех пользователей')),
       if (widget.softwareAdmin case final WindowsAdmin admin)
         Wrap(spacing: 8, children: [
-          if (widget.canRemoveSoftware)
-            TextButton(
-              onPressed: _removalBusy ? null : _findRemovalOptions,
-              child: Text(
-                  t('Check removal options', 'Проверить возможность удаления')),
-            ),
           TextButton(
             onPressed: () => _removalHistory(admin),
             child:
@@ -414,6 +466,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         child: ManagementTable(
           headings: _columns.values.toList(),
           rowCount: rows.length,
+          leadingAction: true,
           action: !widget.canRemoveSoftware
               ? null
               : (index) {
@@ -423,7 +476,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                       ? Tooltip(
                           message: _removalReason(rows[index]),
                           child: const Icon(Icons.info_outline))
-                      : IconButton(
+                      : IconButton.filledTonal(
                           tooltip: t('Uninstall', 'Удалить'),
                           onPressed: () => _remove(product),
                           icon: const Icon(Icons.delete_outline),
@@ -468,15 +521,24 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                           ? metrics['software_received_at']
                           : snapshot?['received_at'],
                       seconds: true)),
-              trailing: IconButton(
-                tooltip: t('Refresh', 'Обновить'),
-                icon: const Icon(Icons.refresh),
-                onPressed: state.connectionState == ConnectionState.waiting
-                    ? null
-                    : () => setState(() => _snapshot = widget.load()),
-              ),
+              trailing: widget.programs
+                  ? FilledButton.tonalIcon(
+                      onPressed: _refreshingPrograms ? null : _refreshPrograms,
+                      icon: const Icon(Icons.refresh),
+                      label: Text(
+                          t('Refresh programs', 'Обновить список программ')))
+                  : IconButton(
+                      tooltip: t('Refresh', 'Обновить'),
+                      icon: const Icon(Icons.refresh),
+                      onPressed:
+                          state.connectionState == ConnectionState.waiting
+                              ? null
+                              : () => setState(() => _snapshot = widget.load()),
+                    ),
             ),
-            if (state.connectionState == ConnectionState.waiting)
+            if (_refreshNotice != null) Text(_refreshNotice!),
+            if (_refreshingPrograms ||
+                state.connectionState == ConnectionState.waiting)
               const LinearProgressIndicator(),
             if (snapshot != null)
               Expanded(

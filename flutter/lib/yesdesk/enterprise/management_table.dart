@@ -10,6 +10,7 @@ class ManagementTable extends StatelessWidget {
     required this.rowCount,
     required this.cells,
     this.action,
+    this.leadingAction = false,
     this.onOpen,
   });
 
@@ -17,10 +18,13 @@ class ManagementTable extends StatelessWidget {
   final int rowCount;
   final List<String> Function(int) cells;
   final Widget Function(int)? action;
+  final bool leadingAction;
   final ValueChanged<int>? onOpen;
 
   Widget _row(List<String> labels, TextStyle? style, [Widget? trailing]) =>
       Row(children: [
+        if (action != null && leadingAction)
+          SizedBox(width: 48, child: trailing),
         for (final label in labels)
           Expanded(
             child: Padding(
@@ -32,7 +36,8 @@ class ManagementTable extends StatelessWidget {
               ),
             ),
           ),
-        if (action != null) SizedBox(width: 48, child: trailing),
+        if (action != null && !leadingAction)
+          SizedBox(width: 48, child: trailing),
       ]);
 
   @override

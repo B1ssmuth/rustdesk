@@ -125,3 +125,35 @@ curl --fail --silent --show-error '<внешняя-база-URL-Management>/heal
 | Регрессии | AD + MFA, AD Sync и Kerberos, корпоративное подключение и отзыв прав, SSH/SFTP/RDP, процессы, службы, питание, диагностика, сеансы, уведомления, журналы |
 
 Первый пилот ограничьте YESSPB-006. Стоящий отдельно прежний процесс установки самого YES Desk через внешний KSC или GPO сохраняется для развёртывания двух продуктовых MSI. Новый поток развёртывания пользовательского ПО его не использует.
+
+## Повторная приёмка после исправлений
+
+1. **Agent MSI.** Соберите оба затронутых Windows-компонента штатными командами выше. Сборка Agent выполняется из отдельной копии исходников текущего запуска. Скрипт проверяет порядок `RemoveExistingProducts` и `InstallFiles` и сверяет SHA-256 извлечённого EXE со свежей публикацией. На пилоте установите новую MSI поверх 4.5.8 с подробным журналом. Проверьте, что служба запущена и хеш файла по пути службы совпадает с выведенным при сборке.
+
+   ```powershell
+   Get-CimInstance Win32_Service -Filter "Name='YESDeskAgent'" | Select-Object Name,State,PathName
+   Get-FileHash "$env:ProgramFiles\YES Desk Agent\YesDeskAgent.exe" -Algorithm SHA256
+   Select-String -Path '<журнал_обновления_Agent_MSI>' -Pattern 'FindRelatedProducts|RemoveExistingProducts|InstallFiles|InstallServices|StartServices|Return value 3'
+   ```
+
+2. **Удаление MSI.** Откройте список программ YESSPB-006 и нажмите «Обновить список программ». Найдите 7-Zip с ProductCode `{23170F69-40C1-2702-2301-000001000000}` и используйте кнопку удаления в строке. Подтвердите результат в истории операций и в обновлённом списке. Подготовка допуска выполняется автоматически. Машинная регистрация проверяется через Windows Installer, а запись списка сопоставляется по ProductCode. Отдельно проверьте, что агент, клиент и ПО под действующей Windows Policy остаются защищёнными.
+3. **Терминал.** Повторите запуск CMD и PowerShell с корректным паролем, затем отдельно с неверным. На принимающей станции проверьте постоянный журнал службы. Он хранит этапы и коды Windows без паролей, SID, имён каналов и содержимого терминала.
+
+   ```powershell
+   Get-Content "$env:windir\System32\LogFiles\YESDesk-Terminal.log" -Tail 40
+   ```
+
+   `pipe_create_*` относится к `CreateNamedPipeW`, `pipe_open_*` к `CreateFileW`, `pipe_connect_*` к `ConnectNamedPipe`, `pipe_pid_*` к проверке `GetNamedPipeClientProcessId`. Суффиксы `input` и `output` обозначают канал относительно helper. Первое появление `windows_auth_failed` отделяет отказ учётных данных от IPC. После достижения лимита 4 МиБ архивируйте журнал с правами администратора перед продолжением сбора.
+4. **Bitrix24.** В Windows откройте свойства конкретного MSI, проверьте цепочки подписанта и службы отметок времени, серийные номера, отпечатки сертификатов и временную метку. Затем подтвердите тип отказа в Linux через ту же версию `osslsigncode`, которую использует Management. Проверяйте копию файла с тем же SHA-256. Системное хранилище Management задаётся явно как `/etc/ssl/certs/ca-certificates.crt`. Добавляйте только утверждённые корневые и при необходимости промежуточные сертификаты из доверенного источника. `YESDESK_SOFTWARE_SIGNING_CA` дополняет системный набор для подписанта. Необязательный `YESDESK_SOFTWARE_TSA_CA` указывает на отдельно смонтированный PEM для TSA. Без него TSA использует тот же объединённый набор, что подписант. Лог Management различает этапы `signer_chain`, `timestamp_chain`, `timestamp_signature` и `integrity`.
+
+   ```powershell
+   Get-AuthenticodeSignature -FilePath '<путь_к_Bitrix24.msi>' | Select-Object Status,StatusMessage,SignerCertificate,TimeStamperCertificate
+   Get-FileHash '<путь_к_Bitrix24.msi>' -Algorithm SHA256
+   ```
+
+   ```bash
+   osslsigncode --version
+   osslsigncode verify -CAfile /etc/ssl/certs/ca-certificates.crt -TSA-CAfile /etc/ssl/certs/ca-certificates.crt -in '<путь_к_копии_Bitrix24.msi>'
+   ```
+
+   Повторите проверку с объединёнными PEM-файлами после согласованной настройки. Проверьте, что повреждённая копия отклоняется. Вердикт Windows может отличаться из-за доступных Windows промежуточных сертификатов и отличий в хранилищах доверия. Какой именно сертификат нужен для файла из приёмки, устанавливается по фактическому выводу проверки.

@@ -539,11 +539,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                       child: Text(
                           t('Install or update', 'Установить или обновить')),
                     ),
-                    TextButton(
-                      onPressed: () => _requestSoftwareInventory(deviceId),
-                      child: Text(
-                          t('Request inventory', 'Запросить инвентаризацию')),
-                    ),
                   ]),
                 Expanded(
                   child: _deviceInventory(deviceId,
@@ -605,25 +600,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
         ));
   }
 
-  Future<void> _requestSoftwareInventory(String computer) async {
-    String message;
-    try {
-      await request('/v2/software/agent/devices/$computer/refresh',
-          method: 'POST');
-      message = t('Software inventory queued for the next agent check-in.',
-          'Запрос передан. Инвентаризация обновится после связи с агентом.');
-    } catch (error) {
-      message = error is CorporateApiError && error.statusCode == 409
-          ? t('A registered agent 4.5.1 or later is required.',
-              'Требуется зарегистрированный агент 4.5.1 или новее.')
-          : t('Could not request software inventory.',
-              'Не удалось запросить инвентаризацию.');
-    }
-    if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(message)));
-  }
-
   Widget _deviceInventory(
     Object? deviceId, {
     required bool programs,
@@ -640,6 +616,10 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
       programs: programs,
       softwareAdmin: softwareAdmin,
       canRemoveSoftware: canRemoveSoftware,
+      refreshPrograms: programs && canRemoveSoftware
+          ? () async => request('/v2/software/agent/devices/$deviceId/refresh',
+              method: 'POST')
+          : null,
       load: () => request('/v2/devices/$deviceId/monitoring',
           query: {if (programs) 'programs': 'true'}),
     );
