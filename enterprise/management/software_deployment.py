@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile
 from uuid import UUID
 
 from fastapi import HTTPException
+from installer_integrity import verify_without_ca
 
 
 LOG = logging.getLogger("uvicorn.error")
@@ -154,21 +155,35 @@ def verify_signature(path, kind="msi"):
     }
     tsa_failed = (b"timestamp server signature verification: failed" in errors or
                   b"failed timestamp certificate chain retrieved" in errors)
-    bad_digest = any(marker in errors for marker in invalid)
+    invalid_policy = (b"certificate revoked", b"crl verification: failed",
+                      b"unsuitable certificate purpose", b"unsupported signer's certificate purpose",
+                      b"not yet valid", b"timestamp could not be decoded", b"message imprint mismatch")
+    bad_digest = any(marker in errors for marker in (*invalid, *invalid_policy))
     indexes = re.findall(rb"^Signature Index: [0-9]+[^\r\n]*$", raw, re.MULTILINE)
     verified = raw.splitlines().count(b"Signature verification: ok")
     if result.returncode == 0 and indexes and len(indexes) == verified and not bad_digest and not tsa_failed:
         return True
 
+    trust_errors = (b"issuer certificate", b"unable to verify the first certificate",
+                    b"self-signed certificate", b"self signed certificate",
+                    b"certificate untrusted", b"certificate verify error")
+    # Keep explicit revocation, invalid certificate policy and malformed data
+    # outside the trust-only confirmation path.
     reason = next((value for marker, value in reasons.items() if marker in errors), None)
     if bad_digest:
         stage, detail = "integrity", "msi_signature_invalid"
-    elif tsa_failed and reason:
-        stage, detail = "timestamp_chain", "msi_timestamp_untrusted"
+    elif any(marker in errors for marker in trust_errors):
+        # A verify return code or a CA error is insufficient. Verify the
+        # complete embedded signatures and any timestamps separately.
+        verify_without_ca(path, raw)
+        sections = re.split(rb"^Signature Index: [0-9]+[^\r\n]*\r?$", errors, flags=re.MULTILINE | re.IGNORECASE)[1:]
+        signer_failed = any(b"\nsignature verification: failed" in section for section in sections)
+        status = ("signer_and_tsa_untrusted" if tsa_failed and signer_failed else
+                  "tsa_untrusted" if tsa_failed else "signer_untrusted")
+        LOG.info("Installer integrity verified without local chain trust kind=%s status=%s", kind, status)
+        return status
     elif tsa_failed:
         stage, detail = "timestamp_signature", "msi_timestamp_invalid"
-    elif reason:
-        stage, detail = "signer_chain", "msi_signature_untrusted"
     else:
         stage, detail = "signature", "msi_signature_invalid"
     LOG.warning("Installer signature rejected kind=%s stage=%s reason=%s signatures=%d verified=%d exit=%d",

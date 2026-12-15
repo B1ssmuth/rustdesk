@@ -6,7 +6,7 @@ import os
 import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Query, Request
@@ -74,7 +74,8 @@ def exe_recipe(path, sha256):
 def inspect(path, kind, sha256):
     metadata = inspect_msi(path) if kind == "msi" else exe_recipe(path, sha256)
     signature = verify_signature(path, kind)
-    return json.loads(json.dumps(metadata, default=str)), "verified" if signature else "unsigned"
+    status = "verified" if signature is True else "unsigned" if signature is False else signature
+    return json.loads(json.dumps(metadata, default=str)), status
 
 
 def lookup(db, package):
@@ -150,7 +151,8 @@ def install_routes(app, Db, Cred, account, audit):
     @app.post(PREFIX + "/packages", status_code=201)
     async def upload(request: Request, db: Db, cred: Cred,
                      filename: Annotated[str, Query(min_length=5, max_length=255)],
-                     accept_unsigned: bool = False):
+                     accept_unsigned: bool = False,
+                     accept_signature: Literal["signer_untrusted", "tsa_untrusted", "signer_and_tsa_untrusted"] | None = None):
         await run_in_threadpool(authorize, db, cred)
         kind = filename.rpartition(".")[2].lower()
         if kind not in {"msi", "exe"} or re.search(r"[/\\\x00-\x1f]", filename):
@@ -181,21 +183,21 @@ def install_routes(app, Db, Cred, account, audit):
             if signature == "unsigned" and not accept_unsigned:
                 raise HTTPException(409, "msi_unsigned_confirmation_required")
 
+            if signature not in ("verified", "unsigned") and accept_signature != signature:
+                raise HTTPException(409, f"msi_{signature}_confirmation_required")
+
             def register():
                 # Reuse the immutable digest-named bytes of old packages without importing approvals.
                 link_file(Path(scratch.name), blob(sha256, kind), sha256)
-                inserted = db.execute(
+                row = db.execute(
                     """INSERT INTO agent_software_packages
                        (id,sha256,size_bytes,filename,kind,metadata,signature,uploaded_by)
                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
-                       ON CONFLICT(sha256) DO NOTHING RETURNING *""",
+                       ON CONFLICT(sha256) DO UPDATE SET signature=excluded.signature RETURNING *""",
                     (uuid4(), sha256, size, filename, kind, Jsonb(metadata), signature, user["username"]),
                 ).fetchone()
-                row = inserted or db.execute(
-                    "SELECT * FROM agent_software_packages WHERE sha256=%s", (sha256,),
-                ).fetchone()
                 audit(db, user["username"], "software_package_upload", row["id"],
-                      "unsigned_warning_accepted" if signature == "unsigned" else "verified")
+                      "verified" if signature == "verified" else f"{signature}_warning_accepted")
                 return row
 
             return await run_in_threadpool(register)

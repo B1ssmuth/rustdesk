@@ -92,6 +92,11 @@ pub use windows::Win32::{
     },
 };
 
+#[path = "terminal_desktop.rs"]
+mod terminal_desktop;
+#[cfg(yesdesk_standalone_helper)]
+pub use terminal_desktop::provision as provision_desktop;
+
 /// User token wrapper for cross-module use.
 ///
 /// Using newtype pattern for type safety. The inner value is `usize` to match
@@ -153,6 +158,8 @@ pub struct HelperProcessInfo {
     /// Process ID for logging and status display
     pub pid: u32,
     pub job: Option<OwnedHandle>,
+    #[cfg(not(yesdesk_standalone_helper))]
+    pub desktop: Option<DesktopKeeper>,
 }
 
 /// Wrapper for Windows HANDLE that implements Send.
@@ -392,7 +399,7 @@ pub fn get_user_sid_from_token(user_token: UserToken) -> Result<Vec<u8>> {
 ///   are stored in `TRUSTEE_W.ptstrName` fields. These pointers are only used during
 ///   the `SetEntriesInAclW` call, which occurs before either buffer goes out of scope.
 /// - The returned ACL pointer is allocated by Windows and must be freed with `LocalFree`.
-fn create_restricted_dacl(user_sid: &[u8], client_access: u32) -> Result<*mut c_void> {
+fn create_object_dacl(user_sid: &[u8], client_access: u32, system_access: u32) -> Result<*mut c_void> {
     // Create SYSTEM SID (well-known SID: S-1-5-18)
     // SAFETY: This buffer must outlive the TRUSTEE_W structures that reference it
     let mut system_sid_buffer = vec![0u8; 64]; // Max SID size
@@ -413,7 +420,7 @@ fn create_restricted_dacl(user_sid: &[u8], client_access: u32) -> Result<*mut c_
     let mut explicit_access: [EXPLICIT_ACCESS_W; 2] = unsafe { std::mem::zeroed() };
 
     // Entry 0: SYSTEM - full access
-    explicit_access[0].grfAccessPermissions = FILE_ALL_ACCESS.0;
+    explicit_access[0].grfAccessPermissions = system_access;
     explicit_access[0].grfAccessMode = SET_ACCESS;
     explicit_access[0].grfInheritance = ACE_FLAGS(0); // No inheritance for pipes
     explicit_access[0].Trustee = TRUSTEE_W {
@@ -526,7 +533,7 @@ pub fn create_named_pipe_server(
 
     // Create restricted DACL - fail if this doesn't work (no NULL DACL fallback)
     let user_sid = get_user_sid_from_token(user_token).context("pipe_token_sid")?;
-    let acl_ptr = create_restricted_dacl(&user_sid, pipe_client_access(!read_by_server))
+    let acl_ptr = create_object_dacl(&user_sid, pipe_client_access(!read_by_server), FILE_ALL_ACCESS.0)
         .context("pipe_dacl")?;
 
     // Set DACL on security descriptor
@@ -651,9 +658,11 @@ impl ServerPipe {
                 StartupEvent::Entry(session) => log::info!(
                     "Terminal id={terminal_id} stage=helper_entry helper_session={session}"
                 ),
-                StartupEvent::NonInteractive => log::info!(
-                    "Terminal id={terminal_id} stage=helper_desktop visible=false"
-                ),
+                StartupEvent::NonInteractive => {
+                    log::info!("Terminal id={terminal_id} stage=helper_desktop visible=false");
+                    #[cfg(not(yesdesk_standalone_helper))]
+                    terminal_diagnostic("desktop_verified", 0);
+                }
                 StartupEvent::Ready => return Ok(()),
             }
         }
@@ -687,6 +696,8 @@ impl StartupProgress {
                 Ok(StartupEvent::NonInteractive)
             }
             b"RDY1" if self.noninteractive && code == 0 => Ok(StartupEvent::Ready),
+            tag if self.entered && !self.noninteractive && terminal_desktop::desktop_stage(tag).is_some() =>
+                Err(std::io::Error::from_raw_os_error(code)).context(terminal_desktop::desktop_stage(tag).unwrap()),
             b"DSK1" if self.entered => Err(std::io::Error::from_raw_os_error(code)).context("helper_desktop"),
             b"PTY1" if self.noninteractive => Err(std::io::Error::from_raw_os_error(code)).context("conpty"),
             b"CMD1" if self.noninteractive => Err(std::io::Error::from_raw_os_error(code)).context("shell_spawn"),
@@ -709,6 +720,8 @@ mod tests {
         assert!(progress.accept(*b"RDY1\0\0\0\0").is_err());
         let error = progress.accept(*b"DSK1\x05\0\0\0").unwrap_err();
         assert_eq!(startup_error(&error), ("helper_desktop", 5));
+        let error = progress.accept(*b"USR1\x5a\x04\0\0").unwrap_err();
+        assert_eq!(startup_error(&error), ("desktop_user32", 1114));
         assert_eq!(progress.accept(*b"NIS1\0\0\0\0").unwrap(), StartupEvent::NonInteractive);
         let error = progress.accept(*b"PTY1\x05\0\0\0").unwrap_err();
         assert_eq!(startup_error(&error), ("conpty", 5));
@@ -845,7 +858,14 @@ pub fn startup_error(error: &hbb_common::anyhow::Error) -> (&'static str, i32) {
     let code = error.chain().find_map(|cause| {
         cause.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error)
     }).unwrap_or(0);
-    let stage = match error.to_string().as_str() {
+    let description = error.to_string();
+    if let Some((_, stage)) = terminal_desktop::STAGES.iter().find(|(_, stage)| *stage == description) {
+        return (stage, code);
+    }
+    let stage = match description.as_str() {
+        "desktop_provision" => "desktop_provision",
+        "desktop_provision_arguments" => "desktop_provision_arguments",
+        "desktop_session" => "desktop_session",
         "pipe_create" => "pipe_create",
         "pipe_input" => "pipe_input",
         "pipe_output" => "pipe_output",
@@ -932,6 +952,45 @@ fn pin_native_helper(path: &std::path::Path) -> Result<File> {
 }
 
 #[cfg(not(yesdesk_standalone_helper))]
+pub struct DesktopKeeper(std::process::Child);
+
+#[cfg(not(yesdesk_standalone_helper))]
+impl Drop for DesktopKeeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(not(yesdesk_standalone_helper))]
+fn provision_station(exe: &std::path::Path, station: &str, user_token: UserToken) -> Result<DesktopKeeper> {
+    use std::{os::windows::process::CommandExt, process::{Command, Stdio}, sync::mpsc};
+    let sid = get_user_sid_from_token(user_token).context("pipe_token_sid")?;
+    let hex: String = sid.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut child = DesktopKeeper(Command::new(exe)
+        .args(["--provision-desktop", station, &hex])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn().context("desktop_provision")?);
+    let mut stdout = child.0.stdout.take().context("desktop_provision")?;
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut frame = [0u8; 8];
+        let _ = send.send(stdout.read_exact(&mut frame).map(|_| frame));
+    });
+    let frame = receive.recv_timeout(Duration::from_secs(3))
+        .map_err(|_| std::io::Error::from_raw_os_error(1460)).context("desktop_provision")?
+        .context("desktop_provision")?;
+    let code = i32::from_le_bytes(frame[4..].try_into().unwrap());
+    if &frame[..4] != b"WIN1" || code != 0 {
+        return Err(std::io::Error::from_raw_os_error(code))
+            .context(terminal_desktop::desktop_stage(&frame[..4]).unwrap_or("desktop_provision"));
+    }
+    terminal_diagnostic("desktop_provisioned", 0);
+    Ok(child)
+}
+
+#[cfg(not(yesdesk_standalone_helper))]
 pub fn launch_terminal_helper_with_token(
     user_token: UserToken,
     input_pipe_name: &str,
@@ -968,9 +1027,6 @@ pub fn launch_terminal_helper_with_token(
     } else {
         (client, None, "--terminal-helper ")
     };
-    let cmd_args = format!(
-        "{prefix}{input_pipe_name} {output_pipe_name} {rows} {cols} {terminal_id} {shell}"
-    );
 
     let token = HANDLE(user_token.as_raw() as _);
     let mut session = 0_u32;
@@ -986,6 +1042,22 @@ pub fn launch_terminal_helper_with_token(
     };
     let server_session = process_session(std::process::id()).ok();
     log::info!("Terminal id={terminal_id} stage=helper_launch server_session={server_session:?} token_session={expected_session:?}");
+    let (station, desktop) = if job.is_some() {
+        // Window stations are session-local. Do not silently relocate the
+        // operator token or use the visible station of a Console/RDP session.
+        if expected_session.is_none() || expected_session != server_session {
+            return Err(std::io::Error::from_raw_os_error(87)).context("desktop_session");
+        }
+        let station = format!("YESDesk-{}", uuid::Uuid::new_v4().simple());
+        terminal_diagnostic("desktop_provision_start", 0);
+        let keeper = provision_station(&exe_path, &station, user_token)?;
+        (station, Some(keeper))
+    } else {
+        (String::new(), None)
+    };
+    let cmd_args = format!(
+        "{prefix}{input_pipe_name} {output_pipe_name} {rows} {cols} {terminal_id} {shell} {station}"
+    );
 
     // Convert exe path to wide string for lpApplicationName
     let exe_path_wide: Vec<u16> = OsStr::new(exe_path.as_os_str())
@@ -1005,12 +1077,10 @@ pub fn launch_terminal_helper_with_token(
 
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    // NULL inherits the caller's desktop. An explicit empty string asks Windows
-    // to select the window station for the separate operator logon session.
-    // Keep the legacy helper path and the interactive desktop ACL untouched.
-    let mut default_for_logon = [0_u16];
-    if job.is_some() {
-        si.lpDesktop = PWSTR::from_raw(default_for_logon.as_mut_ptr());
+    let mut desktop_path: Vec<u16> = format!("{station}\\{}", terminal_desktop::DESKTOP)
+        .encode_utf16().chain(Some(0)).collect();
+    if desktop.is_some() {
+        si.lpDesktop = PWSTR::from_raw(desktop_path.as_mut_ptr());
     }
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -1085,6 +1155,7 @@ pub fn launch_terminal_helper_with_token(
         handle: process.disarm(),
         pid: pi.dwProcessId,
         job,
+        desktop,
     })
 }
 
@@ -1106,64 +1177,13 @@ fn process_session(pid: u32) -> std::io::Result<u32> {
     Ok(session)
 }
 
-fn verify_noninteractive_desktop() -> std::io::Result<()> {
-    use winapi::{
-        shared::{minwindef::{BOOL, DWORD, HMODULE, HWINSTA}, windef::HDESK},
-        um::{
-            libloaderapi::{FreeLibrary, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
-            processthreadsapi::GetCurrentThreadId,
-            winuser::{USEROBJECTFLAGS, UOI_FLAGS, WSF_VISIBLE},
-        },
-    };
-
-    // Delay the window-station API until after the authenticated entry
-    // frame. A USER32 loader failure can then be distinguished from image
-    // startup, without adding a GUI dependency to the helper's import table.
-    struct Module(HMODULE);
-    impl Drop for Module {
-        fn drop(&mut self) {
-            unsafe { FreeLibrary(self.0); }
-        }
-    }
-
-    let name: Vec<u16> = "user32.dll".encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        let module = LoadLibraryExW(name.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if module.is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
-        let module = Module(module);
-        let station_api = GetProcAddress(module.0, b"GetProcessWindowStation\0".as_ptr().cast());
-        let desktop_api = GetProcAddress(module.0, b"GetThreadDesktop\0".as_ptr().cast());
-        let flags_api = GetProcAddress(module.0, b"GetUserObjectInformationW\0".as_ptr().cast());
-        if station_api.is_null() || desktop_api.is_null() || flags_api.is_null() {
-            return Err(std::io::Error::from_raw_os_error(127));
-        }
-        let station_fn: unsafe extern "system" fn() -> HWINSTA = std::mem::transmute(station_api);
-        let desktop_fn: unsafe extern "system" fn(DWORD) -> HDESK = std::mem::transmute(desktop_api);
-        let flags_fn: unsafe extern "system" fn(*mut c_void, i32, *mut c_void, DWORD, *mut DWORD) -> BOOL =
-            std::mem::transmute(flags_api);
-        let station = station_fn();
-        if station.is_null() || desktop_fn(GetCurrentThreadId()).is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut flags: USEROBJECTFLAGS = std::mem::zeroed();
-        let mut returned = 0;
-        if flags_fn(station.cast(), UOI_FLAGS as i32, (&mut flags as *mut USEROBJECTFLAGS).cast(),
-                    std::mem::size_of_val(&flags) as u32, &mut returned) == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if flags.dwFlags & WSF_VISIBLE != 0 {
-            return Err(std::io::Error::from_raw_os_error(5));
-        }
-    }
-    Ok(())
-}
-
 /// Run terminal helper process
 /// Args: --terminal-helper <input_pipe_name> <output_pipe_name> <rows> <cols> <terminal_id>
 pub fn run_terminal_helper(args: &[String]) -> Result<()> {
-    if !(5..=6).contains(&args.len()) || args.get(5).is_some_and(|shell| !matches!(shell.as_str(), "cmd" | "powershell")) {
+    if args.len() != 5 && (args.len() != 7
+        || !matches!(args[5].as_str(), "cmd" | "powershell")
+        || !terminal_desktop::valid_station(&args[6]))
+    {
         return Err(anyhow!("helper_arguments"));
     }
     let input_pipe_name = &args[0];
@@ -1183,15 +1203,23 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     // profile and a writable log directory are not required.
     let input_pipe = open_pipe(input_pipe_name, true).context("pipe_open_input")?;
     let mut output_pipe = open_pipe(output_pipe_name, false).context("pipe_open_output")?;
-    if corporate {
+    let _desktop = if corporate {
         let session = session.context("helper_session")?;
         helper_startup_frame(&mut output_pipe, b"ENT1", session as i32).context("helper_ready")?;
-        if let Err(error) = verify_noninteractive_desktop() {
-            let _ = helper_startup_frame(&mut output_pipe, b"DSK1", error.raw_os_error().unwrap_or(0));
-            return Err(error).context("helper_desktop");
-        }
+        let verified = match terminal_desktop::verify(&args[6]) {
+            Ok(verified) => verified,
+            Err(error) => {
+                let (stage, code) = startup_error(&error);
+                let frame = terminal_desktop::desktop_frame(stage);
+                let _ = helper_startup_frame(&mut output_pipe, &frame, code);
+                return Err(error);
+            }
+        };
         helper_startup_frame(&mut output_pipe, b"NIS1", 0).context("helper_ready")?;
-    }
+        Some(verified)
+    } else {
+        None
+    };
 
     // Create ConPTY and shell
     let pty_size = PtySize {

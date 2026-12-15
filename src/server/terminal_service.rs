@@ -23,7 +23,7 @@ use super::terminal_helper::{
     create_named_pipe_server, encode_helper_message, encode_resize_message,
     helper_exit_error, is_helper_process_running, launch_terminal_helper_with_token, startup_error,
     wait_for_pipe_connection,
-    HelperProcessGuard, OwnedHandle, SendableHandle, WinCloseHandle, WinGetExitCodeProcess, WinTerminateProcess,
+    DesktopKeeper, HelperProcessGuard, OwnedHandle, SendableHandle, WinCloseHandle, WinGetExitCodeProcess, WinTerminateProcess,
     WinWaitForSingleObject, MSG_TYPE_DATA, PIPE_CONNECTION_TIMEOUT_MS, WIN_WAIT_OBJECT_0,
 };
 
@@ -607,6 +607,8 @@ pub struct TerminalSession {
     helper_process_handle: Option<SendableHandle>,
     #[cfg(windows)]
     helper_job: Option<OwnedHandle>,
+    #[cfg(windows)]
+    desktop_keeper: Option<DesktopKeeper>,
 }
 
 impl TerminalSession {
@@ -634,6 +636,8 @@ impl TerminalSession {
             helper_process_handle: None,
             #[cfg(windows)]
             helper_job: None,
+            #[cfg(windows)]
+            desktop_keeper: None,
         }
     }
 
@@ -651,6 +655,8 @@ impl TerminalSession {
         // Do not feed a newline into a revoked terminal's pending input.
         #[cfg(windows)]
         let corporate = self.helper_job.take().is_some();
+        #[cfg(windows)]
+        drop(self.desktop_keeper.take());
         #[cfg(not(windows))]
         let corporate = false;
 
@@ -1389,6 +1395,7 @@ impl TerminalServiceProxy {
         session.is_helper_mode = true;
         session.helper_process_handle = Some(SendableHandle::new(helper_raw_handle));
         session.helper_job = helper_process_info.job;
+        session.desktop_keeper = helper_process_info.desktop;
 
         let mut opened = TerminalOpened::new();
         opened.terminal_id = open.terminal_id;

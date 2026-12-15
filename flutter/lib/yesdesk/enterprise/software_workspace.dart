@@ -193,10 +193,15 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
       _uploadProgress = 0;
       _error = null;
     });
-    Future<Map> send({bool unsigned = false}) => widget.session.uploadInstaller(
+    Future<Map> send({String? confirmed}) => widget.session.uploadInstaller(
           '$_base/packages',
           File(path),
-          {'filename': name, if (unsigned) 'accept_unsigned': 'true'},
+          {
+            'filename': name,
+            if (confirmed == 'unsigned') 'accept_unsigned': 'true',
+            if (confirmed != null && confirmed != 'unsigned')
+              'accept_signature': confirmed,
+          },
           cancelled: cancel.future,
           onProgress: (progress) {
             if (mounted && !cancel.isCompleted)
@@ -212,17 +217,28 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
       try {
         package = await send();
       } on CorporateApiError catch (error) {
-        if (error.detail != 'msi_unsigned_confirmation_required') rethrow;
+        final warning = switch (error.detail) {
+          'msi_unsigned_confirmation_required' => 'unsigned',
+          'msi_signer_untrusted_confirmation_required' => 'signer_untrusted',
+          'msi_tsa_untrusted_confirmation_required' => 'tsa_untrusted',
+          'msi_signer_and_tsa_untrusted_confirmation_required' =>
+            'signer_and_tsa_untrusted',
+          _ => null,
+        };
+        if (warning == null) rethrow;
+        final explanation = warning == 'unsigned'
+            ? t('The installer has no digital signature. Verify its origin before uploading.',
+                'Цифровая подпись отсутствует. Проверьте происхождение установщика перед загрузкой.')
+            : t('The signature and file integrity were checked. The local certificate store does not trust the indicated chain. Confirm that you trust the source of this installer.',
+                'Подпись и целостность файла проверены. Указанная цепочка не является доверенной для локального хранилища сертификатов. Подтвердите, что доверяете источнику установщика.');
         if (!mounted ||
             cancel.isCompleted ||
-            !await _confirm(
-                t('Unsigned installer', 'Неподписанный установщик'),
-                t('The installer has no digital signature. Verify its origin before uploading.',
-                    'Цифровая подпись отсутствует. Проверьте происхождение установщика перед загрузкой.')))
+            !await _confirm(_signatureLabel(warning), explanation)) {
           return;
+        }
         if (!mounted || cancel.isCompleted) return;
         setState(() => _uploadProgress = 0);
-        package = await send(unsigned: true);
+        package = await send(confirmed: warning);
       }
       if (!mounted || cancel.isCompleted) return;
       setState(() {
@@ -305,6 +321,19 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
       if (mounted) setState(() => _dispatching = false);
     }
   }
+
+  String _signatureLabel(Object? signature) => switch (signature) {
+        'verified' => t('Signature verified', 'Подпись проверена'),
+        'signer_untrusted' =>
+          t('Signer chain is untrusted', 'Нет доверия к цепочке подписанта'),
+        'tsa_untrusted' =>
+          t('Timestamp chain is untrusted', 'Нет доверия к цепочке TSA'),
+        'signer_and_tsa_untrusted' => t(
+            'Signer and timestamp chains are untrusted',
+            'Нет доверия к цепочкам подписанта и TSA'),
+        'unsigned' => t('Unsigned', 'Без подписи'),
+        _ => t('Signature status unavailable', 'Статус подписи недоступен'),
+      };
 
   String _packageLabel(Map row) {
     final metadata = row['metadata'] as Map;
@@ -412,9 +441,7 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
                 Text([
                   (selected['metadata'] as Map)['publisher'],
                   '${((selected['size_bytes'] as num) / (1 << 20)).toStringAsFixed(1)} MiB',
-                  selected['signature'] == 'verified'
-                      ? t('Signature verified', 'Подпись проверена')
-                      : t('Unsigned', 'Без подписи'),
+                  _signatureLabel(selected['signature']),
                 ].whereType<String>().join(' · ')),
                 ExpansionTile(
                   title: Text(t('Package details', 'Подробности пакета')),

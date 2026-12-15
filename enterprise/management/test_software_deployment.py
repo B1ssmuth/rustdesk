@@ -47,10 +47,14 @@ class PackageInspectionTests(unittest.TestCase):
         cases = [
             ("", b"MSI file has no signature\n", 1, False),
             ("\x05DigitalSignature", b"Signature Index: 0\nSignature verification: ok\n", 0, True),
-            ("\x05DigitalSignature", b"Certificate verify error\n", 1, "msi_signature_untrusted"),
+            ("\x05DigitalSignature", b"Signature Index: 0\nCertificate verify error\nSignature verification: failed\n",
+             1, "signer_untrusted"),
             ("\x05DigitalSignature", b"Certificate verify error\nmismatch!!!\n", 1, "msi_signature_invalid"),
-            ("\x05DigitalSignature", b"Certificate verify error\nTimestamp Server Signature verification: failed\n",
-             1, "msi_timestamp_untrusted"),
+            ("\x05DigitalSignature", b"Signature Index: 0\nCertificate verify error\n"
+             b"Timestamp Server Signature verification: failed\nSignature verification: ok\n", 0, "tsa_untrusted"),
+            ("\x05DigitalSignature", b"Signature Index: 0\nCertificate verify error\n"
+             b"Timestamp Server Signature verification: failed\nSignature verification: failed\n", 1, "signer_and_tsa_untrusted"),
+            ("\x05DigitalSignature", b"Certificate verify error\nCertificate revoked\n", 1, "msi_signature_invalid"),
             ("\x05DigitalSignature", b"Signature Index: 0\nSignature verification: ok\n"
              b"Timestamp Server Signature verification: failed\n", 0, "msi_timestamp_invalid"),
             ("\x05DigitalSignature", b"MSI file has no signature\n", 1, "msi_signature_invalid"),
@@ -60,9 +64,18 @@ class PackageInspectionTests(unittest.TestCase):
                 stdout.write(output)
                 return subprocess.CompletedProcess(args, status)
             with self.subTest(expected=expected), patch("software_deployment.command", return_value=streams), \
-                    patch("software_deployment.subprocess.run", side_effect=run):
+                    patch("software_deployment.subprocess.run", side_effect=run), \
+                    patch("software_deployment.verify_without_ca") as proof:
                 if isinstance(expected, bool):
                     self.assertIs(verify_signature(Path("fixture.msi")), expected)
+                    proof.assert_not_called()
+                elif expected.endswith("_untrusted"):
+                    self.assertEqual(verify_signature(Path("fixture.msi")), expected)
+                    proof.assert_called_once_with(Path("fixture.msi"), output)
+                    proof.side_effect = HTTPException(422, "msi_signature_invalid")
+                    with self.assertRaises(HTTPException) as error:
+                        verify_signature(Path("fixture.msi"))
+                    self.assertEqual(error.exception.detail, "msi_signature_invalid")
                 else:
                     with self.assertRaises(HTTPException) as error:
                         verify_signature(Path("fixture.msi"))
@@ -111,12 +124,24 @@ class AgentSoftwareTests(unittest.TestCase):
                                          headers=upload).status_code, 404)
             self.assertEqual(client.post(path, headers={**upload, "Content-Length": "536870913"},
                                          params=params, content=data).status_code, 413)
+            for state in ("signer_untrusted", "tsa_untrusted", "signer_and_tsa_untrusted"):
+                inspect.return_value = (metadata, state)
+                new_bytes = state.encode()
+                pending = client.post(path, headers=upload, params=params, content=new_bytes)
+                self.assertEqual(pending.status_code, 409)
+                self.assertEqual(pending.json()["detail"], f"msi_{state}_confirmation_required")
+                self.assertFalse((private / (hashlib.sha256(new_bytes).hexdigest() + ".msi")).exists())
+                result = client.post(path, headers=upload, params={**params, "accept_signature": state}, content=new_bytes)
+                self.assertEqual(result.status_code, 201, result.text)
+                self.assertEqual(result.json()["signature"], state)
             inspect.side_effect = lambda *_: (setattr(roles, "return_value", {"workstations"}) or (metadata, "unsigned"))
             self.assertEqual(client.post(path, headers=upload, params=params, content=b"revoked").status_code, 403)
         with psycopg.connect(database_url()) as db:
-            self.assertEqual(db.execute("SELECT outcome FROM audit WHERE action='software_package_upload' "
-                                        "AND actor=%s LIMIT 1", (f"ad:{username}",)).fetchone()[0],
-                             "unsigned_warning_accepted")
+            outcomes = {value for value, in db.execute(
+                "SELECT outcome FROM audit WHERE action='software_package_upload' AND actor=%s", (f"ad:{username}",)
+            )}
+            self.assertEqual(outcomes, {"unsigned_warning_accepted", "signer_untrusted_warning_accepted",
+                                       "tsa_untrusted_warning_accepted", "signer_and_tsa_untrusted_warning_accepted"})
 
 
 if __name__ == "__main__":

@@ -22,7 +22,15 @@ fn main() {
         std::process::exit(helper_exit_status("helper_bootstrap", code));
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.len() != 6 {
+    if let [mode, station, sid] = args.as_slice() {
+        if mode == "--provision-desktop" {
+            if terminal_helper::provision_desktop(station, sid).is_err() {
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
+    if args.len() != 7 {
         std::process::exit(helper_exit_status("helper_arguments", 0));
     }
     if let Err(error) = run_terminal_helper(&args) {

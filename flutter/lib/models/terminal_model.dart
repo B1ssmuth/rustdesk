@@ -523,6 +523,21 @@ class TerminalModel with ChangeNotifier {
           'pipe_pid_input' ||
           'pipe_pid_output' =>
             'yesdesk_terminal_pipe',
+          'desktop_user32' ||
+          'desktop_exports' ||
+          'desktop_station' ||
+          'desktop_thread' ||
+          'desktop_flags' ||
+          'desktop_visible' ||
+          'desktop_name' ||
+          'desktop_create_station' ||
+          'desktop_select_station' ||
+          'desktop_create_thread' ||
+          'desktop_provision' ||
+          'desktop_provision_identity' ||
+          'desktop_provision_arguments' ||
+          'desktop_provision_acl' ||
+          'desktop_session' => 'yesdesk_terminal_helper',
           'helper_loader' => 'yesdesk_terminal_helper_integrity',
           'helper_exit' ||
           'helper_arguments' ||
