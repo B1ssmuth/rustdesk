@@ -537,6 +537,7 @@ class TerminalModel with ChangeNotifier {
           'desktop_provision_identity' ||
           'desktop_provision_arguments' ||
           'desktop_provision_acl' ||
+          'desktop_logon_sid' ||
           'desktop_session' => 'yesdesk_terminal_helper',
           'helper_loader' => 'yesdesk_terminal_helper_integrity',
           'helper_exit' ||

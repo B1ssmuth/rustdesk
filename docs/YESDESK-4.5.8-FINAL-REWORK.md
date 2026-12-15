@@ -164,28 +164,13 @@ curl --fail --silent --show-error '<внешняя-база-URL-Management>/heal
 
 ### Терминал
 
-Сначала можно собрать только helper на Windows командой ниже. В одобренной лабораторной консоли **LocalSystem** запустите пробу создания станции. Для пробы нужен SID доменного оператора. Она создаёт оконные объекты, читает ответ helper и закрывает процесс. Приёмка CMD и PowerShell выполняется отдельно через корпоративное подключение.
+Соберите только helper для проверки сборки на Windows. Для проверки с персональным токеном используйте штатное корпоративное подключение по сценарию из [инструкции повторной приёмки](YESDESK-4.5.8-WORKSTATION-ACCEPTANCE.md).
 
 ```powershell
 cargo +1.75.0 build --locked --release --manifest-path tools/terminal-helper/Cargo.toml --target-dir target
-$sid = [Security.Principal.SecurityIdentifier]::new('<SID_доменного_оператора>')
-$bytes = [byte[]]::new($sid.BinaryLength)
-$sid.GetBinaryForm($bytes, 0)
-$probe = [Diagnostics.ProcessStartInfo]::new((Resolve-Path .\target\release\YesDeskTerminalHelper.exe).Path)
-$probe.UseShellExecute = $false
-$probe.CreateNoWindow = $true
-$probe.RedirectStandardOutput = $true
-$probe.RedirectStandardInput = $true
-@('--provision-desktop', ('YESDesk-' + [guid]::NewGuid().ToString('N')), [Convert]::ToHexString($bytes)) | ForEach-Object { $probe.ArgumentList.Add($_) }
-$process = [Diagnostics.Process]::Start($probe)
-$process.StandardInput.Close()
-if (!$process.WaitForExit(6000)) { $process.Kill(); throw 'Desktop provisioning timed out' }
-$reader = [IO.BinaryReader]::new($process.StandardOutput.BaseStream)
-[pscustomobject]@{ Frame = [Text.Encoding]::ASCII.GetString($reader.ReadBytes(4)); Windows = $reader.ReadInt32(); Exit = $process.ExitCode }
-$process.Dispose()
 ```
 
-Ответ `WIN1` с кодом 0 означает, что LocalSystem создал приватные оконную станцию и рабочий стол. `USR1` означает сбой загрузки USER32, `SCT1` — сбой создания станции, `SEL1` — сбой её выбора, `DCT1` — сбой создания рабочего стола. `IDN1` означает, что контекст провизионера не подтверждён как LocalSystem.
+Команда `--provision-desktop` принимает бинарный Logon SID конкретного входа Windows в шестнадцатеричном виде. SID доменной учётной записи для неё больше не подходит. Проба создания объектов от LocalSystem проверяет только провизионер. CMD и PowerShell проверяются после входа оператора через Management и проверки персонального токена Windows.
 
 После установки Client запустите CMD и PowerShell с Console, RDP и заблокированным рабочим столом. Проверьте `whoami`, кириллицу, закрытие оболочки и отзыв доступа. В журнале ожидаются `desktop_provisioned`, успешные проверки PID обоих каналов, `desktop_verified` и `shell_ready`. `desktop_session` означает, что сеанс токена оператора отличается от сеанса запускающей службы. `desktop_user32` локализует сбой до загрузки USER32, `desktop_flags` и `desktop_name` относятся к проверке уже подключённых объектов. Файл журнала остаётся в `%windir%\System32\LogFiles\YESDesk-Terminal.log`.
 

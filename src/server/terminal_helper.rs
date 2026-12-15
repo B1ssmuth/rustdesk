@@ -866,6 +866,7 @@ pub fn startup_error(error: &hbb_common::anyhow::Error) -> (&'static str, i32) {
         "desktop_provision" => "desktop_provision",
         "desktop_provision_arguments" => "desktop_provision_arguments",
         "desktop_session" => "desktop_session",
+        "desktop_logon_sid" => "desktop_logon_sid",
         "pipe_create" => "pipe_create",
         "pipe_input" => "pipe_input",
         "pipe_output" => "pipe_output",
@@ -963,9 +964,33 @@ impl Drop for DesktopKeeper {
 }
 
 #[cfg(not(yesdesk_standalone_helper))]
+fn terminal_logon_sid(user_token: UserToken) -> Result<Vec<u8>> {
+    use windows::Win32::Security::{TokenLogonSid, TOKEN_GROUPS};
+    let handle = HANDLE(user_token.as_raw() as _);
+    let mut length = 0;
+    let _ = unsafe { GetTokenInformation(handle, TokenLogonSid, None, 0, &mut length) };
+    if length < std::mem::size_of::<TOKEN_GROUPS>() as u32 || length > 1024 {
+        return Err(std::io::Error::last_os_error()).context("desktop_logon_sid");
+    }
+    // TOKEN_GROUPS contains pointers and must be aligned on x64.
+    let mut buffer = vec![0usize; (length as usize + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>()];
+    unsafe { GetTokenInformation(handle, TokenLogonSid, Some(buffer.as_mut_ptr().cast()), length, &mut length) }
+        .map_err(win32_io).context("desktop_logon_sid")?;
+    let groups = unsafe { &*buffer.as_ptr().cast::<TOKEN_GROUPS>() };
+    let entry = groups.Groups[0];
+    const SE_GROUP_LOGON_ID: u32 = 0xC000_0000;
+    if groups.GroupCount != 1 || entry.Attributes & SE_GROUP_LOGON_ID != SE_GROUP_LOGON_ID ||
+        entry.Sid.0.is_null() || unsafe { GetLengthSid(entry.Sid) } != 20
+    {
+        return Err(std::io::Error::from_raw_os_error(1337)).context("desktop_logon_sid");
+    }
+    Ok(unsafe { std::slice::from_raw_parts(entry.Sid.0.cast::<u8>(), 20) }.to_vec())
+}
+
+#[cfg(not(yesdesk_standalone_helper))]
 fn provision_station(exe: &std::path::Path, station: &str, user_token: UserToken) -> Result<DesktopKeeper> {
     use std::{os::windows::process::CommandExt, process::{Command, Stdio}, sync::mpsc};
-    let sid = get_user_sid_from_token(user_token).context("pipe_token_sid")?;
+    let sid = terminal_logon_sid(user_token)?;
     let hex: String = sid.iter().map(|byte| format!("{byte:02x}")).collect();
     let mut child = DesktopKeeper(Command::new(exe)
         .args(["--provision-desktop", station, &hex])

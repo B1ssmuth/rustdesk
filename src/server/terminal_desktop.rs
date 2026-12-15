@@ -121,13 +121,13 @@ fn create(station: &str, sid: &str) -> Result<User32> {
             minwinbase::SECURITY_ATTRIBUTES,
         },
     };
-    if !valid_station(station) || sid.len() != 56 || !sid.bytes().all(|c| c.is_ascii_hexdigit()) {
+    if !valid_station(station) || sid.len() != 40 || !sid.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(anyhow!("desktop_provision_arguments"));
     }
     let operator: Vec<u8> = (0..sid.len()).step_by(2)
         .map(|i| u8::from_str_radix(&sid[i..i+2], 16)).collect::<std::result::Result<_, _>>()?;
-    // A domain user SID is binary revision 1 with five subauthorities.
-    if operator[..12] != [1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0]
+    // A Windows logon SID is S-1-5-5-X-Y and identifies only this logon.
+    if operator[..12] != [1, 3, 0, 0, 0, 0, 0, 5, 5, 0, 0, 0]
         || !unsafe { windows::Win32::Security::IsValidSid(windows::Win32::Security::PSID(operator.as_ptr() as _)) }.as_bool()
     {
         return Err(anyhow!("desktop_provision_arguments"));
@@ -169,9 +169,10 @@ fn create(station: &str, sid: &str) -> Result<User32> {
     let select_station = api!(module, SetProcessWindowStation, unsafe extern "system" fn(HWINSTA) -> i32);
     let create_desktop = api!(module, CreateDesktopW,
         unsafe extern "system" fn(*const u16, *const u16, *mut std::ffi::c_void, u32, u32, *mut SECURITY_ATTRIBUTES) -> HDESK);
-    // Exclude the interactive switching, screen reading, hooks and journaling rights.
-    let station_acl = Acl(create_object_dacl(&operator,
-        READ_CONTROL | WINSTA_READATTRIBUTES | WINSTA_ACCESSGLOBALATOMS | WINSTA_ENUMDESKTOPS | WINSTA_ENUMERATE,
+    // USER32 initialization and console children need the standard station
+    // and desktop rights on these private objects. Grant them only to the
+    // authenticated Logon SID. The station is not the interactive WinSta0.
+    let station_acl = Acl(create_object_dacl(&operator, WINSTA_ALL_ACCESS | READ_CONTROL,
         GENERIC_ALL_ACCESS).context("desktop_provision_acl")?);
     let mut descriptor = windows::Win32::Security::SECURITY_DESCRIPTOR::default();
     let mut attrs = security_attributes(&station_acl, &mut descriptor).context("desktop_provision_acl")?;
@@ -184,9 +185,7 @@ fn create(station: &str, sid: &str) -> Result<User32> {
     if unsafe { select_station(handle) } == 0 {
         return Err(io::Error::last_os_error()).context("desktop_select_station");
     }
-    let desktop_acl = Acl(create_object_dacl(&operator,
-        READ_CONTROL | DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU |
-            DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE,
+    let desktop_acl = Acl(create_object_dacl(&operator, GENERIC_ALL_ACCESS,
         GENERIC_ALL_ACCESS).context("desktop_provision_acl")?);
     let mut descriptor = windows::Win32::Security::SECURITY_DESCRIPTOR::default();
     let mut attrs = security_attributes(&desktop_acl, &mut descriptor).context("desktop_provision_acl")?;
