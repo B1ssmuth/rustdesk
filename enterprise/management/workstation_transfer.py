@@ -15,6 +15,18 @@ import agent_software
 LIMIT = 64 * 1024 * 1024
 LIFETIME = 180
 
+MAX_LIMIT = 4 * 1024**3
+
+
+def limit():
+    value = os.getenv("YESDESK_WORKSTATION_TRANSFER_MAX_MIB", "64")
+    if not value.isascii() or not value.isdecimal() or len(value) > 4:
+        raise HTTPException(503, "file_transfer_policy_invalid")
+    configured = int(value) * 1024**2
+    if not 1024**2 <= configured <= MAX_LIMIT:
+        raise HTTPException(503, "file_transfer_policy_invalid")
+    return configured
+
 
 def directory():
     root = agent_software.directory().parent / "workstation-transfers"
@@ -43,7 +55,7 @@ def maintain(root):
                 total += stats.st_size
         except FileNotFoundError:
             pass
-    if total > 3 * LIMIT:
+    if total > 3 * limit():
         raise HTTPException(429, "file_storage_busy")
 
 
@@ -67,12 +79,12 @@ def cleanup(db):
         pass
 
 
-def size_header(request):
+def size_header(request, maximum):
     length = request.headers.get("content-length", "")
-    if not length.isascii() or not length.isdecimal() or len(length) > 9:
+    if not length.isascii() or not length.isdecimal() or len(length) > 10:
         raise HTTPException(411, "file_length_required")
     size = int(length)
-    if size > LIMIT:
+    if size > maximum:
         raise HTTPException(413, "file_too_large")
     return size
 
@@ -90,7 +102,7 @@ async def stage(request, job_id: UUID, size: int, db, verify):
     with tempfile.NamedTemporaryFile(dir=root, suffix=".part", delete=False) as output:
         try:
             try:
-                async with asyncio.timeout(50):
+                async with asyncio.timeout(80):
                     async for chunk in request.stream():
                         received += len(chunk)
                         if received > size:

@@ -9,6 +9,7 @@ param(
     [Parameter(ParameterSetName = 'Diagnostic')][switch] $Diagnostic,
     [Parameter(Mandatory, ParameterSetName = 'Build')][switch] $Build,
     [Parameter(ParameterSetName = 'Build')][string] $ResumeRun,
+    [Parameter(ParameterSetName = 'Build')][switch] $Cleanup,
     [Parameter(ParameterSetName = 'Build')][string] $EnterpriseConfig,
     [Parameter(Mandatory, ParameterSetName = 'Bridge')][switch] $BridgeOnly
 )
@@ -236,6 +237,14 @@ with tarfile.open(archive) as snapshot:
         Write-Host "Verified Windows x64 artifacts: $output"
     } finally {
         Pop-Location
+    }
+    if ($Cleanup) {
+        try {
+            Copy-Item -LiteralPath (Join-Path $packaging 'msbuild.binlog') -Destination (Join-Path $run "msbuild-$stamp.binlog")
+            Clear-YesDeskBuildIntermediates $run @($source, $archive, $packaging)
+        } catch {
+            Write-Warning "Verified artifacts remain at $output. Cleanup incomplete: $_"
+        }
     }
 } catch {
     Write-Host "Build stopped: $_" -ForegroundColor Red

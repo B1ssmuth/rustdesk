@@ -1,5 +1,5 @@
 #Requires -Version 7.2
-param([string] $Root)
+param([string] $Root, [switch] $Cleanup)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -53,6 +53,14 @@ try {
     $checksum = (Get-FileHash -LiteralPath $msi.FullName).Hash.ToLowerInvariant()
     "$checksum  $($msi.Name)" | Set-Content -LiteralPath (Join-Path $packages 'SHA256SUMS.txt') -Encoding ascii
     Write-Host "Verified Windows service MSI: $($msi.FullName)"
+    if ($Cleanup) {
+        try {
+            Clear-YesDeskBuildIntermediates $run @($agentProject, $wixProject, $agent, $extract)
+        } catch {
+            Write-Warning "Verified artifacts remain at $packages. Cleanup incomplete: $_"
+        }
+    }
+
 } finally {
     Stop-Transcript | Out-Null
 }

@@ -473,8 +473,8 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
           'Файл изменился после открытия.'),
       'file_transfer' =>
         text('The file transfer failed.', 'Не удалось передать файл.'),
-      'file_too_large' =>
-        text('The transfer limit is 64 MiB.', 'Ограничение передачи — 64 МиБ.'),
+      'file_too_large' => text('The file exceeds the configured size limit.',
+          'Размер файла превышает установленный предел.'),
       'file_scope' => text(
           'This directory is outside the managed file area or its ACL is unsafe.',
           'Папка находится вне управляемой области или имеет небезопасные права доступа.'),

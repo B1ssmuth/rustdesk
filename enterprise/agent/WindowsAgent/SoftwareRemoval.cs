@@ -173,7 +173,7 @@ static partial class NativeOperations
                     }
                     // MSI executes the machine registration by ProductCode. No command or path
                     // from the uninstall tree is used. EXE removals still require the trusted root.
-                    if (!TrustedRegistryEntry(entry, protectsChildren: !installedMsi) || !msi && !trustedRoot)
+                    if (!TrustedRegistryEntry(entry, protectsChildren: false) || !msi && !trustedRoot)
                     {
                         if (product.HasValue) blockedProducts.Add(guid);
                         blocked?.Add(new(name, version, publisher, "untrusted_registration", product));
@@ -255,7 +255,7 @@ static partial class NativeOperations
             System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant) &&
         publisher.Equals("Igor Pavlov", StringComparison.OrdinalIgnoreCase);
 
-    private static (string Id, string Folder, string Executable)? BuiltInUninstaller(string name, string publisher)
+    internal static (string Id, string Folder, string Executable)? BuiltInUninstaller(string name, string publisher)
     {
         if (IsSevenZip(name, publisher)) return ("7zip", "7-Zip", "Uninstall.exe");
         if (publisher.Equals("Notepad++ Team", StringComparison.OrdinalIgnoreCase) &&
@@ -263,6 +263,10 @@ static partial class NativeOperations
                 @"\ANotepad\+\+(?: [\d.]+)?(?: \((?:32-bit|64-bit|x86|x64|arm64)\))?\z",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant))
             return ("notepad-plus-plus", "Notepad++", "uninstall.exe");
+        // The VideoLAN NSIS installer registers this exact uninstaller in Program Files.
+        if (publisher.Equals("VideoLAN", StringComparison.OrdinalIgnoreCase) &&
+            name.Equals("VLC media player", StringComparison.OrdinalIgnoreCase))
+            return ("vlc", Path.Combine("VideoLAN", "VLC"), "uninstall.exe");
         return null;
     }
 

@@ -415,6 +415,7 @@ class CorporateSession extends ChangeNotifier {
 
   Future<void> downloadWorkstationFile(String path, File destination,
       {required Future<void> cancelled,
+      required int maxBytes,
       required void Function(double, int) onProgress}) async {
     final generation = _generation;
     if (_refreshToken != null && _needsRenewal) await _renew();
@@ -443,7 +444,7 @@ class CorporateSession extends ChangeNotifier {
         throw CorporateApiError(response.statusCode);
       final size = response.contentLength;
       final expected = response.headers.value('X-Yesdesk-File-SHA256');
-      if (size < 0 || size > 64 * 1024 * 1024 || expected == null) {
+      if (size < 0 || size > maxBytes || expected == null) {
         throw const FormatException('Invalid transfer');
       }
       final writer = await temporary.open(mode: FileMode.writeOnly);

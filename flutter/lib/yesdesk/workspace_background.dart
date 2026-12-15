@@ -8,36 +8,59 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../models/platform_model.dart';
+import 'theme.dart';
 
 final workspaceBackground = WorkspaceBackground();
 
 class WorkspaceBackground extends ChangeNotifier {
   static const _prefix = 'yesdesk-background-';
   static const _limit = 20 * 1024 * 1024;
-  static const _sources = ['standard', 'slate', 'sand', 'custom'];
+  static const _sources = ['standard', 'yes', 'custom'];
+  static const _fits = {
+    'contain': BoxFit.contain,
+    'cover': BoxFit.cover,
+    'center': BoxFit.none
+  };
 
-  String get source {
-    final value = bind.mainGetLocalOption(key: '${_prefix}source');
+  String _key(String key, [Brightness? brightness]) =>
+      '$_prefix${brightness == null ? '' : '${brightness.name}-'}$key';
+
+  String source(Brightness brightness) {
+    final preference = bind.mainGetLocalOption(key: _key('source', brightness));
+    final value = preference.isEmpty
+        ? bind.mainGetLocalOption(key: _key('source'))
+        : preference;
     return _sources.contains(value) ? value : 'standard';
   }
 
-  double get darkness => _fraction('darkness', .15);
-  double get opacity => _fraction('opacity', .35);
-  String get imagePath => bind.mainGetLocalOption(key: '${_prefix}path');
+  double intensity(Brightness brightness) =>
+      _number('intensity', brightness, .15, 1);
+  double panelOpacity(Brightness brightness) =>
+      _number('panel', brightness, .95, 1);
+  double blur(Brightness brightness) => _number('blur', brightness, 4, 20);
 
-  double _fraction(String key, double fallback) {
-    final value = double.tryParse(bind.mainGetLocalOption(key: '$_prefix$key'));
+  String fit(Brightness brightness) {
+    final value = bind.mainGetLocalOption(key: _key('fit', brightness));
+    return _fits.containsKey(value) ? value : 'cover';
+  }
+
+  String get imagePath => bind.mainGetLocalOption(key: _key('path'));
+
+  double _number(
+      String key, Brightness brightness, double fallback, double maximum) {
+    final value =
+        double.tryParse(bind.mainGetLocalOption(key: _key(key, brightness)));
     return value != null && value.isFinite
-        ? value.clamp(0, 1).toDouble()
+        ? value.clamp(0, maximum).toDouble()
         : fallback;
   }
 
-  Future<void> set(String key, String value) async {
-    await bind.mainSetLocalOption(key: '$_prefix$key', value: value);
+  Future<void> set(String key, String value, [Brightness? brightness]) async {
+    await bind.mainSetLocalOption(key: _key(key, brightness), value: value);
     notifyListeners();
   }
 
-  Future<void> chooseImage() async {
+  Future<void> chooseImage(Brightness brightness) async {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['jpg', 'jpeg', 'png', 'webp'],
@@ -76,16 +99,20 @@ class WorkspaceBackground extends ChangeNotifier {
         directory.path, '${DateTime.now().microsecondsSinceEpoch}.image'));
     await file.writeAsBytes(bytes, flush: true);
     await set('path', file.path);
-    await set('source', 'custom');
+    await set('source', 'custom', brightness);
     await _removeOwnedImage(old, directory.path);
   }
 
   Future<void> clear() async {
     final old = imagePath;
-    await set('source', '');
-    await set('path', '');
-    await set('opacity', '');
-    await set('darkness', '');
+    await bind.mainSetLocalOption(key: _key('source'), value: '');
+    await bind.mainSetLocalOption(key: _key('path'), value: '');
+    for (final brightness in Brightness.values) {
+      for (final key in ['source', 'intensity', 'panel', 'blur', 'fit']) {
+        await bind.mainSetLocalOption(key: _key(key, brightness), value: '');
+      }
+    }
+    notifyListeners();
     final support = await getApplicationSupportDirectory();
     await _removeOwnedImage(old, p.join(support.path, 'background'));
   }
@@ -102,38 +129,67 @@ class WorkspaceBackground extends ChangeNotifier {
   }
 
   Widget backdrop(BuildContext context,
-      {required bool preview, required Widget child}) {
+      {Brightness? brightness, required Widget child}) {
     return ListenableBuilder(
       listenable: this,
       child: child,
       builder: (context, content) {
-        final source = this.source;
-        if (source == 'standard') return content!;
-        final surface = Theme.of(context).colorScheme.surface;
+        final base = Theme.of(context);
+        final appearance = brightness ?? base.brightness;
+        final theme = appearance == base.brightness
+            ? base
+            : YesDeskTheme.apply(ThemeData(brightness: appearance));
+        final surface = theme.colorScheme.surface;
+        final selection = source(appearance);
         final path = imagePath;
-        return Stack(fit: StackFit.expand, children: [
-          if (source == 'custom' && path.isNotEmpty)
-            Image.file(File(path),
-                fit: BoxFit.cover,
+        if (selection == 'standard') return Theme(data: theme, child: content!);
+        final image = selection == 'custom' && path.isNotEmpty
+            ? Image.file(File(path),
+                fit: _fits[fit(appearance)],
                 excludeFromSemantics: true,
                 errorBuilder: (_, __, ___) => ColoredBox(color: surface))
-          else
-            DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: source == 'sand'
-                      ? const [Color(0xffddd7ca), Color(0xff908778)]
-                      : const [Color(0xffd5dae0), Color(0xff697482)],
+            : Center(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    'YES',
+                    style: TextStyle(
+                      color: theme.colorScheme.onSurface,
+                      fontWeight: FontWeight.w900,
+                      fontSize: 220,
+                      letterSpacing: 12,
+                    ),
+                    semanticsLabel: '',
+                  ),
                 ),
-              ),
+              );
+        final sigma = blur(appearance);
+        final opacity = panelOpacity(appearance);
+        final panelTheme = theme.copyWith(
+          scaffoldBackgroundColor: surface.withOpacity(opacity),
+          canvasColor: theme.canvasColor.withOpacity(opacity),
+          cardColor: theme.cardColor.withOpacity(opacity),
+          cardTheme: theme.cardTheme.copyWith(
+            color:
+                (theme.cardTheme.color ?? theme.cardColor).withOpacity(opacity),
+          ),
+        );
+        return Stack(fit: StackFit.expand, children: [
+          ColoredBox(color: surface),
+          ExcludeSemantics(
+            child: Opacity(
+              opacity: intensity(appearance),
+              child: ClipRect(
+                  child: sigma == 0
+                      ? image
+                      : ImageFiltered(
+                          imageFilter:
+                              ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+                          child: image,
+                        )),
             ),
-          ColoredBox(color: Colors.black.withOpacity(darkness)),
-          ColoredBox(
-              color: surface
-                  .withOpacity(preview ? 1 - opacity : 1 - opacity * .45)),
-          content!,
+          ),
+          Theme(data: panelTheme, child: content!),
         ]);
       },
     );
@@ -152,6 +208,7 @@ class WorkspaceBackgroundSettings extends StatefulWidget {
 class _WorkspaceBackgroundSettingsState
     extends State<WorkspaceBackgroundSettings> {
   bool _busy = false;
+  Brightness? _selectedTheme;
   String? _error;
 
   Future<void> _change(Future<void> Function() action) async {
@@ -175,28 +232,44 @@ class _WorkspaceBackgroundSettingsState
   Widget build(BuildContext context) {
     final t = widget.text;
     final background = workspaceBackground;
+    final brightness = _selectedTheme ?? Theme.of(context).brightness;
     return ListenableBuilder(
       listenable: background,
       builder: (context, _) => Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          SegmentedButton<Brightness>(
+            segments: [
+              ButtonSegment(
+                  value: Brightness.light, label: Text(t('Light', 'Светлая'))),
+              ButtonSegment(
+                  value: Brightness.dark, label: Text(t('Dark', 'Тёмная'))),
+            ],
+            selected: {brightness},
+            onSelectionChanged: _busy
+                ? null
+                : (value) => setState(() => _selectedTheme = value.single),
+          ),
+          const SizedBox(height: 8),
           Wrap(spacing: 8, runSpacing: 4, children: [
             for (final (source, label) in [
               ('standard', t('Standard', 'Стандартный')),
-              ('slate', t('Slate', 'Сланцевый')),
-              ('sand', t('Sand', 'Песочный')),
+              ('yes', t('Corporate YES', 'Корпоративный YES')),
               if (background.imagePath.isNotEmpty)
                 ('custom', t('My image', 'Моё изображение')),
             ])
               ChoiceChip(
                 label: Text(label),
-                selected: source == background.source,
+                selected: source == background.source(brightness),
                 onSelected: _busy
                     ? null
-                    : (_) => _change(() => background.set('source', source)),
+                    : (_) => _change(
+                        () => background.set('source', source, brightness)),
               ),
             TextButton(
-              onPressed: _busy ? null : () => _change(background.chooseImage),
+              onPressed: _busy
+                  ? null
+                  : () => _change(() => background.chooseImage(brightness)),
               child: Text(t('Choose an image', 'Выбрать изображение')),
             ),
             TextButton(
@@ -205,30 +278,82 @@ class _WorkspaceBackgroundSettingsState
             ),
           ]),
           if (_error != null) Text(_error!),
-          if (background.source != 'standard') ...[
+          if (background.source(brightness) != 'standard') ...[
             SizedBox(
-              height: 110,
+              height: 128,
               width: double.infinity,
-              child: background.backdrop(context,
-                  preview: true,
-                  child: Center(child: Text(t('Preview', 'Предпросмотр')))),
+              child: background.backdrop(
+                context,
+                brightness: brightness,
+                child: Center(
+                  child: Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Wrap(
+                        spacing: 12,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(t('Preview', 'Предпросмотр')),
+                          FilledButton(
+                              onPressed: null,
+                              child: Text(t('Connect', 'Подключить'))),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
-            for (final (key, label, value) in [
-              ('darkness', t('Darkness', 'Затемнение'), background.darkness),
+            if (background.source(brightness) == 'custom')
+              DropdownButton<String>(
+                value: background.fit(brightness),
+                onChanged: _busy
+                    ? null
+                    : (value) {
+                        if (value != null)
+                          background.set('fit', value, brightness);
+                      },
+                items: [
+                  DropdownMenuItem(
+                      value: 'contain', child: Text(t('Fit', 'Вписать'))),
+                  DropdownMenuItem(
+                      value: 'cover', child: Text(t('Fill', 'Заполнить'))),
+                  DropdownMenuItem(
+                      value: 'center', child: Text(t('Center', 'По центру'))),
+                ],
+              ),
+            for (final (key, label, value, max) in [
               (
-                'opacity',
-                t('Image opacity', 'Непрозрачность изображения'),
-                background.opacity
+                'intensity',
+                t('Image intensity', 'Интенсивность изображения'),
+                background.intensity(brightness),
+                1.0
+              ),
+              (
+                'panel',
+                t('Panel opacity', 'Непрозрачность панелей'),
+                background.panelOpacity(brightness),
+                1.0
+              ),
+              (
+                'blur',
+                t('Blur', 'Размытие'),
+                background.blur(brightness),
+                20.0
               ),
             ]) ...[
               Text(label),
               Slider(
                 value: value,
+                max: max,
                 divisions: 20,
-                label: '${(value * 100).round()}%',
+                label: key == 'blur'
+                    ? '${value.round()} px'
+                    : '${(value * 100).round()}%',
                 onChanged: _busy
                     ? null
-                    : (value) => background.set(key, value.toString()),
+                    : (value) =>
+                        background.set(key, value.toString(), brightness),
               ),
             ],
           ],

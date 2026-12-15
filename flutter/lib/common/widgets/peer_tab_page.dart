@@ -164,11 +164,13 @@ class _PeerTabPageState extends State<PeerTabPage>
       return ListenableBuilder(
         listenable: corporateSession,
         builder: (context, _) {
-          final workspace = _buildWorkspace(model, workspaceHeader);
           return isDesktop && !isWeb
               ? workspaceBackground.backdrop(context,
-                  preview: false, child: workspace)
-              : workspace;
+                  child: Builder(
+                    builder: (context) =>
+                        _buildWorkspace(model, workspaceHeader),
+                  ))
+              : _buildWorkspace(model, workspaceHeader);
         },
       );
     }
@@ -296,7 +298,12 @@ class _PeerTabPageState extends State<PeerTabPage>
             SizedBox(
               width: compact ? 60 : 212,
               child: Material(
-                color: colors.surface,
+                color: colors.surface.withOpacity(
+                    workspaceBackground.source(Theme.of(context).brightness) ==
+                            'standard'
+                        ? 1
+                        : workspaceBackground
+                            .panelOpacity(Theme.of(context).brightness)),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [

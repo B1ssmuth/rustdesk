@@ -661,10 +661,8 @@ class _YesDeskRemoteToolbarState extends State<YesDeskRemoteToolbar> {
           onPressed:
               model.keyboard && !_changingViewMode ? _toggleViewMode : null,
         ),
-      if (!model.viewOnly) ...[
-        _ControlMenu(id: id, ffi: ffi, state: toolbar, yesDesk: true),
-        if (allowed.canSendKeys) _MobileActionMenu(ffi: ffi),
-      ],
+      _ControlMenu(id: id, ffi: ffi, state: toolbar, yesDesk: true),
+      if (allowed.canSendKeys) _MobileActionMenu(ffi: ffi),
       if (!model.corporateConnection || model.permissions['chat'] == true)
         _ChatMenu(id: id, ffi: ffi),
       if (!model.corporateConnection) _VoiceCallMenu(id: id, ffi: ffi),
@@ -1110,19 +1108,32 @@ class _ControlMenu extends StatelessWidget {
         color: _ToolbarTheme.blueColor,
         hoverColor: _ToolbarTheme.hoverBlueColor,
         ffi: ffi,
-        menuChildrenGetter: (_) =>
-            toolbarControls(context, id, ffi, showSessionShortcuts: !yesDesk)
-                .map((e) {
-              if (e.divider) {
-                return Divider();
-              } else {
-                return MenuButton(
-                    child: e.child,
-                    onPressed: e.onPressed,
-                    ffi: ffi,
-                    trailingIcon: e.trailingIcon);
-              }
-            }).toList());
+        menuChildrenGetter: (_) {
+          final readOnly =
+              yesDesk && !ffi.ffiModel.desktopSessionPermissions.canSendKeys;
+          return toolbarControls(context, id, ffi,
+                  showSessionShortcuts: !yesDesk,
+                  showLegacyTools: false,
+                  readOnly: readOnly)
+              .map((e) {
+            if (e.divider) return const Divider();
+            final action = e.onPressed;
+            return MenuButton(
+              child: e.child,
+              onPressed: action == null
+                  ? null
+                  : () {
+                      if (!yesDesk ||
+                          readOnly ||
+                          ffi.ffiModel.desktopSessionPermissions.canSendKeys) {
+                        action();
+                      }
+                    },
+              ffi: ffi,
+              trailingIcon: e.trailingIcon,
+            );
+          }).toList();
+        });
   }
 }
 
@@ -2182,21 +2193,45 @@ class _KeyboardMenu extends StatelessWidget {
                           () => ffi.inputModel.inputKey('VK_F$number')),
                   ],
                 ),
-                Divider(),
+                _specialKey('Alt+Tab', () => _shortcut('VK_TAB', alt: true)),
+                _specialKey('Alt+F4', () => _shortcut('VK_F4', alt: true)),
+                if (pi.platform == kPeerPlatformWindows) ...[
+                  _specialKey('Win+R', () => _shortcut('VK_R', win: true)),
+                  _specialKey('Win+E', () => _shortcut('VK_E', win: true)),
+                  _specialKey('Win+L',
+                      () => bind.sessionLockScreen(sessionId: ffi.sessionId)),
+                ],
               ],
-              keyboardMode(),
-              localKeyboardType(),
-              inputSource(),
-              Divider(),
-              if (!yesDesk) viewMode(),
+              if (!yesDesk) ...[
+                keyboardMode(),
+                localKeyboardType(),
+                inputSource(),
+                Divider(),
+                viewMode(),
+              ],
               if ([kPeerPlatformWindows, kPeerPlatformMacOS, kPeerPlatformLinux]
                   .contains(pi.platform))
                 showMyCursor(),
-              Divider(),
-              ...toolbarToggles(),
-              ...mouseSpeed(),
-              ...mobileActions(),
+              if (!yesDesk) ...[
+                Divider(),
+                ...toolbarToggles(),
+                ...mouseSpeed(),
+                ...mobileActions(),
+              ],
             ]);
+  }
+
+  void _shortcut(String name, {bool alt = false, bool win = false}) {
+    bind.sessionInputKey(
+      sessionId: ffi.sessionId,
+      name: name,
+      down: false,
+      press: true,
+      alt: alt,
+      ctrl: false,
+      shift: false,
+      command: win,
+    );
   }
 
   Widget _specialKey(String label, VoidCallback send) {

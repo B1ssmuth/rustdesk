@@ -107,7 +107,9 @@ void connectWithSessionToken(
 }
 
 List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
-    {bool showSessionShortcuts = true}) {
+    {bool showSessionShortcuts = true,
+    bool showLegacyTools = true,
+    bool readOnly = false}) {
   final ffiModel = ffi.ffiModel;
   final pi = ffiModel.pi;
   final perms = ffiModel.permissions;
@@ -116,7 +118,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
 
   List<TTextMenu> v = [];
   // elevation
-  if (isDefaultConn &&
+  if (!readOnly &&
+      isDefaultConn &&
       perms['keyboard'] != false &&
       ffi.elevationModel.showRequestMenu) {
     v.add(
@@ -127,7 +130,10 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
     );
   }
   // osAccount / osPassword
-  if (isDefaultConn && perms['keyboard'] != false) {
+  if (showLegacyTools &&
+      !readOnly &&
+      isDefaultConn &&
+      perms['keyboard'] != false) {
     v.add(
       TTextMenu(
         child: Row(children: [
@@ -156,7 +162,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
     );
   }
   // paste
-  if (showSessionShortcuts &&
+  if (!readOnly &&
+      showSessionShortcuts &&
       isDefaultConn &&
       pi.platform != kPeerPlatformAndroid &&
       perms['keyboard'] != false) {
@@ -179,27 +186,30 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
 
   if (isDefaultConn && isDesktop) {
     v.addAll([
-      if (showSessionShortcuts)
+      if (!readOnly && showSessionShortcuts)
         TTextMenu(
           child: Text(translate('Transfer file')),
           onPressed: () =>
               connectWithSessionToken(context, id, ffi, isFileTransfer: true),
         ),
-      TTextMenu(
-        child: Text(translate('View camera')),
-        onPressed: () =>
-            connectWithSessionToken(context, id, ffi, isViewCamera: true),
-      ),
-      TTextMenu(
-        child: Text('${translate('Terminal')} (beta)'),
-        onPressed: () =>
-            connectWithSessionToken(context, id, ffi, isTerminal: true),
-      ),
-      TTextMenu(
-        child: Text(translate('TCP tunneling')),
-        onPressed: () =>
-            connectWithSessionToken(context, id, ffi, isTcpTunneling: true),
-      ),
+      if (showLegacyTools && !readOnly)
+        TTextMenu(
+          child: Text(translate('View camera')),
+          onPressed: () =>
+              connectWithSessionToken(context, id, ffi, isViewCamera: true),
+        ),
+      if (showLegacyTools && !readOnly)
+        TTextMenu(
+          child: Text('${translate('Terminal')} (beta)'),
+          onPressed: () =>
+              connectWithSessionToken(context, id, ffi, isTerminal: true),
+        ),
+      if (showLegacyTools && !readOnly)
+        TTextMenu(
+          child: Text(translate('TCP tunneling')),
+          onPressed: () =>
+              connectWithSessionToken(context, id, ffi, isTcpTunneling: true),
+        ),
     ]);
   }
   // note
@@ -230,7 +240,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
     v.add(TTextMenu(child: Offstage(), onPressed: () {}, divider: true));
   }
   // ctrlAltDel
-  if (showSessionShortcuts &&
+  if (!readOnly &&
+      showSessionShortcuts &&
       isDefaultConn &&
       !ffiModel.viewOnly &&
       ffiModel.keyboard &&
@@ -242,7 +253,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
     );
   }
   // restart
-  if (isDefaultConn &&
+  if (!readOnly &&
+      isDefaultConn &&
       perms['restart'] != false &&
       (pi.platform == kPeerPlatformLinux ||
           pi.platform == kPeerPlatformWindows ||
@@ -255,7 +267,10 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
     );
   }
   // insertLock
-  if (isDefaultConn && !ffiModel.viewOnly && ffi.ffiModel.keyboard) {
+  if (!readOnly &&
+      isDefaultConn &&
+      !ffiModel.viewOnly &&
+      ffi.ffiModel.keyboard) {
     v.add(
       TTextMenu(
           child: Text(translate('Insert Lock')),
@@ -263,7 +278,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
     );
   }
   // blockUserInput
-  if (isDefaultConn &&
+  if (!readOnly &&
+      isDefaultConn &&
       ffi.ffiModel.keyboard &&
       ffi.ffiModel.permissions['block_input'] != false &&
       pi.platform == kPeerPlatformWindows) // privacy-mode != true ??
@@ -280,7 +296,9 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
         }));
   }
   // switchSides
-  if (isDefaultConn &&
+  if (showLegacyTools &&
+      !readOnly &&
+      isDefaultConn &&
       isDesktop &&
       ffiModel.keyboard &&
       pi.platform != kPeerPlatformAndroid &&
@@ -289,8 +307,7 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
       bind.peerGetSessionsCount(id: id, connType: ffi.connType.index) == 1) {
     v.add(TTextMenu(
         child: Text(translate('Switch Sides')),
-        onPressed: () =>
-            showSwitchSidesUnavailable(ffi.dialogManager)));
+        onPressed: () => showSwitchSidesUnavailable(ffi.dialogManager)));
   }
   // refresh
   if (pi.version.isNotEmpty) {

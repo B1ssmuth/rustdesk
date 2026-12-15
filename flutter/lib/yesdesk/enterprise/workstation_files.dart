@@ -123,8 +123,9 @@ class _FilePaneState extends State<_FilePane> {
   final _selected = <String>{};
   String? _notice;
 
-  static const _fileLimit = 64 * 1024 * 1024;
-  static const _textLimit = 64 * 1024;
+  static const _defaultFileLimit = 64 * 1024 * 1024;
+  static const _textLimit = 10 * 1024 * 1024;
+  int _fileLimit = _defaultFileLimit;
   Completer<void>? _cancelTransfer;
   double? _progress;
   String? _transferLabel;
@@ -188,6 +189,8 @@ class _FilePaneState extends State<_FilePane> {
         });
         return;
       }
+      final limit = status['file_transfer_limit'];
+      _fileLimit = limit is int && limit > 0 ? limit : _defaultFileLimit;
       final data = await widget.admin.read(
         'file_list',
         '',
@@ -470,7 +473,7 @@ class _FilePaneState extends State<_FilePane> {
             cancelled: cancel);
         if (!mounted || !widget.active || _cancelled) return;
         await session.downloadWorkstationFile(route, file,
-            cancelled: cancel, onProgress: progress);
+            cancelled: cancel, maxBytes: _fileLimit, onProgress: progress);
         if (!edit || !mounted || !widget.active || _cancelled) return;
         if (await file.length() > _textLimit)
           throw const WindowsAdminFailure('file_too_large');

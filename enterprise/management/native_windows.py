@@ -148,7 +148,7 @@ class FileTransferTarget(FileListTarget):
     components: list[str] = Field(max_length=32)
     direction: Literal["upload", "download"]
     name: str
-    size: int | None = Field(default=None, ge=0, le=workstation_transfer.LIMIT)
+    size: int | None = Field(default=None, ge=0, le=workstation_transfer.MAX_LIMIT)
     overwrite: bool = False
     expected_sha256: str | None = Field(default=None, pattern=TARGET)
 
@@ -457,7 +457,9 @@ def install_routes(app, Db, Cred, windows_agent_device):
         if row["ready"] and managed_ad.device_lease(db, device_id, row["agent_hash"]):
             return {"status": "ready", "power": os.getenv("YESDESK_AGENT_POWER_ENABLED") == "1",
                     **({"power_delay": True} if agent_at_least(row["agent_version"], (4, 5, 7)) else {}),
-                    **({"file_browser": True} if row["protocol"] >= 4 and "windows_files" in roles else {}),
+                    **({"file_browser": True,
+                        **({"file_transfer_limit": workstation_transfer.limit()} if row["protocol"] >= 5 else {})}
+                       if row["protocol"] >= 4 and "windows_files" in roles else {}),
                     **({"software_install": "deployment" in roles} if row["protocol"] >= 3 else {}),
                     **({"extended": True, "software_removal": "deployment" in roles,
                         "ping": bool(os.getenv("YESDESK_WINDOWS_PING_NETWORKS", "").strip()),
@@ -493,6 +495,13 @@ def install_routes(app, Db, Cred, windows_agent_device):
             raise HTTPException(409, "Agent update required")
         if payload.operation in FILES and device["protocol"] < 4:
             raise HTTPException(409, "Agent update required")
+        if payload.operation == "file_transfer":
+            maximum = workstation_transfer.limit()
+            maximum = maximum if device["protocol"] >= 5 else min(maximum, workstation_transfer.LIMIT)
+            if payload.arguments.get("size", 0) > maximum:
+                raise HTTPException(413, "file_too_large")
+            if device["protocol"] >= 5:
+                payload.arguments["limit"] = maximum
         if payload.operation == "software_install" and device["protocol"] < 3:
             raise HTTPException(409, "Agent update required")
         expire(db, device_id)
@@ -641,7 +650,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
             raise HTTPException(403, "Managed device lease required")
         protocol = 2 if request.headers.get("X-Yesdesk-Native-Protocol") == "2" else 1
         if protocol == 2 and request.headers.get("X-Yesdesk-Agent-Software") == "1":
-            protocol = 4 if request.headers.get("X-Yesdesk-Agent-Files") == "1" else 3
+            protocol = {"1": 4, "2": 5}.get(request.headers.get("X-Yesdesk-Agent-Files"), 3)
         if protocol >= 4 and os.getenv("YESDESK_AD_WINDOWS_FILES_GROUP", "").strip():
             workstation_transfer.cleanup(db)
         db.execute(
@@ -672,7 +681,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
             operation, arguments = row["operation"], row["arguments"]
             permit = (operation not in EXTENDED or protocol >= 2) and allowed(roles, operation, arguments)
             if operation in FILES:
-                permit = permit and protocol >= 4
+                permit = permit and protocol >= (5 if "limit" in arguments else 4)
             if permit and operation in NETWORK:
                 permit = arguments == network_scope(operation, arguments["target"])
             if permit and operation == "software_remove":
@@ -742,7 +751,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
     async def upload_workstation_file(device_id: UUID, job_id: UUID, request: Request, db: Db, cred: Cred):
         row = await run_in_threadpool(owned_job, device_id, job_id, db, cred)
         args = row["arguments"]
-        size = workstation_transfer.size_header(request)
+        maximum = min(row["arguments"].get("limit", workstation_transfer.LIMIT), workstation_transfer.limit())
+        size = workstation_transfer.size_header(request, maximum)
         if (row["operation"] != "file_transfer" or row["state"] != "queued"
                 or args["direction"] != "upload" or "sha256" in args or args["size"] != size):
             raise HTTPException(409, "File transfer is unavailable")
@@ -773,7 +783,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
     async def send_workstation_file(device_id: UUID, job_id: UUID, request: Request, db: Db, cred: Cred,
                                     nonce: Annotated[str, Header(alias="X-Yesdesk-Job-Nonce", pattern=NONCE)]):
         row = await run_in_threadpool(agent_transfer, device_id, job_id, nonce, db, cred, "download")
-        size = workstation_transfer.size_header(request)
+        maximum = min(row["arguments"].get("limit", workstation_transfer.LIMIT), workstation_transfer.limit())
+        size = workstation_transfer.size_header(request, maximum)
         digest = await workstation_transfer.stage(request, job_id, size, db, lambda: active_transfer(db, row))
         db.execute("UPDATE native_windows_jobs SET arguments=arguments || %s WHERE id=%s",
                    (Jsonb({"size": size, "sha256": digest}), job_id))

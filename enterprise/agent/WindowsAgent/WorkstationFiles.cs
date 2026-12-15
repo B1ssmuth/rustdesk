@@ -181,11 +181,16 @@ static partial class NativeOperations
         return new { changed = true };
     }
 
-    internal static async Task<object> TransferManagedFile(HttpClient client, Uri root, string token,
+    internal static async Task<object> TransferManagedFile(Uri root, string token,
         NativeJobs.Job job, CancellationToken stop)
     {
-        const long limit = 64L * 1024 * 1024;
-        var args = Arguments(job.Arguments, "drive", "components", "direction", "name", "size", "sha256", "overwrite", "expected_sha256");
+        var args = Arguments(job.Arguments, "drive", "components", "direction", "name", "size", "sha256", "overwrite", "expected_sha256", "limit");
+        var limit = Number(args, "limit", 1, 4L * 1024 * 1024 * 1024) ?? 64L * 1024 * 1024;
+        if (root.Scheme != Uri.UriSchemeHttps) throw new InvalidDataException();
+        using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
         var direction = Text(args, "direction", 8);
         var overwrite = args.TryGetProperty("overwrite", out var replace) && replace.GetBoolean();
         var name = Text(args, "name", 240);
@@ -194,7 +199,9 @@ static partial class NativeOperations
         using var parent = PinManagedDirectory(Text(args, "drive", 1), args.GetProperty("components"), job.Expires);
         var path = Path.Combine(parent.Path, name);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        timeout.CancelAfter(TimeSpan.FromSeconds(45));
+        // The signed job must start promptly. Its streaming budget stays
+        // inside the existing machine lease and the API rechecks it at commit.
+        timeout.CancelAfter(TimeSpan.FromSeconds(75));
         HttpRequestMessage Request(HttpMethod method, string action)
         {
             var request = new HttpRequestMessage(method, new Uri(root, $"jobs/{job.Id}/{action}"));
@@ -290,7 +297,7 @@ static partial class NativeOperations
         if (expected.Length != 64 || !expected.All(char.IsAsciiHexDigit))
             throw new InvalidDataException();
         using var source = new FileStream(entry, FileAccess.Read);
-        if (source.Length > 64 * 1024 || !CryptographicOperations.FixedTimeEquals(
+        if (source.Length > 10 * 1024 * 1024 || !CryptographicOperations.FixedTimeEquals(
             SHA256.HashData(source), Convert.FromHexString(expected)))
             throw new NativeFailure("file_changed");
     }

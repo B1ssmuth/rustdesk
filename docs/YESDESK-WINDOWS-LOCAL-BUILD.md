@@ -86,3 +86,14 @@ New-Item -ItemType Directory -Path $env:RUNNER_TEMP -Force | Out-Null
 ~~~
 
 [Windows CI](../.github/workflows/flutter-build.yml) · [Bridge CI](../.github/workflows/bridge.yml) · [История VS Build Tools](https://learn.microsoft.com/en-us/visualstudio/releases/2022/release-history) · [CPython для CI](https://docs.python.org/3.12/using/windows.html#the-nuget-org-packages)
+
+### Очистка после успешной сборки
+
+Добавьте `-Cleanup` к сборке Client или Agent, если промежуточные файлы текущего запуска больше не нужны.
+
+```powershell
+pwsh -NoProfile -File .\scripts\build-windows-local.ps1 -Build -BridgeMode Native -Ref HEAD -Cleanup
+pwsh -NoProfile -File .\enterprise\agent\Build-Agent.ps1 -Cleanup
+```
+
+Client сохраняет MSI, portable EXE и SHA-256 в `SignOutput`. Перед удалением каталога упаковки журнал MSBuild копируется в корень текущего запуска. Agent сохраняет MSI и SHA-256 в `artifacts` и оставляет журнал проверки содержимого MSI. Общие журналы, инструменты, кеш и предыдущие каталоги запусков сохраняются. При ошибке сборки очистка не выполняется.

@@ -685,6 +685,16 @@ class ManagedAccessTests(unittest.TestCase):
                 self.assertEqual(cli.post(agent_job + "/upload-commit", headers=machine_headers).status_code, 200)
                 self.assertEqual(cli.post(agent_job + "/upload-commit", headers=machine_headers).status_code, 409)
                 self.assertEqual(cli.post(agent_job + "/result", headers=agent, json=done).status_code, 200)
+                with patch.dict(os.environ, {"YESDESK_WORKSTATION_TRANSFER_MAX_MIB": "128"}):
+                    oversized_for_old = payload | {"size": 65 * 1024**2}
+                    self.assertEqual(queue("file_transfer", confirmed=True, arguments=oversized_for_old).status_code, 413)
+                    agent = {**agent, "X-Yesdesk-Agent-Files": "2"}
+                    self.assertIsNone(poll())
+                    self.assertEqual(cli.get(route, headers=auth).json()["file_transfer_limit"], 128 * 1024**2)
+                    oversized = enqueue("file_transfer", confirmed=True, arguments=oversized_for_old)
+                    self.assertEqual(cli.delete(route + "/jobs/" + oversized, headers=auth).json()["state"], "cancelled")
+                    self.assertEqual(queue("file_transfer", confirmed=True,
+                                           arguments=payload | {"size": 129 * 1024**2}).status_code, 413)
             member.return_value = {"workstations"}
             self.assertEqual(cli.get(result_route, headers=auth).status_code, 403)
         finally:

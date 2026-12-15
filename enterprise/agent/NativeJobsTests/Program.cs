@@ -81,6 +81,11 @@ if (!NativeOperations.ValidManagedFileAction("rename", "Исходный.txt", "
 Denied(() => NativeOperations.Execute(Decode(Issue(operation: "file_change",
     arguments: JsonSerializer.SerializeToElement(new { drive = "C", components = Array.Empty<string>(),
         action = "move", name = "file", destination = "other" })))));
+if (NativeOperations.BuiltInUninstaller("VLC media player", "VideoLAN")?.Id != "vlc" ||
+    NativeOperations.BuiltInUninstaller("VLC media player", "Other publisher") is not null ||
+    NativeOperations.BuiltInUninstaller("VLC media player updater", "VideoLAN") is not null)
+    throw new Exception("VLC uninstall recipe must match the registered product.");
+Console.WriteLine("VLC recipe identity checks passed.");
 Console.WriteLine("18 managed-file path and dispatch checks passed.");
 static void RefusedProbe(Action operation)
 {

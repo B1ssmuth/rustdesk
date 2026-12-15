@@ -390,3 +390,21 @@ function Show-EnvironmentReport($Layout, $Report) {
         Write-Host '[MISSING] 7-Zip command (needed to extract LLVM)'
     }
 }
+
+function Clear-YesDeskBuildIntermediates([string] $Run, [string[]] $Paths) {
+    $directory = Get-Item -LiteralPath $Run -Force
+    if (!$directory.PSIsContainer -or $directory.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+        throw 'Cleanup requires an ordinary build run directory.'
+    }
+    $items = foreach ($path in $Paths) {
+        $item = Get-Item -LiteralPath $path -Force
+        if ((Split-Path -Parent $item.FullName) -ne $directory.FullName -or
+            $item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+            throw "Cleanup refused path outside the current run: $path"
+        }
+        $item
+    }
+    foreach ($item in $items) {
+        Remove-Item -LiteralPath $item.FullName -Force -Recurse
+    }
+}

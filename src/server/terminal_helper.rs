@@ -1284,8 +1284,20 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
                 cmd
             } else {
                 let mut cmd = CommandBuilder::new(directory.join(r"WindowsPowerShell\v1.0\powershell.exe"));
-                cmd.args(["-NoLogo", "-NoProfile", "-NoExit", "-Command",
-                    "[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)"]);
+                let encoding = "[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)";
+                let script = if corporate {
+                    // The Windows PowerShell console host otherwise uses PSReadLine's
+                    // history mutex on the private window station. Keep line input
+                    // local to this process and leave the operator's profile alone.
+                    concat!(
+                        "[Console]::InputEncoding=[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); ",
+                        "Remove-Module -Name PSReadLine -ErrorAction SilentlyContinue; ",
+                        "function global:PSConsoleHostReadLine { [Console]::ReadLine() }"
+                    )
+                } else {
+                    encoding
+                };
+                cmd.args(["-NoLogo", "-NoProfile", "-NoExit", "-Command", script]);
                 cmd
             }
         }
