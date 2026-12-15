@@ -6,7 +6,6 @@ import '../theme.dart';
 
 import 'corporate_session.dart';
 import 'corporate_audit_labels.dart';
-import 'software_workspace.dart';
 
 class CorporateAccount extends StatefulWidget {
   const CorporateAccount({super.key, this.session});
@@ -300,30 +299,6 @@ class WorkspaceAccount extends StatelessWidget {
                                   ],
                                 ),
                         ));
-              } else if (action == 'software') {
-                showDialog<void>(
-                  context: context,
-                  builder: (dialog) => Dialog.fullscreen(
-                    child: ListenableBuilder(
-                      listenable: corporateSession,
-                      builder: (_, __) => corporateSession.canUseSoftware
-                          ? SoftwareWorkspace(
-                              key: ValueKey(
-                                  corporateSession.softwarePermissions),
-                              api: corporateSession.api,
-                              session: corporateSession,
-                              text: t,
-                              close: () => Navigator.pop(dialog),
-                            )
-                          : Center(
-                              child: TextButton(
-                                onPressed: () => Navigator.pop(dialog),
-                                child: Text(t('Close', 'Закрыть')),
-                              ),
-                            ),
-                    ),
-                  ),
-                );
               } else if (action == 'signout') {
                 try {
                   await corporateSession.signOut();
@@ -345,10 +320,6 @@ class WorkspaceAccount extends StatelessWidget {
                   child: Text(t('Account settings', 'Настройки аккаунта'))),
               PopupMenuItem(
                   value: 'signout', child: Text(t('Sign out', 'Выйти'))),
-              if (corporateSession.canUseSoftware)
-                PopupMenuItem(
-                    value: 'software',
-                    child: Text(t('Software deployment', 'Развёртывание ПО'))),
               if (corporateSession.canReadAudit)
                 PopupMenuItem(
                     value: 'audit',

@@ -18,6 +18,7 @@ OPERATOR_GROUPS = {
     "certificates": ("YESDESK_AD_CERTIFICATE_GROUP", "YESDesk-Certificate-Admins"),
     "audit": ("YESDESK_AD_AUDITOR_GROUP", "YESDesk-Auditors"),
     "windows_terminal": ("YESDESK_AD_WINDOWS_TERMINAL_GROUP", ""),
+    "windows_files": ("YESDESK_AD_WINDOWS_FILES_GROUP", ""),
     "windows_security": ("YESDESK_AD_WINDOWS_SECURITY_GROUP", ""),
 }
 ACTIVE_ROLES = {"workstations", "deployment", "audit"}
@@ -122,7 +123,7 @@ def security_roles(client, base, dn, object_sid):
     for raw_sid in raw["tokenGroups"]:
         roles.update(group_roles.get(sid_string(raw_sid), ()))
     if "workstations" not in roles:
-        roles.difference_update({"windows_terminal", "windows_security"})
+        roles.difference_update({"windows_terminal", "windows_security", "windows_files"})
     return roles
 
 

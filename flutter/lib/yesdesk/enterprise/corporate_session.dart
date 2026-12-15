@@ -4,6 +4,7 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
 import 'package:win32/win32.dart';
@@ -409,6 +410,76 @@ class CorporateSession extends ChangeNotifier {
       return result as Map;
     } finally {
       client.close(force: true);
+    }
+  }
+
+  Future<void> downloadWorkstationFile(String path, File destination,
+      {required Future<void> cancelled,
+      required void Function(double, int) onProgress}) async {
+    final generation = _generation;
+    if (_refreshToken != null && _needsRenewal) await _renew();
+    final token = _validAccess;
+    if (token == null || generation != _generation) {
+      throw StateError('Corporate sign-in required');
+    }
+    final url = _uri(path, null);
+    if (url.scheme != 'https') throw StateError('HTTPS required');
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10);
+    final folder = await destination.parent.createTemp('.yesdesk-');
+    final temporary = File('${folder.path}${Platform.pathSeparator}download');
+    var aborted = false;
+    cancelled.then((_) {
+      aborted = true;
+      client.close(force: true);
+    });
+    try {
+      final request = await client.getUrl(url);
+      request.followRedirects = false;
+      request.headers.set('Authorization', 'Bearer $token');
+      final response =
+          await request.close().timeout(const Duration(seconds: 20));
+      if (response.statusCode != 200)
+        throw CorporateApiError(response.statusCode);
+      final size = response.contentLength;
+      final expected = response.headers.value('X-Yesdesk-File-SHA256');
+      if (size < 0 || size > 64 * 1024 * 1024 || expected == null) {
+        throw const FormatException('Invalid transfer');
+      }
+      final writer = await temporary.open(mode: FileMode.writeOnly);
+      var received = 0;
+      try {
+        final digest = await sha256
+            .bind(
+              response
+                  .timeout(const Duration(seconds: 10))
+                  .asyncMap((bytes) async {
+                received += bytes.length;
+                if (aborted || generation != _generation || received > size) {
+                  throw const FormatException('Interrupted transfer');
+                }
+                await writer.writeFrom(bytes);
+                onProgress(size == 0 ? 1 : received / size, received);
+                return bytes;
+              }),
+            )
+            .first;
+        if (received != size || digest.toString() != expected) {
+          throw const FormatException('Invalid transfer');
+        }
+      } finally {
+        await writer.close();
+      }
+      if (aborted || generation != _generation)
+        throw StateError('Transfer cancelled');
+      await temporary.rename(destination.path);
+    } finally {
+      client.close(force: true);
+      try {
+        await folder.delete(recursive: true);
+      } on FileSystemException {
+        // A temporary artifact may be held open by local security software.
+      }
     }
   }
 

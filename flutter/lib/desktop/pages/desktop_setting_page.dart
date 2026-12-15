@@ -23,6 +23,7 @@ import 'package:flutter_hbb/yesdesk/date_time.dart';
 import 'package:flutter_hbb/yesdesk/identity.dart';
 import 'package:flutter_hbb/yesdesk/theme.dart';
 import 'package:flutter_hbb/yesdesk/widgets.dart';
+import 'package:flutter_hbb/yesdesk/workspace_background.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -63,15 +64,6 @@ class DesktopSettingPage extends StatefulWidget {
   final SettingsTabKey initialTabkey;
   static final List<SettingsTabKey> tabKeys = [
     SettingsTabKey.general,
-    if (!isWeb &&
-        !bind.isOutgoingOnly() &&
-        !bind.isDisableSettings() &&
-        bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) != 'Y')
-      SettingsTabKey.safety,
-    if (!bind.isDisableSettings()) SettingsTabKey.network,
-    if (!bind.isIncomingOnly()) SettingsTabKey.display,
-    if (!isWeb && !bind.isIncomingOnly() && bind.pluginFeatureIsEnabled())
-      SettingsTabKey.plugin,
     SettingsTabKey.about,
   ];
 
@@ -377,29 +369,47 @@ class _GeneralState extends State<_General> {
       isWeb ? RxBool(false) : Get.find<RxBool>(tag: 'stop-service');
   RxBool serviceBtnEnabled = true.obs;
 
+  bool _passwordLocked = !isWeb && bind.mainIsInstalled();
+
   @override
   Widget build(BuildContext context) {
     if (widget.advanced) return _advancedSettings(context);
+    final ru = bind.mainGetLocalOption(key: 'lang').startsWith('ru') ||
+        (bind.mainGetLocalOption(key: 'lang').isEmpty &&
+            Localizations.localeOf(context).languageCode == 'ru');
+    String text(String en, String russian) => ru ? russian : en;
     return ListView(
       children: [
-        if (!isWeb) service(),
         theme(),
-        if (isWindows &&
-            !bind.isDisableInstallation() &&
-            !bind.mainIsInstalled() &&
-            bind.installHasBundledInstaller())
-          _Card(title: 'Installation', children: [
-            _Button('Install', () async {
-              await rustDeskWinManager.closeAllSubWindows();
-              if (!bind.mainGotoInstall()) {
-                showToast(translate('yesdesk_install_open_failed'));
-              }
-            }),
-          ]),
         _Card(title: 'Language', children: [language()]),
-        if (!isWeb) audio(context),
-        if (!isWeb) record(context),
-        other()
+        if (!isWeb &&
+            !bind.isOutgoingOnly() &&
+            !bind.isDisableSettings() &&
+            bind.mainGetBuildinOption(key: kOptionHideSecuritySetting) != 'Y' &&
+            !isChangePermanentPasswordDisabled())
+          AnimatedBuilder(
+            animation: gFFI.serverModel,
+            builder: (context, _) {
+              final model = gFFI.serverModel;
+              if (model.approveMode == 'click' ||
+                  model.verificationMethod == kUseTemporaryPassword) {
+                return const SizedBox.shrink();
+              }
+              return Column(children: [
+                _lock(_passwordLocked, 'Unlock Security Settings',
+                    () => setState(() => _passwordLocked = false)),
+                _Card(title: 'Password', children: [
+                  _SubButton('Set permanent password', setPasswordDialog,
+                      !_passwordLocked),
+                ]),
+              ]);
+            },
+          ),
+        if (!isWeb)
+          _Card(
+            title: text('Workspace background', 'Фон рабочей области'),
+            children: [WorkspaceBackgroundSettings(text: text)],
+          ),
       ],
     ).marginOnly(bottom: _kListViewBottomMargin);
   }
@@ -2085,6 +2095,16 @@ class _AboutState extends State<_About> {
                 Wrap(
                   spacing: YesDeskSpace.sm,
                   children: [
+                    if (isWindows &&
+                        !bind.isDisableInstallation() &&
+                        !bind.mainIsInstalled() &&
+                        bind.installHasBundledInstaller())
+                      _Button('Install', () async {
+                        await rustDeskWinManager.closeAllSubWindows();
+                        if (!bind.mainGotoInstall()) {
+                          showToast(translate('yesdesk_install_open_failed'));
+                        }
+                      }),
                     TextButton(
                         onPressed: () =>
                             launchUrlString(YesDeskIdentity.website),

@@ -615,6 +615,81 @@ class ManagedAccessTests(unittest.TestCase):
         finally:
             member.return_value = old_roles
 
+        file_roles = member.return_value
+        try:
+            self.assertEqual(queue("file_list").status_code, 403)
+            member.return_value = {"workstations", "windows_files"}
+            self.assertEqual(queue("file_list").status_code, 409)
+            agent = {**agent, "X-Yesdesk-Agent-Files": "1"}
+            self.assertIsNone(poll())
+            self.assertTrue(cli.get(route, headers=auth).json()["file_browser"])
+            arguments = {"drive": "C", "components": ["Отчёт"]}
+            job = enqueue("file_list", arguments=arguments)
+            envelope = json.loads(base64.b64decode(poll()["payload"]))
+            self.assertEqual((envelope["operation"], envelope["arguments"]), ("file_list", arguments))
+            self.assertIsNone(poll())
+            result_route = agent_route + "/jobs/" + job + "/result"
+            folder = dict(name="Архив", directory=True, size=None, modified="2026-01-01T10:00:00Z")
+            output = {"nonce": nonce, "outcome": "completed",
+                      "data": {"entries": [{**folder, "name": ".."}], "truncated": False}}
+            self.assertEqual(cli.post(result_route, headers=agent, json=output).status_code, 422)
+            output["data"]["entries"] = [folder]
+            self.assertEqual(cli.post(result_route, headers=agent, json=output).status_code, 200)
+            result_route = route + "/jobs/" + job
+            self.assertEqual(cli.get(result_route, headers=auth).json()["result"], output["data"])
+            create = arguments | {"action": "mkdir", "name": "Проверка"}
+            self.assertEqual(queue("file_change", arguments=create).status_code, 422)
+            self.assertEqual(queue("file_change", confirmed=True,
+                                   arguments=create | {"name": "COM¹"}).status_code, 422)
+            change = enqueue("file_change", confirmed=True, arguments=create)
+            self.assertEqual(json.loads(base64.b64decode(poll()["payload"]))["arguments"], create)
+            expired = agent_route + "/jobs/" + change + "/result"
+            self.assertEqual(cli.post(expired, headers=agent, json={
+                "nonce": nonce, "outcome": "completed", "data": {"changed": True},
+            }).status_code, 200)
+            self.assertEqual(cli.get(route + "/jobs/" + change, headers=auth).json()["state"], "completed")
+            with TemporaryDirectory() as storage, patch.dict(os.environ, {"YESDESK_SOFTWARE_STORAGE": storage}):
+                Path(storage, "private").mkdir()
+                content = b"managed file fixture"
+                digest = hashlib.sha256(content).hexdigest()
+                target = arguments | {"name": "Проверка.txt"}
+                download = enqueue("file_transfer", arguments=target | {"direction": "download"})
+                self.assertEqual(json.loads(base64.b64decode(poll()["payload"]))["id"], download)
+                machine_headers = {**agent, "X-Yesdesk-Job-Nonce": nonce}
+                agent_job = agent_route + "/jobs/" + download
+                self.assertEqual(cli.post(agent_job + "/download", headers=machine_headers,
+                                          content=content).status_code, 201)
+                done = {"nonce": nonce, "outcome": "completed", "data": {"transferred": True}}
+                self.assertEqual(cli.post(agent_job + "/result", headers=agent, json=done).status_code, 200)
+                delivery = route + "/jobs/" + download + "/download"
+                received = cli.get(delivery, headers=auth)
+                self.assertEqual((received.content, received.headers["X-Yesdesk-File-SHA256"]), (content, digest))
+                self.assertEqual(cli.get(delivery, headers=auth).status_code, 409)
+
+                payload = target | {"direction": "upload", "size": len(content)}
+                self.assertEqual(queue("file_transfer", arguments=payload).status_code, 422)
+                upload = enqueue("file_transfer", confirmed=True, arguments=payload)
+                self.assertIsNone(poll())
+                upload_path = route + "/jobs/" + upload + "/upload"
+                self.assertEqual(cli.post(upload_path, headers=auth, content=content).status_code, 201)
+                envelope = json.loads(base64.b64decode(poll()["payload"]))
+                self.assertEqual(envelope["arguments"]["sha256"], digest)
+                agent_job = agent_route + "/jobs/" + upload
+                self.assertEqual(cli.get(agent_job + "/upload", headers={
+                    **machine_headers, "X-Yesdesk-Job-Nonce": "1" * 48,
+                }).status_code, 403)
+                self.assertEqual(cli.get(agent_job + "/upload", headers=machine_headers).content, content)
+                member.return_value = {"workstations"}
+                self.assertEqual(cli.post(agent_job + "/upload-commit", headers=machine_headers).status_code, 403)
+                member.return_value = {"workstations", "windows_files"}
+                self.assertEqual(cli.post(agent_job + "/upload-commit", headers=machine_headers).status_code, 200)
+                self.assertEqual(cli.post(agent_job + "/upload-commit", headers=machine_headers).status_code, 409)
+                self.assertEqual(cli.post(agent_job + "/result", headers=agent, json=done).status_code, 200)
+            member.return_value = {"workstations"}
+            self.assertEqual(cli.get(result_route, headers=auth).status_code, 403)
+        finally:
+            member.return_value = file_roles
+
         distinct = [enqueue("events_system", arguments={"eventId": event_id})
                     for event_id in range(8)]
         self.assertEqual(len(set(distinct)), 8)

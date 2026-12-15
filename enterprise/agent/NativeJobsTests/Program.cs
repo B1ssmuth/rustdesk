@@ -65,6 +65,23 @@ Denied(() => NativeOperations.Execute(Decode(Issue(operation: "session_logoff",
     arguments: JsonSerializer.SerializeToElement(new { session = 1, target = new string('a', 64), message = "ignored" })))));
 Denied(() => NativeOperations.Execute(Decode(Issue(operation: "print_cancel",
     arguments: JsonSerializer.SerializeToElement(new { target = "not a verified target" })))));
+foreach (var value in new[] { "..", "NUL.txt", "COM¹", "one:stream", @"\\host\share",
+    @"C:\Windows", @"folder\child", "CLEANU~1", "folder.", " leading", "line\nfeed" })
+    if (NativeOperations.ValidManagedFileComponent(value))
+        throw new Exception("Invalid managed path component accepted.");
+if (!NativeOperations.ValidManagedFileComponent("Отчёт за декабрь.txt"))
+    throw new Exception("A valid Unicode filename was rejected.");
+Denied(() => NativeOperations.Execute(Decode(Issue(operation: "file_list",
+    arguments: JsonSerializer.SerializeToElement(new { path = @"C:\Windows" })))));
+if (!NativeOperations.ValidManagedFileAction("rename", "Исходный.txt", "Результат.txt") ||
+    NativeOperations.ValidManagedFileAction("delete", "file", "other") ||
+    NativeOperations.ValidManagedFileAction("copy", ".yesdesk-test.part", "other") ||
+    NativeOperations.ValidManagedFileAction("move", "file", ".."))
+    throw new Exception("Managed file operation did not validate the action and names.");
+Denied(() => NativeOperations.Execute(Decode(Issue(operation: "file_change",
+    arguments: JsonSerializer.SerializeToElement(new { drive = "C", components = Array.Empty<string>(),
+        action = "move", name = "file", destination = "other" })))));
+Console.WriteLine("18 managed-file path and dispatch checks passed.");
 static void RefusedProbe(Action operation)
 {
     try { operation(); }

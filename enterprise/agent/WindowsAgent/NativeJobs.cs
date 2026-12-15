@@ -15,7 +15,8 @@ static class NativeJobs
     };
     private static readonly byte[] Prefix = "YES Desk native job v1\n"u8.ToArray();
     private const int ResultLimit = 740 * 1024;
-    private const int EnvelopeLimit = 16384;
+    // A path can include up to 4,000 UTF-16 code units, escaped in signed JSON.
+    private const int EnvelopeLimit = 36 * 1024;
 
     internal sealed record Job(Guid Id, Guid DeviceId, string Nonce, string OperatorSid, string Operation,
         JsonElement Arguments, long Expires);
@@ -60,6 +61,7 @@ static class NativeJobs
         using var request = Request(new Uri(root, "poll"), token, JsonContent.Create(new { nonce }));
         request.Headers.Add("X-Yesdesk-Native-Protocol", "2");
         request.Headers.Add("X-Yesdesk-Agent-Software", "1");
+        request.Headers.Add("X-Yesdesk-Agent-Files", "1");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
         timeout.CancelAfter(TimeSpan.FromSeconds(6));
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
@@ -197,10 +199,13 @@ static class NativeJobs
             stop.ThrowIfCancellationRequested();
             if (job.Expires <= DateTimeOffset.UtcNow.ToUnixTimeSeconds()) throw new NativeFailure("timeout");
             Diagnostic(log, job, "started", null, "executing");
-            var data = job.Operation == "software_install"
-                ? await InstallAsync(client, root, device, token, job,
-                    stateRoot ?? throw new InvalidDataException(), stop)
-                : NativeOperations.Execute(job);
+            var data = job.Operation switch
+            {
+                "software_install" => await InstallAsync(client, root, device, token, job,
+                    stateRoot ?? throw new InvalidDataException(), stop),
+                "file_transfer" => await NativeOperations.TransferManagedFile(client, root, token, job, stop),
+                _ => NativeOperations.Execute(job),
+            };
             result = new(nonce, "completed", null, data);
         }
         catch (NativeFailure failure)

@@ -263,6 +263,9 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       'msi_identity' => t(
           'Windows Installer did not confirm the registered product',
           'Windows Installer не подтвердил регистрацию продукта'),
+      'unverified_uninstaller_file' => t(
+          'The uninstall file or its permissions could not be verified',
+          'Не удалось проверить файл деинсталлятора или права доступа к нему'),
       'no_verified_uninstaller' => t('No verified silent uninstall method',
           'Нет проверенного способа тихого удаления'),
       _ => _candidateJob == null

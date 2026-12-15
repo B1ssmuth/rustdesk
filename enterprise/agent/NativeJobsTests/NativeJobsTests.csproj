@@ -11,6 +11,7 @@
     <Compile Include="../WindowsAgent/Wts.cs" Link="Wts.cs" />
     <Compile Include="../WindowsAgent/SoftwareInstall.cs" Link="SoftwareInstall.cs" />
     <Compile Include="../WindowsAgent/SoftwareRemoval.cs" Link="SoftwareRemoval.cs" />
+    <Compile Include="../WindowsAgent/WorkstationFiles.cs" Link="WorkstationFiles.cs" />
     <Compile Include="../WindowsAgent/WorkstationActions.cs" Link="WorkstationActions.cs" />
     <PackageReference Include="System.Management" Version="8.0.0" />
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="8.0.0" />

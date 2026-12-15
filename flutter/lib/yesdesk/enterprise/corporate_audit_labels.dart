@@ -72,6 +72,23 @@ const _actions = {
     'Service startup mode',
     'Изменение типа запуска службы'
   ),
+  'windows_file_transfer_upload': (
+    'Upload workstation file',
+    'Загрузка файла на рабочую станцию'
+  ),
+  'windows_file_transfer_download': (
+    'Download workstation file',
+    'Скачивание файла с рабочей станции'
+  ),
+  'windows_file_change_mkdir': ('Create folder', 'Создание папки'),
+  'windows_file_change_delete': ('Delete item', 'Удаление записи'),
+  'windows_file_change_rename': ('Rename item', 'Переименование записи'),
+  'windows_file_change_copy': ('Copy file', 'Копирование файла'),
+  'windows_file_change_move': ('Move item', 'Перемещение записи'),
+  'windows_file_list': (
+    'Browse workstation files',
+    'Просмотр файлов рабочей станции'
+  ),
   'windows_network_ping': ('Workstation ping', 'Ping с рабочей станции'),
   'windows_network_dns': ('Workstation DNS', 'Проверка DNS с рабочей станции'),
   'windows_print_cancel': ('Cancel print job', 'Отмена задания печати'),

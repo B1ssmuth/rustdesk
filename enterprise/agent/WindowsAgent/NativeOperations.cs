@@ -67,7 +67,7 @@ static partial class NativeOperations
         "service_restart" or "service_pause" or "service_continue" or "service_mode" or "events_system" or "events_application" or
         "events_security" or "diagnostics" or "power_restart" or "power_shutdown" or
         "network_ping" or "network_dns" or "print_cancel" or "session_notify" or
-        "session_disconnect" or "session_logoff" or "software_candidates" or "software_remove" or "software_install";
+        "session_disconnect" or "session_logoff" or "software_candidates" or "software_remove" or "software_install" or "file_list" or "file_change" or "file_transfer";
 
     internal static object Execute(NativeJobs.Job job) => job.Operation switch
     {
@@ -78,11 +78,14 @@ static partial class NativeOperations
             ChangeService(job.Operation, Arguments(job.Arguments, "service")),
         "service_mode" => ChangeService(job.Operation, Arguments(job.Arguments, "service", "mode")),
         "diagnostics" => Diagnostics(Arguments(job.Arguments, "category")),
+        "file_list" => ListManagedFiles(Arguments(job.Arguments, "drive", "components"), job.Expires),
+        "file_change" => ChangeManagedFile(Arguments(job.Arguments, "action", "drive", "components", "name",
+            "destination", "destination_components"), job.Expires),
         "network_ping" or "network_dns" => NetworkProbe(job.Operation, Arguments(job.Arguments, "target", "scope")),
         "print_cancel" => CancelPrint(Arguments(job.Arguments, "target"), job.Expires),
         "session_notify" or "session_disconnect" or "session_logoff" =>
             ChangeSession(job.Operation, Arguments(job.Arguments, "session", "target", "message"), job.Expires),
-        "software_candidates" => RemovalCandidates(Arguments(job.Arguments, "explain")),
+        "software_candidates" => RemovalCandidates(Arguments(job.Arguments, "explain", "file_reasons")),
         "software_remove" => RemoveSoftware(Arguments(job.Arguments, "target"), job.Expires),
         "events_system" => Events("System", EventArgs(job.Arguments)),
         "events_application" => Events("Application", EventArgs(job.Arguments)),
@@ -697,9 +700,9 @@ static partial class NativeOperations
         {
             "hardware" => [
                 ("Win32_ComputerSystem", "Manufacturer,Model,TotalPhysicalMemory,Domain,PartOfDomain", null),
-                ("Win32_BIOS", "SMBIOSBIOSVersion,SerialNumber", null),
+                ("Win32_BIOS", "Manufacturer,SMBIOSBIOSVersion,SerialNumber", null),
                 ("Win32_BaseBoard", "Manufacturer,Product,SerialNumber", null),
-                ("Win32_Processor", "Name,NumberOfCores,NumberOfLogicalProcessors", null),
+                ("Win32_Processor", "Name,MaxClockSpeed,CurrentClockSpeed,NumberOfCores,NumberOfLogicalProcessors", null),
                 ("Win32_PhysicalMemory", "DeviceLocator,Manufacturer,Capacity,Speed", null),
                 ("Win32_VideoController", "Name,DriverVersion", null),
                 ("Win32_OperatingSystem", "Caption,Version,BuildNumber,LastBootUpTime", null),
@@ -714,9 +717,10 @@ static partial class NativeOperations
                 ("MSFT_NetTCPConnection", "LocalAddress,LocalPort,RemoteAddress,RemotePort,State,OwningProcess", null),
             ],
             "disks" => [
-                ("Win32_DiskDrive", "Model,SerialNumber,MediaType,InterfaceType,Size,Status", null),
+                ("Win32_DiskDrive", "Model,Manufacturer,SerialNumber,MediaType,InterfaceType,Size,Status", null),
                 ("Win32_LogicalDisk", "DeviceID,VolumeName,FileSystem,Size,FreeSpace", "DriveType=3"),
-                ("MSFT_PhysicalDisk", "FriendlyName,SerialNumber,MediaType,HealthStatus,Size", null),
+                ("MSFT_PhysicalDisk", "FriendlyName,Manufacturer,Model,SerialNumber,MediaType,BusType,HealthStatus,Size", null),
+                ("MSStorageDriver_FailurePredictStatus", "InstanceName,PredictFailure,Reason", null),
             ],
             "updates" => [("Win32_QuickFixEngineering", "HotFixID,Description,InstalledOn", null)],
             "printers" => [
@@ -746,6 +750,7 @@ static partial class NativeOperations
                     "Win32_EncryptableVolume" => @"\\.\root\cimv2\Security\MicrosoftVolumeEncryption",
                     "MSFT_NetTCPConnection" or "MSFT_NetRoute" => @"\\.\root\StandardCimv2",
                     "MSFT_PhysicalDisk" => @"\\.\root\Microsoft\Windows\Storage",
+                    "MSStorageDriver_FailurePredictStatus" => @"\\.\root\wmi",
                     _ => @"\\.\root\cimv2",
                 };
                 using var query = Query($"SELECT {source.Fields} FROM {source.Class}{where}", scope);
@@ -777,6 +782,16 @@ static partial class NativeOperations
                                 return Bound(process.ProcessName, 256);
                             });
                         }
+                        if (source.Class == "Win32_OperatingSystem" && values["LastBootUpTime"] is { } timestamp)
+                        {
+                            values["LastBootUpTime"] = ProcessField(() =>
+                                Stamp(ManagementDateTimeConverter.ToDateTime(timestamp)));
+                            if (DateTimeOffset.TryParse(values["LastBootUpTime"], out var boot))
+                                values["UptimeSeconds"] = Math.Max(0, (long)(DateTimeOffset.UtcNow - boot).TotalSeconds)
+                                    .ToString(CultureInfo.InvariantCulture);
+                        }
+                        if (source.Class == "MSFT_PhysicalDisk")
+                            ReadDiskReliability(entry, values);
                         if (source.Class == "Win32_Printer") printerRows.Add(values);
                         rows.Add(new { source = source.Class, values });
                     }
@@ -872,6 +887,38 @@ static partial class NativeOperations
 
     private static JsonElement EventArgs(JsonElement args) =>
         Arguments(args, "source", "eventId", "level", "since", "until", "before", "record");
+
+    private static void ReadDiskReliability(ManagementObject disk, Dictionary<string, string?> values)
+    {
+        string[] fields = ["Temperature", "PowerOnHours", "Wear", "ReadErrorsTotal", "WriteErrorsTotal",
+            "ReadErrorsUncorrected", "WriteErrorsUncorrected"];
+        foreach (var field in fields) values[field] = null;
+        try
+        {
+            using var output = disk.InvokeMethod("GetStorageReliabilityCounter", null, new InvokeMethodOptions
+            {
+                Timeout = TimeSpan.FromSeconds(2),
+            });
+            if (output is null || Convert.ToUInt32(output["ReturnValue"], CultureInfo.InvariantCulture) != 0)
+                return;
+            using var counters = output["StorageReliabilityCounter"] switch
+            {
+                ManagementBaseObject embedded => embedded,
+                string path when path.Length > 0 => new ManagementObject(disk.Scope, new ManagementPath(path),
+                    new ObjectGetOptions { Timeout = TimeSpan.FromSeconds(2) }),
+                _ => null,
+            };
+            if (counters is null) return;
+            foreach (var field in fields)
+                values[field] = ProcessField(() => counters[field] is { } value ? Convert.ToString(value, CultureInfo.InvariantCulture) : null);
+            if (int.TryParse(values["Wear"], out var wear) && wear is >= 0 and <= 100)
+                values["RemainingEndurance"] = (100 - wear).ToString(CultureInfo.InvariantCulture);
+        }
+        catch (Exception error) when (MissingProcessData(error))
+        {
+            // Some storage drivers expose health but no per-device reliability counters.
+        }
+    }
 
     private static DateTimeOffset? EventTime(JsonElement args, string name)
     {

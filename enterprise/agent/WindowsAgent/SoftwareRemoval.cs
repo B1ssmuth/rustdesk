@@ -107,10 +107,12 @@ static partial class NativeOperations
         entry.GetValue("NoRemove") is not 1 &&
         TrustedRegistryEntry(entry);
 
-    private static bool TrustedRegistryEntry(RegistryKey entry)
+    private static bool TrustedRegistryEntry(RegistryKey entry, bool protectsChildren = true)
     {
-        const RegistryRights write = RegistryRights.SetValue | RegistryRights.CreateSubKey |
-            RegistryRights.Delete | RegistryRights.ChangePermissions | RegistryRights.TakeOwnership;
+        // Creating a child alone cannot modify the existing product's metadata.
+        var write = RegistryRights.SetValue | RegistryRights.Delete |
+            RegistryRights.ChangePermissions | RegistryRights.TakeOwnership;
+        if (protectsChildren) write |= RegistryRights.CreateSubKey;
         try
         {
             var acl = entry.GetAccessControl();
@@ -171,7 +173,7 @@ static partial class NativeOperations
                     }
                     // MSI executes the machine registration by ProductCode. No command or path
                     // from the uninstall tree is used. EXE removals still require the trusted root.
-                    if (!TrustedRegistryEntry(entry) || !msi && !trustedRoot)
+                    if (!TrustedRegistryEntry(entry, protectsChildren: !installedMsi) || !msi && !trustedRoot)
                     {
                         if (product.HasValue) blockedProducts.Add(guid);
                         blocked?.Add(new(name, version, publisher, "untrusted_registration", product));
@@ -184,32 +186,40 @@ static partial class NativeOperations
                         continue;
                     }
                     if (name.Length > 256 || version.Length is 0 or > 128 || publisher.Length > 256) continue;
+                    var blockReason = msi ? "msi_identity" : "no_verified_uninstaller";
                     if (installedMsi)
                     {
                         var id = Fingerprint(["msi-machine", guid.ToString("D"), msiVersion ?? version]);
                         products[(view, key.ToUpperInvariant())] =
                             new(id, name, version, publisher, "msi", guid, view, key, null, [], null);
                     }
-                    else if (!msi && IsSevenZip(name, publisher))
+                    else if (!msi && BuiltInUninstaller(name, publisher) is { } recipe)
                     {
-                        foreach (var folder in SevenZipFolders())
+                        foreach (var folder in StandardProgramFolders(recipe.Folder))
                         {
-                            var executable = Path.Combine(folder, "Uninstall.exe");
+                            var executable = Path.Combine(folder, recipe.Executable);
                             var command = entry.GetValue("UninstallString", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
                             var quiet = entry.GetValue("QuietUninstallString", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
-                            if (!(command is not null && SameQuietCommand(command, executable, []) ||
-                                  quiet is not null && SameQuietCommand(quiet, executable, ["/S"])) ||
-                                !AllowedUninstallerPath(executable)) continue;
+                            string[] silentArgs = ["/S"];
+                            var registered = !string.IsNullOrEmpty(quiet) && SameQuietCommand(quiet, executable, silentArgs) ||
+                                command is not null && (SameQuietCommand(command, executable, []) ||
+                                    SameQuietCommand(command, executable, silentArgs));
+                            if (!registered) continue;
+                            if (!AllowedUninstallerPath(executable))
+                            {
+                                blockReason = "unverified_uninstaller_file";
+                                continue;
+                            }
                             using var pinned = new FileStream(executable, FileMode.Open, FileAccess.Read, FileShare.Read);
                             if (pinned.Length > 32L * 1024 * 1024) continue;
                             var hash = Convert.ToHexString(SHA256.HashData(pinned));
-                            var id = Fingerprint(["7zip", view.ToString(), key, name, version, publisher, executable, hash]);
+                            var id = Fingerprint([recipe.Id, view.ToString(), key, name, version, publisher, executable, hash]);
                             products.TryAdd((view, key.ToUpperInvariant()),
-                                new(id, name, version, publisher, "exe", null, view, key, executable, ["/S"], hash));
+                                new(id, name, version, publisher, "exe", null, view, key, executable, silentArgs, hash));
                         }
                     }
                     if (!products.ContainsKey((view, key.ToUpperInvariant())))
-                        blocked?.Add(new(name, version, publisher, msi ? "msi_identity" : "no_verified_uninstaller", product));
+                        blocked?.Add(new(name, version, publisher, blockReason, product));
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
                 {
@@ -245,10 +255,21 @@ static partial class NativeOperations
             System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant) &&
         publisher.Equals("Igor Pavlov", StringComparison.OrdinalIgnoreCase);
 
-    private static IEnumerable<string> SevenZipFolders() =>
+    private static (string Id, string Folder, string Executable)? BuiltInUninstaller(string name, string publisher)
+    {
+        if (IsSevenZip(name, publisher)) return ("7zip", "7-Zip", "Uninstall.exe");
+        if (publisher.Equals("Notepad++ Team", StringComparison.OrdinalIgnoreCase) &&
+            System.Text.RegularExpressions.Regex.IsMatch(name,
+                @"\ANotepad\+\+(?: [\d.]+)?(?: \((?:32-bit|64-bit|x86|x64|arm64)\))?\z",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant))
+            return ("notepad-plus-plus", "Notepad++", "uninstall.exe");
+        return null;
+    }
+
+    private static IEnumerable<string> StandardProgramFolders(string program) =>
         new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 }
             .Select(Environment.GetFolderPath).Where(path => path.Length != 0)
-            .Distinct(StringComparer.OrdinalIgnoreCase).Select(path => Path.Combine(path, "7-Zip"));
+            .Distinct(StringComparer.OrdinalIgnoreCase).Select(path => Path.Combine(path, program));
 
     private static bool GpsiProduct(RegistryKey machine, string uninstallKey, Guid? productCode, string name)
     {
@@ -348,6 +369,9 @@ static partial class NativeOperations
     {
         if (args.TryGetProperty("explain", out var value) && value.ValueKind != JsonValueKind.True)
             throw new InvalidDataException();
+        if (args.TryGetProperty("file_reasons", out var extra) && extra.ValueKind != JsonValueKind.True)
+            throw new InvalidDataException();
+        var fileReasons = args.TryGetProperty("file_reasons", out _);
         List<RemovalBlock>? blocked = args.TryGetProperty("explain", out _) ? [] : null;
         var rows = ReadRemovalPolicy(blocked: blocked).Select(product => new
         {
@@ -356,7 +380,11 @@ static partial class NativeOperations
         return blocked is null ? new { rows } : (object)new
         {
             rows,
-            blocked = blocked.Distinct().Take(256).Select(item => new { item.Name, item.Version, item.Publisher, item.Reason }).ToArray(),
+            blocked = blocked.Distinct().Take(256).Select(item => new
+            {
+                item.Name, item.Version, item.Publisher, item.ProductCode,
+                reason = !fileReasons && item.Reason == "unverified_uninstaller_file" ? "no_verified_uninstaller" : item.Reason,
+            }).ToArray(),
         };
     }
 

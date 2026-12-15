@@ -50,7 +50,6 @@ void main() {
             };
           },
           text: (en, _) => en,
-          close: () {},
         ),
       ),
     ));

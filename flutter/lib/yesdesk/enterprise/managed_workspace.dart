@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -14,9 +13,9 @@ import 'corporate_session.dart';
 import 'corporate_audit_labels.dart';
 import 'device_monitoring.dart';
 import 'windows_admin.dart';
+import 'workstation_files.dart';
 import 'windows_diagnostics.dart';
 import 'windows_power.dart';
-import 'software_workspace.dart';
 import 'windows_events.dart';
 import 'windows_processes.dart';
 import 'windows_services.dart';
@@ -95,13 +94,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   bool _treeVisible = true;
   bool _launching = false;
   bool _legacyWorkspace = false;
-  int? _softwareTab;
-  String? _softwareComputer;
-
-  void _openSoftware(int tab, [String? computer]) => setState(() {
-        _softwareComputer = computer;
-        _softwareTab = tab;
-      });
   CorporateSession get _session => widget.session ?? corporateSession;
   WorkspaceApi get request => widget.api ?? _session.api;
   String t(String en, String ru) => SshStrings(widget.language).text(en, ru);
@@ -408,9 +400,12 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     final audit = _session.canReadAudit;
     final windowsIndex = audit ? 5 : 4;
     final security = _session.hasPermission('windows_security');
+    final files = windows != null &&
+        deviceId is String &&
+        _session.hasPermission('windows_files');
     return DefaultTabController(
-        key: ValueKey((_rowKey(row), audit, windows != null)),
-        length: windowsIndex + (windows == null ? 0 : 4),
+        key: ValueKey((_rowKey(row), audit, windows != null, files)),
+        length: windowsIndex + (windows == null ? 0 : 4) + (files ? 1 : 0),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -447,6 +442,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               if (windows != null) Tab(text: t('Processes', 'Процессы')),
               if (windows != null) Tab(text: t('Services', 'Службы')),
               if (windows != null) Tab(text: t('Diagnostics', 'Диагностика')),
+              if (files) Tab(text: t('Files', 'Файлы')),
             ]),
             Expanded(
                 child: TabBarView(children: [
@@ -530,16 +526,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               ]),
               _deviceInventory(deviceId, programs: false),
               Column(children: [
-                if (deviceId is String &&
-                    Platform.isWindows &&
-                    _session.canUseSoftware)
-                  Wrap(spacing: 8, children: [
-                    TextButton(
-                      onPressed: () => _openSoftware(0, deviceId),
-                      child: Text(
-                          t('Install or update', 'Установить или обновить')),
-                    ),
-                  ]),
                 Expanded(
                   child: _deviceInventory(deviceId,
                       programs: true,
@@ -591,6 +577,18 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                       admin: windows, text: t, active: active),
                 ),
               ],
+              if (files)
+                WindowsReadTab(
+                  key: ValueKey((_rowKey(row), 'files')),
+                  index: windowsIndex + 4,
+                  visible: widget.visible,
+                  builder: (active) => WorkstationFiles(
+                    admin: windows,
+                    session: _session,
+                    text: t,
+                    active: active,
+                  ),
+                ),
             ])),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -1020,16 +1018,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
 
   @override
   Widget build(BuildContext context) {
-    if (_session.canUseSoftware && _softwareTab != null) {
-      return SoftwareWorkspace(
-        key: ValueKey(_session.softwarePermissions),
-        api: request,
-        session: _session,
-        text: t,
-        computer: _softwareComputer,
-        close: () => setState(() => _softwareTab = null),
-      );
-    }
     final tab = _cardTab;
     if (_showCardTab && tab != null) {
       final row = _rows[_rowKey(tab)] ?? tab;
@@ -1116,12 +1104,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                         checked: _columns.contains(column.key),
                         child: Text(column.value)),
                 ]),
-        if (Platform.isWindows && !_legacyWorkspace && _session.canUseSoftware)
-          TextButton.icon(
-            onPressed: () => _openSoftware(0),
-            icon: const Icon(Icons.install_desktop),
-            label: Text(t('Software deployment', 'Развёртывание ПО')),
-          ),
         if (sync != null)
           Text(
               'AD · ${sync['result'] == 'ok' ? t('Synced', 'Синхронизировано') : t('Sync failed', 'Ошибка синхронизации')} · ${formatYesDeskTime(sync['successful_at'] ?? sync['attempted_at'], seconds: true)}'),

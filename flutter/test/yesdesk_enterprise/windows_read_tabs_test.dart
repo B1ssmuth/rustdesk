@@ -5,11 +5,86 @@ import 'package:flutter_hbb/yesdesk/enterprise/windows_diagnostics.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/windows_processes.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/windows_power.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/windows_services.dart';
+import 'package:flutter_hbb/yesdesk/enterprise/workstation_files.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 String _english(String en, String _) => en;
 
 void main() {
+  testWidgets('file browsing uses typed relative paths and clears revoked data',
+      (tester) async {
+    final requests = <Map>[];
+    var allowed = true;
+    final admin = WindowsAdmin('fixture', (path,
+        {query, String method = 'GET', body}) async {
+      if (path.endsWith('native-windows')) {
+        return {'status': 'ready', 'file_browser': allowed};
+      }
+      if (method == 'POST') {
+        requests.add(body!);
+        return {'id': '${requests.length}'};
+      }
+      return {
+        'state': 'completed',
+        'result': requests.last['operation'] == 'file_change'
+            ? {'changed': true}
+            : path.endsWith('/1')
+                ? {
+                    'drives': ['C'],
+                  }
+                : {
+                    'truncated': false,
+                    'entries': [
+                      {
+                        'name': 'Инвентарь',
+                        'directory': true,
+                        'size': null,
+                        'modified': '2026-12-01T10:00:00Z',
+                      }
+                    ],
+                  }
+      };
+    }, deviceId: 'target', native: true);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: WorkstationFiles(admin: admin, text: _english, active: true),
+      ),
+    ));
+    await tester.tap(find.text('Managed drives'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(r'C:\YESDeskFiles'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Инвентарь'));
+    await tester.pumpAndSettle();
+    expect(requests, hasLength(3));
+    expect(requests.last['operation'], 'file_list');
+    expect(requests.last['arguments'], {
+      'drive': 'C',
+      'components': ['Инвентарь'],
+    });
+    await tester.tap(find.text('New folder'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField), 'Папка');
+    await tester.tap(find.text('Confirm'));
+    await tester.pumpAndSettle();
+    expect(requests[3], {
+      'operation': 'file_change',
+      'confirmed': true,
+      'arguments': {
+        'drive': 'C',
+        'components': ['Инвентарь'],
+        'action': 'mkdir',
+        'name': 'Папка',
+      },
+    });
+    allowed = false;
+    await tester.tap(find.byTooltip('Refresh'));
+    await tester.pumpAndSettle();
+    expect(requests, hasLength(5));
+    expect(find.text('Инвентарь'), findsNothing);
+    expect(find.textContaining('File browsing is unavailable'), findsOneWidget);
+  });
+
   testWidgets(
       'RDP disconnect requires confirmation and dispatches the selected session',
       (tester) async {

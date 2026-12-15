@@ -23,8 +23,10 @@ import 'package:flutter_hbb/yesdesk/connections/desktop_connections_stub.dart'
     if (dart.library.io) 'package:flutter_hbb/yesdesk/connections/desktop_connections.dart';
 import 'package:flutter_hbb/yesdesk/ssh/widgets/ssh_strings.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/corporate_session.dart';
+import 'package:flutter_hbb/yesdesk/enterprise/software_workspace.dart';
 import 'package:flutter_hbb/yesdesk/theme.dart';
 import 'package:flutter_hbb/yesdesk/widgets.dart';
+import 'package:flutter_hbb/yesdesk/workspace_background.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
@@ -51,7 +53,7 @@ EdgeInsets? _menuPadding() {
   return (isDesktop || isWebDesktop) ? kDesktopMenuPadding : null;
 }
 
-enum _WorkspaceSection { devices, ssh, rdp, catalog }
+enum _WorkspaceSection { devices, ssh, rdp, catalog, software }
 
 enum _SidebarMode { full, compact, hidden }
 
@@ -102,8 +104,12 @@ class _PeerTabPageState extends State<PeerTabPage>
   }
 
   void _openSection(_WorkspaceSection section) {
-    if (section != _WorkspaceSection.devices && !corporateSession.isAdmin)
+    if (section == _WorkspaceSection.software) {
+      if (!corporateSession.canUseSoftware) return;
+    } else if (section != _WorkspaceSection.devices &&
+        !corporateSession.isAdmin) {
       return;
+    }
     FocusManager.instance.primaryFocus?.unfocus();
     if (section == _WorkspaceSection.ssh) _connections.refreshSsh();
     if (section == _WorkspaceSection.rdp) _connections.refreshRdp();
@@ -157,7 +163,13 @@ class _PeerTabPageState extends State<PeerTabPage>
     if (workspaceHeader != null) {
       return ListenableBuilder(
         listenable: corporateSession,
-        builder: (context, _) => _buildWorkspace(model, workspaceHeader),
+        builder: (context, _) {
+          final workspace = _buildWorkspace(model, workspaceHeader);
+          return isDesktop && !isWeb
+              ? workspaceBackground.backdrop(context,
+                  preview: false, child: workspace)
+              : workspace;
+        },
       );
     }
 
@@ -265,7 +277,10 @@ class _PeerTabPageState extends State<PeerTabPage>
         language.isEmpty ? localeName.toString() : language;
     final labels = SshStrings(workspaceLanguage);
     final tabFixed = isOptionFixed(kOptionPeerTabIndex);
-    final section = professional ? _section : _WorkspaceSection.devices;
+    final software = desktop && corporateSession.canUseSoftware;
+    final section = _section == _WorkspaceSection.software
+        ? (software ? _section : _WorkspaceSection.devices)
+        : (professional ? _section : _WorkspaceSection.devices);
     final devicesSelected = section == _WorkspaceSection.devices;
     final sshSelected = section == _WorkspaceSection.ssh;
     final rdpSelected = section == _WorkspaceSection.rdp;
@@ -297,6 +312,21 @@ class _PeerTabPageState extends State<PeerTabPage>
                           onPressed: model.multiSelectionMode
                               ? null
                               : () => _openSection(_WorkspaceSection.catalog),
+                        ),
+                      ),
+                    if (software)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: YesDeskSpace.sm),
+                        child: YesDeskNavItem(
+                          icon: Icons.install_desktop,
+                          label: labels.text(
+                              'Software deployment', 'Развёртывание ПО'),
+                          selected: section == _WorkspaceSection.software,
+                          compact: compact,
+                          onPressed: model.multiSelectionMode
+                              ? null
+                              : () => _openSection(_WorkspaceSection.software),
                         ),
                       ),
                     Flexible(
@@ -488,6 +518,14 @@ class _PeerTabPageState extends State<PeerTabPage>
                         )
                       else
                         const SizedBox.shrink(),
+                      if (software &&
+                          _visited.contains(_WorkspaceSection.software))
+                        ExcludeFocus(
+                          excluding: section != _WorkspaceSection.software,
+                          child: _softwareWorkspace(labels),
+                        )
+                      else
+                        const SizedBox.shrink(),
                     ],
                   ),
                 ),
@@ -504,10 +542,14 @@ class _PeerTabPageState extends State<PeerTabPage>
     final locale = language.isEmpty ? localeName.toString() : language;
     final labels = SshStrings(locale);
     final professional = corporateSession.isAdmin;
-    final section = professional ? _section : _WorkspaceSection.devices;
+    final software = corporateSession.canUseSoftware;
+    final section = _section == _WorkspaceSection.software
+        ? (software ? _section : _WorkspaceSection.devices)
+        : (professional ? _section : _WorkspaceSection.devices);
     final selected = switch (section) {
       _WorkspaceSection.ssh => 1,
       _WorkspaceSection.rdp => 2,
+      _WorkspaceSection.software => 3,
       _ => 0,
     };
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -522,7 +564,7 @@ class _PeerTabPageState extends State<PeerTabPage>
           child: Text(labels.text('IT workspace', 'Рабочее пространство IT'),
               style: Theme.of(context).textTheme.titleMedium),
         ),
-      if (professional)
+      if (professional || software)
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: YesDeskSpace.md),
           child: Wrap(
@@ -535,8 +577,16 @@ class _PeerTabPageState extends State<PeerTabPage>
                   Icons.computer_outlined,
                   _WorkspaceSection.devices
                 ),
-                (1, 'SSH / SFTP', Icons.terminal, _WorkspaceSection.ssh),
-                if (!bind.isIncomingOnly())
+                if (software)
+                  (
+                    3,
+                    labels.text('Software deployment', 'Развёртывание ПО'),
+                    Icons.install_desktop,
+                    _WorkspaceSection.software
+                  ),
+                if (professional)
+                  (1, 'SSH / SFTP', Icons.terminal, _WorkspaceSection.ssh),
+                if (professional && !bind.isIncomingOnly())
                   (
                     2,
                     'Windows RDP',
@@ -580,9 +630,23 @@ class _PeerTabPageState extends State<PeerTabPage>
               excluding: selected != 2, child: _connections.rdp(locale))
         else
           const SizedBox.shrink(),
+        if (software && _visited.contains(_WorkspaceSection.software))
+          ExcludeFocus(
+            excluding: selected != 3,
+            child: _softwareWorkspace(labels),
+          )
+        else
+          const SizedBox.shrink(),
       ])),
     ]);
   }
+
+  Widget _softwareWorkspace(SshStrings labels) => SoftwareWorkspace(
+        key: ValueKey(corporateSession.softwarePermissions),
+        api: corporateSession.api,
+        session: corporateSession,
+        text: labels.text,
+      );
 
   Future<void> _selectTab(int tab) async {
     await handleTabSelection(tab);

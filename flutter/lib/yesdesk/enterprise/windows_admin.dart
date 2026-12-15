@@ -46,35 +46,61 @@ class WindowsAdmin {
       await request('$_nativePath/software-history',
           query: {'offset': offset.toString()}) as Map;
 
-  Future<Map<String, dynamic>> _runNative(String operation,
-      Map<String, dynamic> arguments, bool Function()? active) async {
+  Future<Map<String, dynamic>> _runNative(
+      String operation, Map<String, dynamic> arguments, bool Function()? active,
+      {Future<void> Function(String)? prepare, Future<void>? cancelled}) async {
     if (deviceId == null) throw const WindowsAdminFailure('agent_unsupported');
     if (active?.call() == false) throw const WindowsAdminFailure('cancelled');
     final queued = await request('$_nativePath/jobs', method: 'POST', body: {
       'operation': operation,
       'arguments': arguments,
       'confirmed': const {
-        'process_stop',
-        'process_restart',
-        'service_start',
-        'service_stop',
-        'service_restart',
-        'service_pause',
-        'service_continue',
-        'service_mode',
-        'power_restart',
-        'power_shutdown',
-        'print_cancel',
-        'session_notify',
-        'session_disconnect',
-        'session_logoff',
-        'software_remove',
-      }.contains(operation),
+            'process_stop',
+            'process_restart',
+            'service_start',
+            'service_stop',
+            'service_restart',
+            'service_pause',
+            'service_continue',
+            'service_mode',
+            'power_restart',
+            'power_shutdown',
+            'print_cancel',
+            'session_notify',
+            'session_disconnect',
+            'session_logoff',
+            'software_remove',
+            'file_change',
+          }.contains(operation) ||
+          prepare != null,
     }) as Map;
-    final path = '$_nativePath/jobs/' + (queued['id'] as String);
+    final id = queued['id'] as String;
+    final path = '$_nativePath/jobs/$id';
+    Future<void> cancel() async {
+      try {
+        await request(path, method: 'DELETE');
+      } catch (_) {
+        // A write already authorized by the agent cannot be recalled here.
+      }
+    }
+
+    var waitingForJob = true;
+    cancelled?.then((_) async {
+      if (waitingForJob) await cancel();
+    });
+    try {
+      if (prepare != null) await prepare(path);
+    } catch (_) {
+      await cancel();
+      rethrow;
+    }
     final waiting = Stopwatch()..start();
-    final timeout =
-        Duration(seconds: operation == 'software_remove' ? 200 : 95);
+    final timeout = Duration(
+        seconds: switch (operation) {
+      'software_remove' => 200,
+      'file_transfer' => 125,
+      _ => 95,
+    });
     while (waiting.elapsed < timeout) {
       if (active?.call() == false) throw const WindowsAdminFailure('cancelled');
       final status = await request(path) as Map;
@@ -85,11 +111,14 @@ class WindowsAdmin {
           if (result is! Map) {
             throw const WindowsAdminFailure('invalid_response');
           }
+          waitingForJob = false;
           return {
             ...Map<String, dynamic>.from(result),
             'result_audited': true,
             if (operation == 'software_remove') 'state': status['state'],
-            if (operation == 'power_restart' || operation == 'power_shutdown')
+            if (operation == 'power_restart' ||
+                operation == 'power_shutdown' ||
+                operation == 'file_transfer')
               'job_id': queued['id'],
           };
         case 'failed':
@@ -132,6 +161,16 @@ class WindowsAdmin {
       // Only a queued job can be cancelled. A running job is never reissued.
     }
     throw const WindowsAdminFailure('job_unconfirmed');
+  }
+
+  Future<String> transferPath(Map<String, dynamic> args,
+      {required bool Function() active,
+      required Future<void> cancelled,
+      Future<void> Function(String)? prepare}) async {
+    if (!native) throw const WindowsAdminFailure('agent_unsupported');
+    final result = await _runNative('file_transfer', args, active,
+        prepare: prepare, cancelled: cancelled);
+    return '$_nativePath/jobs/${result['job_id']}/download';
   }
 
   Future<Map<String, dynamic>> read(
@@ -424,6 +463,21 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
           'Адрес целевой машины изменился. Обновите каталог.'),
       'windows_identity' => text('Windows authenticated a different account.',
           'Windows приняла учётную запись с другим SID. Укажите доменную учётную запись оператора YES Desk.'),
+      'file_conflict' => text('An item with that name already exists.',
+          'Запись с таким именем уже существует.'),
+      'file_not_empty' =>
+        text('The directory is not empty.', 'Папка не пуста.'),
+      'file_unsupported' => text('Copy supports regular files up to 64 MiB.',
+          'Копирование поддерживается для обычных файлов размером до 64 МиБ.'),
+      'file_changed' => text('The file changed after it was opened.',
+          'Файл изменился после открытия.'),
+      'file_transfer' =>
+        text('The file transfer failed.', 'Не удалось передать файл.'),
+      'file_too_large' =>
+        text('The transfer limit is 64 MiB.', 'Ограничение передачи — 64 МиБ.'),
+      'file_scope' => text(
+          'This directory is outside the managed file area or its ACL is unsafe.',
+          'Папка находится вне управляемой области или имеет небезопасные права доступа.'),
       'windows_permission' => text('Windows denied the operation.',
           'Windows запретила операцию. Проверьте права на целевой машине.'),
       'restart_unsupported' => text(

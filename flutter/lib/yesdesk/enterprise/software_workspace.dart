@@ -15,15 +15,11 @@ class SoftwareWorkspace extends StatefulWidget {
     required this.api,
     required this.session,
     required this.text,
-    required this.close,
-    this.computer,
   });
 
   final WorkspaceApi api;
   final CorporateSession session;
   final String Function(String, String) text;
-  final VoidCallback close;
-  final String? computer;
 
   @override
   State<SoftwareWorkspace> createState() => _SoftwareWorkspaceState();
@@ -51,9 +47,6 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
   @override
   void initState() {
     super.initState();
-    if (widget.computer case final String id) {
-      _targets[id] = t('Selected computer', 'Выбранный компьютер');
-    }
     unawaited(_findDevices());
     unawaited(_loadPackages());
   }
@@ -377,10 +370,6 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
         ListTile(
           dense: true,
           title: Text(t('Software deployment', 'Развёртывание ПО')),
-          trailing: IconButton(
-              onPressed: widget.close,
-              icon: const Icon(Icons.close),
-              tooltip: t('Close', 'Закрыть')),
         ),
         if (_error != null) Text(_error!),
         Expanded(

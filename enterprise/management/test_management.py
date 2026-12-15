@@ -25,6 +25,7 @@ from app import create_app, get_db, production_app, role_for
 from ad_sync import update as sync_directory
 from local_auth import hash_password, local_session_hash, start_local_session, token_hash, totp_code
 from migrate import migrate
+from native_windows import JobRequest, allowed
 from provision import apply_directory, issue_test_code, pin_transport
 from settings import database_url
 
@@ -38,6 +39,19 @@ USER = "S-1-5-21-12-13-14-102"
 
 
 class ContractTests(unittest.TestCase):
+    def test_managed_file_browsing_validates_paths_and_requires_both_roles(self):
+        for component in ("..", "NUL.txt", "COM¹", "one:stream", r"C:\Windows", "folder."):
+            with self.subTest(component=component), self.assertRaises(ValueError):
+                JobRequest(operation="file_list", arguments={"drive": "C", "components": [component]})
+        for arguments in ({"drive": "C"}, {"components": []}, {"drive": "C:", "components": []},
+                          {"drive": "C", "components": ["я" * 240] * 32}):
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                JobRequest(operation="file_list", arguments=arguments)
+        job = JobRequest(operation="file_list", arguments={"drive": "C", "components": ["Отчёт"]})
+        self.assertTrue(allowed({"workstations", "windows_files"}, job.operation, job.arguments))
+        self.assertFalse(allowed({"workstations"}, job.operation, job.arguments))
+        self.assertFalse(allowed({"windows_files"}, job.operation, job.arguments))
+
     def test_password_policy_accepts_ten_characters_and_keeps_argon2(self):
         with self.assertRaises(ValueError):
             hash_password("123456789")
