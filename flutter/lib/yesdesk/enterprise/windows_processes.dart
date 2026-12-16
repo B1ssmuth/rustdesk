@@ -104,7 +104,8 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
     }
   }
 
-  Future<void> _stop(Map process, {bool restart = false}) async {
+  Future<void> _stop(Map process,
+      {bool restart = false, bool maintenance = false}) async {
     final label = restart
         ? t('Restart application', 'Перезапустить приложение')
         : t('End process', 'Завершить процесс');
@@ -114,7 +115,8 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
       builder: (context) => AlertDialog(
         title: Text(label),
         content: Text('${process['name']} · PID ${process['pid']}\n'
-            '${t('Unsaved work may be lost.', 'Несохранённые данные могут быть потеряны.')}'),
+            '${t('Unsaved work may be lost.', 'Несохранённые данные могут быть потеряны.')}'
+            '${maintenance ? "\n${t('Windows will ask for confirmation in the selected session.', 'Windows запросит подтверждение в выбранном сеансе.')}" : ""}'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -134,11 +136,18 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
       _error = null;
     });
     try {
-      final result = await widget.admin
-          .run(restart ? 'process_restart' : 'process_stop', _asset, {
-        'pid': process['pid'],
-        'started': process['started'],
-      });
+      final result = maintenance
+          ? await widget.admin.runMaintenance('process_restart', {
+              'pid': process['pid'],
+              'started': process['started_at'],
+              'session': process['session'],
+              'image': process['path'],
+            })
+          : await widget.admin
+              .run(restart ? 'process_restart' : 'process_stop', _asset, {
+              'pid': process['pid'],
+              'started': process['started'],
+            });
       if (result[restart ? 'restarted' : 'stopped'] != true) {
         throw StateError(t('Windows did not confirm exit.',
             'Windows не подтвердила завершение.'));
@@ -397,6 +406,9 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
                   row['restartable'] == true &&
                   _error == null)
                 'restart': t('Restart application', 'Перезапустить приложение'),
+              if (row['maintenance_restart'] == true && _error == null)
+                'restart_managed': t('Request restart in user session',
+                    'Запросить перезапуск в сеансе пользователя'),
             };
             return PopupMenuButton<String>(
               enabled: !_busy,
@@ -409,7 +421,9 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
                   await Clipboard.setData(
                       ClipboardData(text: row[action].toString()));
                 } else {
-                  await _stop(row, restart: action == 'restart');
+                  await _stop(row,
+                      restart: action != 'stop',
+                      maintenance: action == 'restart_managed');
                 }
               },
               itemBuilder: (_) => [

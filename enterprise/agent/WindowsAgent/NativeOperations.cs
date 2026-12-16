@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Reflection.PortableExecutable;
 using System.ServiceProcess;
 using System.Security.Principal;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -443,26 +444,81 @@ static partial class NativeOperations
         using (token) return ProcessField<bool?>(() => MatchesInteractiveUser(token, session)) == true;
     }
 
-    private static bool MatchesInteractiveUser(SafeAccessTokenHandle token, uint session)
+    private static bool MatchesInteractiveUser(SafeAccessTokenHandle token, uint session, string? employeeSid = null)
     {
         if (!PlainUserToken(token) ||
             !GetTokenInformation(token, 12, out var actualSession, sizeof(int), out _) || actualSession != session)
             return false;
         using var original = new WindowsIdentity(token.DangerousGetHandle());
         using var op = WindowsIdentity.GetCurrent(ifImpersonating: true);
-        return op?.User is { } sid && sid == original.User &&
+        var expectedSid = employeeSid ?? op?.User?.Value;
+        return expectedSid is not null && expectedSid == original.User?.Value &&
             original.Groups?.OfType<SecurityIdentifier>().Any(group =>
                 group.IsWellKnown(WellKnownSidType.InteractiveSid) ||
                 group.IsWellKnown(WellKnownSidType.RemoteLogonIdSid)) == true;
     }
 
-    private static object Restart(SafeProcessHandle process, uint session, string path, string[] arguments)
+    internal static object ExecuteManagedRestart(JsonElement arguments, long expires)
+    {
+        using var executor = WindowsIdentity.GetCurrent();
+        if (!executor.IsSystem) throw new NativeFailure("maintenance_authorization");
+        var args = Arguments(arguments, "pid", "started", "session", "image", "sha256");
+        var pid = (uint)(Number(args, "pid", 5, int.MaxValue) ?? throw new InvalidDataException());
+        var sessionId = (int)(Number(args, "session", 1, int.MaxValue) ?? throw new InvalidDataException());
+        var expected = Text(args, "started", 20);
+        var image = Text(args, "image", 512);
+        var digest = Text(args, "sha256", 64);
+        if (!Generation.IsMatch(expected) || digest.Length != 64 || !digest.All(char.IsAsciiHexDigit))
+            throw new InvalidDataException();
+
+        using var handle = OpenProcess(ProcessAccess, false, pid);
+        var reason = ProcessDecision(handle, pid, expected, out _, out var session, out var path);
+        if (reason is not null) throw new NativeFailure(reason);
+        if (session != sessionId || !string.Equals(path, image, StringComparison.OrdinalIgnoreCase) ||
+            !AllowedUninstallerPath(path!) || !Restartable(path, RestartPaths()))
+            throw new NativeFailure("restart_unsupported");
+        var employee = ReadSession(sessionId);
+        if (employee is not { State: "active" } || !employee.Sid.StartsWith("S-1-5-21-", StringComparison.Ordinal)) throw new NativeFailure("restart_context");
+        if (!OpenProcessToken(handle, 0xA, out var original)) throw new NativeFailure("restart_context");
+        using (original)
+        {
+            if (!MatchesInteractiveUser(original, session, employee.Sid))
+                throw new NativeFailure("restart_context");
+        }
+        using var executable = OpenInstallerForOperator(path!, 0x21, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+        if (executable.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        using (var stream = FileContent(executable, FileAccess.Read))
+        {
+            if (stream.Length > 256L * 1024 * 1024 ||
+                !CryptographicOperations.FixedTimeEquals(SHA256.HashData(stream), Convert.FromHexString(digest)))
+                throw new NativeFailure("installer_integrity");
+        }
+        using var query = Query($"SELECT CommandLine FROM Win32_Process WHERE ProcessId={pid}");
+        using var rows = query.Get();
+        using var row = rows.Cast<ManagementObject>().SingleOrDefault();
+        if (!BareCommand(row?["CommandLine"] as string, path!)) throw new NativeFailure("restart_context");
+
+        const string title = "YES Desk";
+        var message = $"ИТ-служба запрашивает перезапуск {Path.GetFileName(path)}. Сохраните изменения. Разрешить перезапуск?";
+        EnsureJobCurrent(expires);
+        if (!WTSSendMessage(IntPtr.Zero, sessionId, title, title.Length * 2, message, message.Length * 2,
+                0x124, 15, out var response, true))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (response != 6) throw new NativeFailure("restart_declined");
+        var current = ReadSession(sessionId);
+        if (current is not { State: "active" } || current.LogonAt != employee.LogonAt || current.Sid != employee.Sid)
+            throw new NativeFailure("restart_context");
+        return Restart(handle, session, path!, [], employee.Sid);
+    }
+
+    private static object Restart(SafeProcessHandle process, uint session, string path, string[] arguments,
+        string? employeeSid = null)
     {
         if (!OpenProcessToken(process, 0xA, out var token))
             throw new NativeFailure("restart_context");
         using (token)
         {
-            if (!MatchesInteractiveUser(token, session)) throw new NativeFailure("restart_context");
+            if (!MatchesInteractiveUser(token, session, employeeSid)) throw new NativeFailure("restart_context");
             using var executable = OpenInstallerForOperator(path, 0x21, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
             if (executable.IsInvalid) throw new NativeFailure("windows_permission");
             if (!DuplicateTokenEx(token, 0xB, IntPtr.Zero, 2, 1, out var primary))
@@ -500,6 +556,9 @@ static partial class NativeOperations
                     if (ResumeRestartedProcessThread(launched.Thread) == uint.MaxValue ||
                         WaitForSingleObject(handle, 250) != 258)
                         throw new NativeFailure("restart_launch_failed");
+                    if (employeeSid is not null)
+                        return new { restarted = true, pid = launched.Pid, executor_sid = "S-1-5-18",
+                            executor_context = "maintenance", run_as_sid = employeeSid };
                     return new { restarted = true, pid = launched.Pid };
                 }
                 catch

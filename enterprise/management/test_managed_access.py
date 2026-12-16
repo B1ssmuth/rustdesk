@@ -687,6 +687,44 @@ class ManagedAccessTests(unittest.TestCase):
                 self.assertEqual(final["state"], "completed")
                 self.assertTrue(final["result"]["inventory_confirmed"])
                 self.assertTrue(final["result"]["reboot_required"])
+                key_file = Path(storage) / "maintenance.pem"
+                key_file.write_bytes(ec.generate_private_key(ec.SECP256R1()).private_bytes(
+                    serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+                agent_before_msi_maintenance = agent
+                agent = {**agent, "X-Yesdesk-Agent-Files": "4", "X-Yesdesk-Operator-Admin": "1",
+                         "X-Yesdesk-Maintenance": "2"}
+                self.assertIsNone(poll())
+                with patch.dict(os.environ, {"YESDESK_MAINTENANCE_SIGNING_KEY_FILE": str(key_file)}):
+                    candidate = enqueue("software_candidates")
+                    self.assertIsNotNone(poll())
+                    self.assertEqual(cli.post(agent_route + f"/jobs/{candidate}/result", headers=agent, json={
+                        "nonce": nonce, "outcome": "completed", "data": {"rows": [{**rows[0], "version": "24.0.37"}]},
+                    }).status_code, 200)
+                    msi_args = {"target": target, "candidate_job": candidate}
+                    self.assertEqual(queue("software_remove", confirmed=True, maintenance=True,
+                                           arguments=msi_args).status_code, 403)
+                    response = cli.post(route + "/removal-recipes", headers=auth,
+                                        json={**msi_args, "ou_path": ["Managed"], "confirmed": True})
+                    self.assertEqual(response.status_code, 201, response.text)
+                    self.assertTrue(cli.get(route + f"/jobs/{candidate}", headers=auth)
+                                    .json()["result"]["rows"][0]["maintenance"])
+                    removal = enqueue("software_remove", confirmed=True, maintenance=True, arguments=msi_args)
+                    outbound = json.loads(base64.b64decode(poll()["payload"]))["arguments"]
+                    ticket = outbound["maintenance_ticket"]
+                    self.assertEqual(json.loads(base64.b64decode(ticket["payload"]))["arguments"],
+                                     {"target": target, "kind": "msi"})
+                    self.assertEqual(cli.post(agent_route + f"/jobs/{removal}/result", headers=agent, json={
+                        "nonce": nonce, "outcome": "completed", "data": {
+                            "removed": True, "exit_code": 0, "timed_out": False, "reboot_required": False,
+                            "executor_sid": "S-1-5-18", "executor_context": "maintenance",
+                        },
+                    }).status_code, 200)
+                    self.assertEqual(cli.get(route + f"/jobs/{removal}", headers=auth).json()["state"], "scheduled")
+                    self.assertEqual(cli.post("/v2/agents/monitoring", headers=agent,
+                                              json={**inventory, "programs_truncated": False}).status_code, 200)
+                    self.assertEqual(cli.get(route + f"/jobs/{removal}", headers=auth).json()["state"], "completed")
+                agent = agent_before_msi_maintenance
+                self.assertIsNone(poll())
         finally:
             member.return_value = old_roles
 
@@ -753,6 +791,85 @@ class ManagedAccessTests(unittest.TestCase):
                     self.assertEqual(queue("software_remove", confirmed=True, arguments={
                         "candidate_job": pending, "target": fingerprint,
                     }).status_code, 409)
+                    agent = {**agent, "X-Yesdesk-Maintenance": "2", "X-Yesdesk-Removal-Recipes": "1"}
+                    self.assertIsNone(poll())
+                    pending = enqueue("software_candidates")
+                    self.assertTrue(json.loads(base64.b64decode(poll()["payload"]))["arguments"]["approval_details"])
+                    published_digest = "a" * 64
+                    reviewed.update(image_sha256=published_digest, image_path=r"C:\Program Files\Fixture\uninstall.exe")
+                    self.assertEqual(cli.post(agent_route + f"/jobs/{pending}/result", headers=agent, json=body).status_code, 200)
+                    approval = {"candidate_job": pending, "target": fingerprint, "ou_path": ["Managed"],
+                                "confirmed": True, "verified_sha256": published_digest}
+                    approval_route = route + "/removal-recipes"
+                    self.assertEqual(cli.post(approval_route, headers=auth,
+                                              json={**approval, "verified_sha256": "f" * 64}).status_code, 422)
+                    self.assertEqual(cli.post(approval_route, headers=auth,
+                                              json={**approval, "ou_path": ["Unknown"]}).status_code, 409)
+                    member.return_value = {"workstations"}
+                    self.assertEqual(cli.post(approval_route, headers=auth, json=approval).status_code, 403)
+                    member.return_value = {"workstations", "deployment"}
+                    request = cli.post(approval_route, headers=auth, json=approval)
+                    self.assertEqual(request.status_code, 201, request.text)
+                    recipe_id = request.json()["id"]
+                    catalog = cli.get("/v2/windows-removal-recipes", headers=auth).json()
+                    self.assertTrue(any(row["id"] == recipe_id for row in catalog["rows"]))
+                    approved_candidate = enqueue("software_candidates")
+                    self.assertIsNotNone(poll())
+                    self.assertEqual(cli.post(agent_route + f"/jobs/{approved_candidate}/result",
+                                              headers=agent, json=body).status_code, 200)
+                    removal_args = {"candidate_job": approved_candidate, "target": fingerprint}
+                    self.assertEqual(queue("software_remove", confirmed=True, maintenance=True,
+                                           arguments=removal_args).status_code, 403)
+                    key = ec.generate_private_key(ec.SECP256R1())
+                    key_file = Path(temporary) / "maintenance.pem"
+                    key_file.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                           serialization.NoEncryption()))
+                    profiles = Path(temporary) / "profiles.json"
+                    profiles.write_text(json.dumps({fingerprint: {"profile": "standalone-s", "sha256": published_digest}}))
+                    restart_file = Path(temporary) / "restart.json"
+                    restart_image = r"C:\Program Files\Fixture\Example.exe"
+                    restart_file.write_text(json.dumps([{"ou_path": ["Managed"], "image": restart_image,
+                                                        "sha256": published_digest}]))
+                    with patch.dict(os.environ, {"YESDESK_MAINTENANCE_SIGNING_KEY_FILE": str(key_file),
+                                                 "YESDESK_ELEVATED_UNINSTALLER_PROFILES_FILE": str(profiles),
+                                                 "YESDESK_MANAGED_RESTART_FILE": str(restart_file)}):
+                        removal = enqueue("software_remove", confirmed=True, maintenance=True, arguments=removal_args)
+                        outbound = json.loads(base64.b64decode(poll()["payload"]))["arguments"]
+                        ticket = outbound["maintenance_ticket"]
+                        signed = base64.b64decode(ticket["payload"])
+                        key.public_key().verify(base64.b64decode(ticket["signature"]), signed, ec.ECDSA(hashes.SHA256()))
+                        self.assertEqual(json.loads(signed)["arguments"],
+                                         {"target": fingerprint, "kind": "exe", "profile": "standalone-s",
+                                          "sha256": published_digest})
+                        self.assertEqual(cli.post(agent_route + f"/jobs/{removal}/result", headers=agent, json={
+                            "nonce": nonce, "outcome": "failed", "code": "windows_permission", "windows_error": 5,
+                        }).status_code, 200)
+                        args = {"pid": 42, "started": "20260101000000000000", "session": 2, "image": restart_image}
+                        self.assertEqual(queue("process_restart", confirmed=True, maintenance=True,
+                                               arguments={**args, "image": r"C:\fake.exe"}).status_code, 403)
+                        managed_restart = enqueue("process_restart", confirmed=True, maintenance=True, arguments=args)
+                        outbound = json.loads(base64.b64decode(poll()["payload"]))["arguments"]
+                        ticket = outbound["maintenance_ticket"]
+                        self.assertEqual(json.loads(base64.b64decode(ticket["payload"]))["arguments"],
+                                         {**args, "sha256": published_digest})
+                        restarted = {"restarted": True, "pid": 43, "executor_sid": "S-1-5-18",
+                                     "executor_context": "maintenance", "run_as_sid": OPERATOR_SID}
+                        self.assertEqual(cli.post(agent_route + f"/jobs/{managed_restart}/result", headers=agent, json={
+                            "nonce": nonce, "outcome": "completed", "data": restarted,
+                        }).status_code, 200)
+                        self.assertEqual(cli.get(route + f"/jobs/{managed_restart}", headers=auth).json()["result"],
+                                         {"restarted": True, "pid": 43})
+                    queued = enqueue("software_remove", confirmed=True, arguments=removal_args)
+                    with psycopg.connect(database_url()) as db:
+                        db.execute("UPDATE ad_workstations SET ou_path=ARRAY['Other'] WHERE account_enabled")
+                    self.assertIsNone(poll())
+                    self.assertEqual(cli.get(route + f"/jobs/{queued}", headers=auth).json()["state"], "cancelled")
+                    with psycopg.connect(database_url()) as db:
+                        db.execute("UPDATE ad_workstations SET ou_path=ARRAY['Managed'] WHERE account_enabled")
+                    queued = enqueue("software_remove", confirmed=True, arguments=removal_args)
+                    self.assertEqual(cli.delete(f"/v2/windows-removal-recipes/{recipe_id}", headers=auth).status_code, 200)
+                    self.assertIsNone(poll())
+                    self.assertEqual(cli.get(route + f"/jobs/{queued}", headers=auth).json()["state"], "cancelled")
                     approval_file.write_text(json.dumps({device_id: [fingerprint]}))
                     approved = enqueue("software_candidates")
                     self.assertIsNotNone(poll())

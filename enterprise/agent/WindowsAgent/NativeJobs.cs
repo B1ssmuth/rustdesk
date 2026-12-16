@@ -66,7 +66,8 @@ static class NativeJobs
         request.Headers.Add("X-Yesdesk-Agent-Files", "4");
         request.Headers.Add("X-Yesdesk-Operator-Admin", "1");
         request.Headers.Add("X-Yesdesk-Approved-Removal", "1");
-        if (MaintenanceService.Available()) request.Headers.Add("X-Yesdesk-Maintenance", "1");
+        request.Headers.Add("X-Yesdesk-Removal-Recipes", "1");
+        if (MaintenanceService.Available()) request.Headers.Add("X-Yesdesk-Maintenance", "2");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
         timeout.CancelAfter(TimeSpan.FromSeconds(6));
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
@@ -220,9 +221,11 @@ static class NativeJobs
                     stateRoot ?? throw new InvalidDataException(), stop),
                 "software_candidates" when job.Arguments.TryGetProperty("operator_inventory", out var inventory) &&
                     inventory.ValueKind == JsonValueKind.True => await NativeOperations.ListRemovalForOperator(job),
+                "software_remove" when job.Arguments.TryGetProperty("maintenance_ticket", out _) =>
+                    await MaintenanceService.RunAsync(job, stop),
                 "software_remove" => await NativeOperations.ExecuteOperatorRemoval(job),
                 "file_list" or "file_change" or "file_transfer" => await NativeOperations.ExecuteOperatorFile(root, token, job, stop),
-                "service_start" or "service_stop" or "service_restart" or "service_mode"
+                "service_start" or "service_stop" or "service_restart" or "service_mode" or "process_restart"
                     when job.Arguments.TryGetProperty("maintenance_ticket", out _) => await MaintenanceService.RunAsync(job, stop),
                 "process_list" or "process_stop" or "process_restart" or "process_priority" or "service_list" or "service_start" or
                 "service_stop" or "service_restart" or "service_pause" or "service_continue" or "service_mode" =>

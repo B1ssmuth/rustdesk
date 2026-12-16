@@ -2,7 +2,6 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../date_time.dart';
 import 'management_table.dart';
@@ -309,14 +308,188 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
     };
   }
 
-  Future<void> _remove(Map product) async {
+  Future<void> _approveRecipe(Map product, String fingerprint) async {
+    final admin = widget.softwareAdmin;
+    final job = _candidateJob;
+    if (admin == null || job == null) return;
+    try {
+      final catalog = await admin.removalRecipes(0);
+      if (!mounted) return;
+      final scopes = (catalog['scopes'] as List).cast<Map>();
+      final imageDigest = product['image_sha256'] as String?;
+      var verifiedDigest = '';
+      int? selected;
+      final scope = await showDialog<List>(
+        context: context,
+        builder: (context) => StatefulBuilder(
+          builder: (context, update) => AlertDialog(
+            title: Text(
+                t('Approve uninstall recipe', 'Утвердить рецепт удаления')),
+            content: SizedBox(
+              width: 520,
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Text(
+                    "${product['name']} · ${product['version']} · ${product['publisher'] ?? '—'}"),
+                const SizedBox(height: 8),
+                SelectableText(fingerprint),
+                if (imageDigest != null) ...[
+                  SelectableText(
+                      "${product['image_path']}\nSHA-256: $imageDigest"),
+                  TextField(
+                    onChanged: (value) => update(
+                        () => verifiedDigest = value.trim().toLowerCase()),
+                    decoration: InputDecoration(
+                        labelText: t(
+                      'Independently verified SHA-256',
+                      'Независимо проверенный SHA-256',
+                    )),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                Text(t(
+                    'Verify the exact uninstall recipe before approving it for the selected AD organizational unit.',
+                    'Перед утверждением проверьте точный рецепт удаления. Утверждение действует для выбранного подразделения AD.')),
+                DropdownButton<int>(
+                  isExpanded: true,
+                  value: selected,
+                  hint: Text(t('Organizational unit', 'Подразделение AD')),
+                  items: [
+                    for (var index = 0; index < scopes.length; index++)
+                      DropdownMenuItem(
+                        value: index,
+                        child: Text(
+                          "${(scopes[index]['ou_path'] as List).join(' / ')} · ${scopes[index]['device_count']}",
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                  ],
+                  onChanged: (value) => update(() => selected = value),
+                ),
+              ]),
+            ),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: Text(t('Cancel', 'Отмена'))),
+              FilledButton(
+                onPressed: selected == null ||
+                        imageDigest != null && verifiedDigest != imageDigest
+                    ? null
+                    : () =>
+                        Navigator.pop(context, scopes[selected!]['ou_path']),
+                child: Text(t('Approve', 'Утвердить')),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (scope == null || !mounted) return;
+      await admin.approveRemovalRecipe(job, fingerprint, scope,
+          verifiedSha256: imageDigest == null ? null : verifiedDigest);
+      if (!mounted) return;
+      setState(() => _removalNotice =
+          t('Uninstall recipe approved.', 'Рецепт удаления утверждён.'));
+      await _findRemovalOptions(preserveNotice: true);
+    } catch (error) {
+      if (mounted) setState(() => _removalNotice = windowsAdminError(error, t));
+    }
+  }
+
+  Future<void> _manageRecipes() async {
+    final admin = widget.softwareAdmin;
+    if (admin == null) return;
+    var offset = 0;
+    try {
+      while (mounted) {
+        final catalog = await admin.removalRecipes(offset);
+        if (!mounted) return;
+        final rows = (catalog['rows'] as List).cast<Map>();
+        final selected = await showDialog<String>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: Text(t(
+                'Approved uninstall recipes', 'Утверждённые рецепты удаления')),
+            content: SizedBox(
+              width: 620,
+              height: 360,
+              child: rows.isEmpty
+                  ? Center(
+                      child: Text(t(
+                          'No approved recipes', 'Нет утверждённых рецептов')))
+                  : ListView(
+                      children: [
+                        for (final row in rows)
+                          ListTile(
+                            title: Text("${row['name']} · ${row['version']}"),
+                            subtitle: Text(
+                                "${(row['ou_path'] as List).join(' / ')} · ${row['approved_by']}\n${row['fingerprint']}"),
+                            trailing: TextButton(
+                              onPressed: () =>
+                                  Navigator.pop(context, row['id']),
+                              child: Text(t('Revoke', 'Отозвать')),
+                            ),
+                          ),
+                      ],
+                    ),
+            ),
+            actions: [
+              if (offset > 0)
+                TextButton(
+                    onPressed: () => Navigator.pop(context, 'previous'),
+                    child: Text(t('Previous', 'Назад'))),
+              if (catalog['has_next'] == true)
+                TextButton(
+                    onPressed: () => Navigator.pop(context, 'next'),
+                    child: Text(t('Next', 'Далее'))),
+              TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: Text(t('Close', 'Закрыть'))),
+            ],
+          ),
+        );
+        if (!mounted || selected == null) return;
+        if (selected == 'next' || selected == 'previous') {
+          offset += selected == 'next' ? 100 : -100;
+          continue;
+        }
+        final recipe = rows.firstWhere((row) => row['id'] == selected);
+        final revoke = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: Text(
+                t('Revoke uninstall recipe?', 'Отозвать рецепт удаления?')),
+            content: Text(
+                "${recipe['name']} · ${(recipe['ou_path'] as List).join(' / ')}"),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(context, false),
+                  child: Text(t('Cancel', 'Отмена'))),
+              FilledButton(
+                  onPressed: () => Navigator.pop(context, true),
+                  child: Text(t('Revoke', 'Отозвать'))),
+            ],
+          ),
+        );
+        if (revoke == true) {
+          await admin.revokeRemovalRecipe(selected);
+          if (!mounted) return;
+          await _findRemovalOptions();
+        }
+      }
+    } catch (error) {
+      if (mounted) setState(() => _removalNotice = windowsAdminError(error, t));
+    }
+  }
+
+  Future<void> _remove(Map product, {bool maintenance = false}) async {
     final admin = widget.softwareAdmin;
     if (admin == null || _removalBusy) return;
     if (_candidateExpiry?.isAfter(DateTime.now()) != true) {
       await _findRemovalOptions();
       if (!mounted) return;
       final refreshed = _removalOption(product);
-      if (refreshed == null) {
+      if (refreshed == null ||
+          maintenance && refreshed['maintenance'] != true) {
         setState(() => _removalNotice = _removalReason(product));
         return;
       }
@@ -324,25 +497,50 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
     }
     final job = _candidateJob;
     if (job == null) return;
-    final confirmed = await showDialog<bool>(
+    final decision = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text(t('Uninstall program', 'Удалить программу')),
+        title: Text(maintenance
+            ? t('Uninstall via device maintenance',
+                'Удалить через обслуживание устройства')
+            : t('Uninstall program', 'Удалить программу')),
         content: Text('${product['name']} · ${product['version']}\n'
             '${t('Windows may require a restart.', 'Windows может потребовать перезагрузку.')}'),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => Navigator.pop(context),
             child: Text(t('Cancel', 'Отмена')),
           ),
+          if (!maintenance &&
+              product['scope'] == null &&
+              (product['kind'] == 'msi' || product['image_sha256'] != null))
+            TextButton(
+              onPressed: () => Navigator.pop(context, 'approve'),
+              child: Text(t('Approve recipe for an AD unit',
+                  'Утвердить рецепт для подразделения AD')),
+            ),
+          if (!maintenance && product['maintenance'] == true)
+            TextButton(
+              onPressed: () => Navigator.pop(context, 'maintenance'),
+              child: Text(t('Uninstall via device maintenance',
+                  'Удалить через обслуживание устройства')),
+            ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () => Navigator.pop(context, 'remove'),
             child: Text(t('Uninstall', 'Удалить')),
           ),
         ],
       ),
     );
-    if (!mounted || confirmed != true || _removalBusy) return;
+    if (!mounted || decision == null || _removalBusy) return;
+    if (decision == 'approve') {
+      await _approveRecipe(product, product['target'] as String);
+      return;
+    }
+    if (decision == 'maintenance') {
+      await _remove(product, maintenance: true);
+      return;
+    }
     setState(() {
       _removalBusy = true;
       _candidateJob = null;
@@ -351,10 +549,13 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       _removalNotice = null;
     });
     try {
-      final result = await admin.run('software_remove', '', {
+      final args = <String, dynamic>{
         'candidate_job': job,
         'target': product['target'],
-      });
+      };
+      final result = maintenance
+          ? await admin.runMaintenance('software_remove', args)
+          : await admin.run('software_remove', '', args);
       if (!mounted) return;
       setState(() {
         _removalNotice =
@@ -543,6 +744,15 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           child: Text(t('Export CSV', 'Экспорт CSV')),
         ),
       ]),
+      if (widget.canRemoveSoftware)
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: TextButton.icon(
+            onPressed: _removalBusy ? null : _manageRecipes,
+            icon: const Icon(Icons.rule),
+            label: Text(t('Uninstall recipes', 'Рецепты удаления')),
+          ),
+        ),
       if (_removalBusy) const LinearProgressIndicator(),
       if (_removalNotice != null) Text(_removalNotice!),
       Expanded(
@@ -555,19 +765,15 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
               : (index) {
                   final product = _removalOption(rows[index]);
                   if (_removalBusy) return const SizedBox.shrink();
-                  final approval =
-                      _removalBlock(rows[index])?['approval_target'];
-                  if (product == null && approval is String) {
+                  final block = _removalBlock(rows[index]);
+                  final approval = block?['approval_target'];
+                  if (product == null &&
+                      block?['image_sha256'] != null &&
+                      approval is String) {
                     return IconButton(
                       tooltip: _removalReason(rows[index]),
-                      icon: const Icon(Icons.copy_outlined),
-                      onPressed: () async {
-                        await Clipboard.setData(ClipboardData(text: approval));
-                        if (mounted)
-                          setState(() => _removalNotice = t(
-                              'Approval ID copied to clipboard.',
-                              'Идентификатор для утверждения скопирован.'));
-                      },
+                      icon: const Icon(Icons.fact_check_outlined),
+                      onPressed: () => _approveRecipe(block!, approval),
                     );
                   }
                   return product == null

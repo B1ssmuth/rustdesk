@@ -92,7 +92,7 @@ sealed class MaintenanceService(string stateDirectory, Action ensureStateDirecto
         if (command.Id == Guid.Empty || command.DeviceId != deviceId ||
             !NativeOperations.IsOperatorSid(command.OperatorSid) ||
             command.Expires <= now || command.Expires > now + 15 ||
-            command.Operation is not ("service_start" or "service_stop" or "service_restart" or "service_mode"))
+            command.Operation is not ("service_start" or "service_stop" or "service_restart" or "service_mode" or "software_remove" or "process_restart"))
             throw new InvalidDataException();
         return command;
     }
@@ -113,7 +113,7 @@ sealed class MaintenanceService(string stateDirectory, Action ensureStateDirecto
         await channel.ConnectAsync(5000, stop);
         await SendAsync(channel, ticket, stop);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        timeout.CancelAfter(TimeSpan.FromSeconds(55));
+        timeout.CancelAfter(TimeSpan.FromSeconds(job.Operation == "software_remove" ? 150 : 55));
         var reply = await ReceiveAsync<Reply>(channel, timeout.Token);
         if (reply.ExecutorSid != "S-1-5-18") throw new InvalidDataException();
         if (reply.Code is string failure) throw new NativeFailure(failure, reply.WindowsError);
@@ -169,7 +169,12 @@ sealed class MaintenanceService(string stateDirectory, Action ensureStateDirecto
             if (command.Expires <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
                 throw new NativeFailure("maintenance_authorization");
             Audit(command, executor, "started");
-            var result = NativeOperations.ExecuteMaintenanceService(command.Operation, command.Arguments);
+            var result = command.Operation switch
+            {
+                "software_remove" => NativeOperations.ExecuteMaintenanceRemoval(command.Arguments, command.Expires),
+                "process_restart" => NativeOperations.ExecuteManagedRestart(command.Arguments, command.Expires),
+                _ => NativeOperations.ExecuteMaintenanceService(command.Operation, command.Arguments),
+            };
             Audit(command, executor, "completed");
             return new(executor, JsonSerializer.SerializeToElement(result, Protocol), null, null);
         }

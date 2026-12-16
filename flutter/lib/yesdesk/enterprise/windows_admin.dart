@@ -42,6 +42,25 @@ class WindowsAdmin {
   Future<Map> powerStatus(String jobId) async =>
       await request('$_nativePath/jobs/$jobId') as Map;
 
+  Future<Map> removalRecipes(int offset) async =>
+      await request('/v2/windows-removal-recipes',
+          query: {'offset': offset.toString()}) as Map;
+
+  Future<void> approveRemovalRecipe(String job, String fingerprint, List scope,
+      {String? verifiedSha256}) async {
+    await request('$_nativePath/removal-recipes', method: 'POST', body: {
+      'candidate_job': job,
+      'target': fingerprint,
+      'ou_path': scope,
+      if (verifiedSha256 != null) 'verified_sha256': verifiedSha256,
+      'confirmed': true,
+    });
+  }
+
+  Future<void> revokeRemovalRecipe(String id) async {
+    await request('/v2/windows-removal-recipes/$id', method: 'DELETE');
+  }
+
   Future<Map> softwareHistory(int offset) async =>
       await request('$_nativePath/software-history',
           query: {'offset': offset.toString()}) as Map;
@@ -530,6 +549,9 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
       'restart_unsupported' => text(
           'The application is not approved for restart.',
           'Перезапуск этого приложения не разрешён.'),
+      'restart_declined' => text(
+          'The user declined the restart or did not respond.',
+          'Пользователь отклонил перезапуск или не ответил.'),
       'restart_context' => text(
           'The original Windows user context could not be verified.',
           'Не удалось подтвердить исходный пользовательский контекст Windows.'),

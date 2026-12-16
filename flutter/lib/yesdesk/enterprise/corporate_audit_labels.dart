@@ -104,6 +104,15 @@ const _actions = {
     'Установка и обновление ПО'
   ),
   'windows_software_remove': ('Uninstall software', 'Удаление программы'),
+  'windows_removal_recipe': ('Uninstall recipe', 'Рецепт удаления'),
+  'windows_software_remove_maintenance': (
+    'Uninstall via device maintenance',
+    'Удаление через обслуживание устройства'
+  ),
+  'windows_process_restart_maintenance': (
+    'Managed application restart',
+    'Перезапуск управляемого приложения'
+  ),
   'windows_power_restart': (
     'Restart workstation',
     'Перезагрузка рабочей станции'

@@ -131,7 +131,7 @@ static partial class NativeOperations
     }
 
     private sealed record RemovalBlock(string Name, string Version, string Publisher, string Reason,
-        Guid? ProductCode, string? Scope = null, string? ApprovalTarget = null);
+        Guid? ProductCode, string? Scope = null, string? ApprovalTarget = null, string? ImageSha256 = null, string? ImagePath = null);
 
     private static IList<RemovalProduct> ReadRemovalPolicy(string? target = null, List<RemovalBlock>? blocked = null,
         bool explainApproval = false, string? approvedTarget = null)
@@ -213,7 +213,7 @@ static partial class NativeOperations
                                 "exe", null, view, key, command.Value.Executable, command.Value.Arguments, hash);
                         else if (explainApproval)
                             blocked?.Add(new(name, version, publisher, "removal_approval_required", null,
-                                ApprovalTarget: fingerprint));
+                                ApprovalTarget: fingerprint, ImageSha256: hash.ToLowerInvariant(), ImagePath: command.Value.Executable));
                         continue;
                     }
                     if (installedMsi)
@@ -517,8 +517,13 @@ static partial class NativeOperations
             explainApproval: args.TryGetProperty("explain_approval", out var approval) && approval.GetBoolean());
         var personal = operatorSid is null ? [] : ReadOperatorMsi(operatorSid, blocked)
             .Concat(ReadOperatorAppx(operatorSid));
-        var rows = personal.Concat(machine).Take(256).Select(product => product.Scope is null
-            ? (object)new { product.Target, product.Name, product.Version, product.Publisher, product.Kind, product.ProductCode }
+        var details = args.TryGetProperty("approval_details", out _);
+        var rows = personal.Concat(machine).Take(256).Select(product =>
+            details && product.Kind == "exe" && product.Executable is not null && product.Sha256 is not null
+            ? (object)new { product.Target, product.Name, product.Version, product.Publisher, product.Kind,
+                product.ProductCode, image_path = product.Executable, image_sha256 = product.Sha256.ToLowerInvariant() }
+            : product.Scope is null
+            ? new { product.Target, product.Name, product.Version, product.Publisher, product.Kind, product.ProductCode }
             : product.PackageName is null
                 ? new { product.Target, product.Name, product.Version, product.Publisher, product.Kind,
                     product.ProductCode, product.Scope }
@@ -532,7 +537,10 @@ static partial class NativeOperations
             {
                 var reason = !fileReasons && item.Reason == "unverified_uninstaller_file" ? "no_verified_uninstaller" : item.Reason;
                 if (item.ApprovalTarget is not null)
-                    return (object)new { item.Name, item.Version, item.Publisher, item.ProductCode, reason, item.ApprovalTarget };
+                    return details
+                        ? (object)new { item.Name, item.Version, item.Publisher, item.ProductCode, reason,
+                            item.ApprovalTarget, item.ImageSha256, item.ImagePath }
+                        : new { item.Name, item.Version, item.Publisher, item.ProductCode, reason, item.ApprovalTarget };
                 return item.Scope is null
                     ? (object)new { item.Name, item.Version, item.Publisher, item.ProductCode, reason }
                     : new { item.Name, item.Version, item.Publisher, item.ProductCode, reason, item.Scope };
@@ -542,7 +550,7 @@ static partial class NativeOperations
 
     internal static Task<object> ListRemovalForOperator(NativeJobs.Job job) =>
         RunAsOperator(job, "operator_identity", _ => Task.FromResult(
-            RemovalCandidates(Arguments(job.Arguments, "explain", "file_reasons", "operator_inventory", "operator_context", "explain_approval"),
+            RemovalCandidates(Arguments(job.Arguments, "explain", "file_reasons", "operator_inventory", "operator_context", "explain_approval", "approval_details"),
                 job.OperatorSid)));
 
     private static IEnumerable<RemovalProduct> ReadOperatorMsi(string sid, List<RemovalBlock>? blocked = null)
@@ -643,6 +651,92 @@ static partial class NativeOperations
             ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
              Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script))], execution);
         return new { removed = code == 0, exit_code = code, timed_out = code is null, reboot_required = false };
+    }
+
+    internal static object ExecuteMaintenanceRemoval(JsonElement arguments, long expires)
+    {
+        using var executor = WindowsIdentity.GetCurrent();
+        if (!executor.IsSystem) throw new NativeFailure("maintenance_authorization");
+        var args = Arguments(arguments, "target", "kind", "profile", "sha256");
+        var target = Target(args);
+        var kind = Text(args, "kind", 3);
+        RequireInstallerIdle();
+        if (kind == "exe") return ExecuteMaintenanceExe(executor, args, target, expires);
+        if (kind != "msi" || args.TryGetProperty("profile", out _) || args.TryGetProperty("sha256", out _))
+            throw new InvalidDataException();
+        var product = ReadRemovalPolicy(target).SingleOrDefault(item =>
+            item.Target == target && item.Kind == "msi" && item.ProductCode.HasValue)
+            ?? throw new NativeFailure("software_policy");
+        var code = product.ProductCode!.Value;
+        var cached = MachineMsiProperty(code, "LocalPackage");
+        var cacheRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Installer");
+        if (cached is null || !Path.IsPathFullyQualified(cached) || Path.GetFullPath(cached) != cached ||
+            !string.Equals(Path.GetDirectoryName(cached), cacheRoot, StringComparison.OrdinalIgnoreCase) ||
+            !Path.GetExtension(cached).Equals(".msi", StringComparison.OrdinalIgnoreCase) ||
+            !TrustedInstallerCache(new FileInfo(cached)) || !TrustedInstallerCache(new DirectoryInfo(cacheRoot)))
+            throw new NativeFailure("installer_integrity");
+
+        var executable = Path.Combine(Environment.SystemDirectory, "msiexec.exe");
+        using var execution = OpenInstallerForOperator(executable, 0x21, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+        if (execution.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        EnsureJobCurrent(expires);
+        var exitCode = StartOperatorUninstaller(executor, executable,
+            ["/x", code.ToString("B"), "/qn", "/norestart", "REBOOT=ReallySuppress"], execution);
+        return new
+        {
+            removed = exitCode is 0 or 3010 or 1641 && Confirm(() => RemovalObserved(product)),
+            exit_code = exitCode, timed_out = exitCode is null,
+            reboot_required = exitCode is 3010 or 1641,
+            executor_sid = executor.User!.Value, executor_context = "maintenance",
+        };
+    }
+
+    private static object ExecuteMaintenanceExe(WindowsIdentity executor, JsonElement args, string target, long expires)
+    {
+        if (Text(args, "profile", 16) != "standalone-s") throw new InvalidDataException();
+        var digest = Text(args, "sha256", 64);
+        if (digest.Length != 64 || !digest.All(char.IsAsciiHexDigit)) throw new InvalidDataException();
+        var product = ReadRemovalPolicy(target, approvedTarget: target).SingleOrDefault(item =>
+            item.Target == target && item.Kind == "exe" && item.ProductCode is null)
+            ?? throw new NativeFailure("software_policy");
+        if (product.Arguments is not ["/S"] || product.Executable is not { } executable ||
+            !string.Equals(product.Sha256, digest, StringComparison.OrdinalIgnoreCase) ||
+            !AllowedUninstallerPath(executable))
+            throw new NativeFailure("installer_integrity");
+
+        using var execution = OpenInstallerForOperator(executable, 0x21, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+        if (execution.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        using (var stream = FileContent(execution, FileAccess.Read))
+        {
+            if (stream.Length > 256L * 1024 * 1024 ||
+                !CryptographicOperations.FixedTimeEquals(SHA256.HashData(stream), Convert.FromHexString(digest)))
+                throw new NativeFailure("installer_integrity");
+        }
+        EnsureJobCurrent(expires);
+        var code = StartOperatorUninstaller(executor, executable, ["/S"], execution);
+        return new
+        {
+            removed = code is 0 or 3010 or 1641 && Confirm(() => RemovalObserved(product)),
+            exit_code = code, timed_out = code is null,
+            reboot_required = code is 3010 or 1641,
+            executor_sid = executor.User!.Value, executor_context = "maintenance",
+        };
+    }
+
+    private static bool TrustedInstallerCache(FileSystemInfo path)
+    {
+        if (!path.Exists || (path.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+        FileSystemSecurity acl = path is FileInfo file
+            ? file.GetAccessControl() : ((DirectoryInfo)path).GetAccessControl();
+        const FileSystemRights mutations = FileSystemRights.Write |
+            FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
+            FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+        return TrustedWriter(acl.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier) &&
+            !acl.GetAccessRules(true, true, typeof(SecurityIdentifier)).OfType<FileSystemAccessRule>()
+                .Any(rule => rule.AccessControlType == AccessControlType.Allow &&
+                    !rule.PropagationFlags.HasFlag(PropagationFlags.InheritOnly) &&
+                    (rule.FileSystemRights & mutations) != 0 &&
+                    !TrustedWriter(rule.IdentityReference as SecurityIdentifier));
     }
 
     internal static Task<object> ExecuteOperatorRemoval(NativeJobs.Job job) =>
