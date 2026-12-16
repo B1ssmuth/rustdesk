@@ -34,6 +34,15 @@ EXCLUDED_ACCOUNT_FLAGS = (
     ACCOUNT_DISABLED | INTERDOMAIN_TRUST_ACCOUNT | SERVER_TRUST_ACCOUNT | PARTIAL_SECRETS_ACCOUNT
 )
 SERVER_OUS = {"server", "servers", "domain controllers"}
+INFRASTRUCTURE_OU = re.compile(
+    r"(?:^|[^\w])(?:servers?|domain[ -]+controllers?|nas|hypervisors?|hyper[ -]?v|vmware|esxi?|"
+    r"сервер\w*|контроллер\w*[ -]+домен\w*|гипервизор\w*|виртуализац\w*)(?:$|[^\w])",
+    re.IGNORECASE,
+)
+
+
+def workstation_policy_ou(path):
+    return not any(INFRASTRUCTURE_OU.search(unit.replace("_", " ")) for unit in path)
 WINDOWS_CLIENT_OS = re.compile(rb"windows (?:10|11)(?: .+)?")
 LOOKUP_ERRORS = (LDAPException, OSError, ValueError, KeyError, IndexError, TypeError, OverflowError)
 

@@ -8,6 +8,50 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   String russian(String _, String text) => text;
 
+  testWidgets('AppX groups matching packages but keeps individual owners',
+      (tester) async {
+    const package = 'Test.App_1.2.3.4_x64__8wekyb3d8bbwe';
+    final rows = [
+      for (final (sid, user) in [
+        ('S-1-5-21-666-222-333-1001', 'WORKSTATION/qqq'),
+        ('S-1-5-21-111-222-333-1002', 'CORP/operator'),
+      ])
+        {
+          'package_name': package,
+          'name': 'Test.App',
+          'display_name': 'Test App',
+          'version': '1.2.3.4',
+          'installer_type': 'appx',
+          'user_sid': sid,
+          'owner_name': user,
+        },
+      {
+        'name': 'System.Test',
+        'installer_type': 'appx',
+        'system_app': true,
+        'version': '1.0',
+      },
+    ];
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+          body: DeviceMonitoring(
+        programs: true,
+        text: russian,
+        load: () async => {
+          'metrics': {'additional_programs': rows}
+        },
+      )),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('Test App'), findsOneWidget);
+    expect(find.text('Владельцев: 2'), findsOneWidget);
+    expect(find.text('System.Test'), findsNothing);
+    await tester.tap(find.text('Test App'));
+    await tester.pumpAndSettle();
+    expect(find.text('WORKSTATION/qqq'), findsOneWidget);
+    expect(find.text('CORP/operator'), findsOneWidget);
+  });
+
   testWidgets('central service policy is submitted for the selected device',
       (tester) async {
     Map<String, dynamic>? submitted;
@@ -53,12 +97,23 @@ void main() {
       'machine MSI gets a row action by ProductCode despite display differences',
       (tester) async {
     const code = '23170f69-40c1-2702-2301-000001000000';
+    Map? removal;
     final admin = WindowsAdmin(
       'directory-row',
       (path, {query, String method = 'GET', body}) async {
         if (method == 'POST') {
+          if (body?['operation'] == 'software_remove') {
+            removal = body;
+            return {'id': 'uninstall'};
+          }
           expect(body?['operation'], 'software_candidates');
           return {'id': 'options'};
+        }
+        if (path.endsWith('/uninstall')) {
+          return {
+            'state': 'completed',
+            'result': {'removed': true, 'inventory_confirmed': true}
+          };
         }
         return {
           'state': 'completed',
@@ -69,6 +124,8 @@ void main() {
                 'kind': 'msi',
                 'product_code': code,
                 'target': 'stable-msi-target',
+                'maintenance': true,
+                'personal_execution': false,
                 'name': '7-Zip',
                 'version': '23.01.00',
                 'publisher': 'Igor Pavlov'
@@ -109,8 +166,15 @@ void main() {
     await tester.tap(find.byTooltip('Удалить'));
     await tester.pumpAndSettle();
     expect(find.text('Удалить программу'), findsOneWidget);
-    await tester.tap(find.text('Отмена'));
+    expect(find.textContaining('утверждённый рецепт'), findsOneWidget);
+    expect(find.byType(TextField), findsOneWidget,
+        reason: 'Only the background search field is present.');
+    await tester.tap(find.widgetWithText(FilledButton, 'Удалить'));
     await tester.pumpAndSettle();
+    expect(removal?['maintenance'], true);
+    expect(removal?['confirmed'], true);
+    expect(removal?['arguments'],
+        {'candidate_job': 'options', 'target': 'stable-msi-target'});
   });
 
   test('native operations submit typed jobs and use the persisted result',

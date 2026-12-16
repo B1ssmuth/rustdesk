@@ -142,7 +142,10 @@ class FfiModel with ChangeNotifier {
         viewOnly: viewOnly,
         keyboard: keyboard,
         clipboard: permissions['clipboard'] != false,
-        files: permissions['file'] != false,
+        files: corporateConnection
+            ? permissions['file'] == true
+            : permissions['file'] != false,
+        independentFiles: corporateConnection,
       );
 
   void _markDesktopConnectionInterrupted() {
@@ -1249,7 +1252,8 @@ class FfiModel with ChangeNotifier {
       }
       Map<String, dynamic> features = json.decode(evt['features']);
       _pi.features.privacyMode = features['privacy_mode'] == true;
-      _pi.features.sessionFileManager = features['session_file_manager'] == true;
+      _pi.features.sessionFileManager =
+          features['session_file_manager'] == true;
       _pi.features.terminal = features['terminal'] == true;
       if (!isCache) {
         handleResolutions(peerId, evt["resolutions"]);
@@ -3818,7 +3822,8 @@ class FFI {
   void routeTerminalResponse(Map<String, dynamic> evt) {
     final int terminalId = TerminalModel.getTerminalIdFromEvt(evt);
 
-    if (terminalId == 0 && evt['type'] == 'error' &&
+    if (terminalId == 0 &&
+        evt['type'] == 'error' &&
         evt['message'] == 'yesdesk_terminal_revoked') {
       for (final model in _terminalModels.values.toList()) {
         if (model.corporate) model.handleTerminalResponse(evt);

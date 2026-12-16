@@ -233,9 +233,11 @@ pub struct Connection {
     corporate_attempt: Option<super::corporate_grant::Attempt>,
     corporate_grant_id: Option<String>,
     corporate_active: Option<Arc<corporate_grant::ActiveGrant>>,
+    corporate_audit_grant: Option<Arc<corporate_grant::ActiveGrant>>,
     #[cfg(windows)]
     corporate_terminals: HashSet<i32>,
     corporate_tools: bool,
+    corporate_files_authorized: bool,
     #[cfg(windows)]
     corporate_desktop_switch: Option<Instant>,
     #[cfg(windows)]
@@ -250,6 +252,7 @@ pub struct Connection {
     file_timer: crate::RustDeskInterval,
     file_transfer: Option<(String, bool)>,
     session_file_used: bool,
+    corporate_file_jobs: HashMap<i32, &'static str>,
     view_camera: bool,
     terminal: bool,
     port_forward_socket: Option<Framed<TcpStream, BytesCodec>>,
@@ -435,7 +438,9 @@ impl Connection {
             corporate_attempt: None,
             corporate_grant_id: None,
             corporate_active: None,
+            corporate_audit_grant: None,
             corporate_tools: false,
+            corporate_files_authorized: false,
             #[cfg(windows)]
             corporate_terminals: HashSet::new(),
             #[cfg(windows)]
@@ -452,6 +457,7 @@ impl Connection {
             file_timer: crate::rustdesk_interval(time::interval(SEC30)),
             file_transfer: None,
             session_file_used: false,
+            corporate_file_jobs: HashMap::new(),
             view_camera: false,
             terminal: false,
             port_forward_socket: None,
@@ -614,7 +620,7 @@ impl Connection {
             (_tx_clip, rx_clip) = mpsc::unbounded_channel::<i32>();
         }
 
-        let mut corporate_status: Option<tokio::task::JoinHandle<Result<(), CorporateDenial>>> = None;
+        let mut corporate_status: Option<tokio::task::JoinHandle<Result<bool, CorporateDenial>>> = None;
         let mut terminal_status: Option<tokio::task::JoinHandle<Result<(), CorporateDenial>>> = None;
         loop {
             tokio::select! {
@@ -719,7 +725,8 @@ impl Connection {
                                     conn.on_close("file permission revoked", false).await;
                                     break;
                                 }
-                                conn.send_permission(Permission::File, enabled).await;
+                                conn.send_permission(Permission::File,
+                                    if conn.supports_session_file_manager() { conn.session_file_allowed() } else { enabled }).await;
                                 #[cfg(feature = "unix-file-copy-paste")]
                                 if !enabled {
                                     conn.try_empty_file_clipboard();
@@ -744,6 +751,17 @@ impl Connection {
                             }
                         }
                         ipc::Data::RawMessage(bytes) => {
+                            if !conn.corporate_file_jobs.is_empty() {
+                                if let Ok(msg) = Message::parse_from_bytes(&bytes) {
+                                    if let Some(message::Union::FileResponse(response)) = msg.union {
+                                        match response.union {
+                                            Some(file_response::Union::Done(done)) => conn.finish_corporate_file(done.id, "completed"),
+                                            Some(file_response::Union::Error(error)) => conn.finish_corporate_file(error.id, "failed"),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
                             allow_err!(conn.stream.send_raw(bytes).await);
                         }
                         #[cfg(target_os = "windows")]
@@ -826,11 +844,17 @@ impl Connection {
                         }
                         ipc::Data::FileReadDone { id, file_num, conn_id } => {
                             if conn_id == conn.inner.id() {
+                                if conn.cm_read_job_ids.contains(&id) {
+                                    conn.finish_corporate_file(id, "completed");
+                                }
                                 conn.handle_file_read_done(id, file_num).await;
                             }
                         }
                         ipc::Data::FileReadError { id, file_num, err, conn_id } => {
                             if conn_id == conn.inner.id() {
+                                if conn.cm_read_job_ids.contains(&id) {
+                                    conn.finish_corporate_file(id, "failed");
+                                }
                                 conn.handle_file_read_error(id, file_num, err).await;
                             }
                         }
@@ -1005,7 +1029,18 @@ impl Connection {
                     }
                 } => {
                     corporate_status = None;
-                    if !matches!(status, Ok(Ok(()))) {
+                    if let Ok(Ok(files)) = status {
+                        if conn.corporate_files_authorized != files {
+                            conn.corporate_files_authorized = files;
+                            let allowed = conn.session_file_allowed();
+                            conn.send_permission(Permission::File, allowed).await;
+                            if !allowed && conn.session_file_used {
+                                conn.send_close_reason_no_retry("No permission of file transfer").await;
+                                conn.on_close("file permission revoked", false).await;
+                                break;
+                            }
+                        }
+                    } else {
                         let reason = match status {
                             Err(_) | Ok(Err(CorporateDenial::EndpointRedemptionUnavailable)) =>
                                 "yesdesk_corporate_management_unavailable",
@@ -1037,7 +1072,7 @@ impl Connection {
                             (conn.corporate_active.clone(), conn.corporate_channel_binding.clone())
                         {
                             corporate_status = Some(tokio::spawn(async move {
-                                timeout(2_000, grant.check(&transport, "status"))
+                                timeout(2_000, grant.file_entitlement(&transport))
                                     .await
                                     .unwrap_or(Err(CorporateDenial::EndpointRedemptionUnavailable))
                             }));
@@ -1992,8 +2027,27 @@ impl Connection {
 
     fn session_file_allowed(&self) -> bool {
         self.supports_session_file_manager() && self.file
-            && (self.corporate_active.is_none() || self.peer_keyboard_enabled())
+            && (self.corporate_grant_id.is_none() || self.corporate_files_authorized)
             && self.host_allows(keys::OPTION_ENABLE_FILE_TRANSFER)
+    }
+
+    async fn record_corporate_desktop(&mut self, event: &str) -> bool {
+        let (Some(grant), Some(transport)) = (&self.corporate_audit_grant, &self.corporate_channel_binding) else {
+            return false;
+        };
+        matches!(timeout(2_000, grant.check(transport, event)).await, Ok(Ok(())))
+    }
+
+    fn finish_corporate_file(&mut self, job: i32, state: &'static str) {
+        let Some(operation) = self.corporate_file_jobs.remove(&job) else { return };
+        if let (Some(grant), Some(transport)) =
+            (self.corporate_active.clone(), self.corporate_channel_binding.clone())
+        {
+            tokio::spawn(async move {
+                let event = format!("file-{operation}-{state}-{job}");
+                let _ = timeout(2_000, grant.check(&transport, &event)).await;
+            });
+        }
     }
 
     fn try_sub_monitor_services(&mut self) {
@@ -3160,6 +3214,33 @@ impl Connection {
                                 return true;
                             }
                         }
+                        if self.corporate_active.is_some() && in_session {
+                            let action = match &fa.union {
+                                Some(file_action::Union::Send(item)) => Some((item.id, "download")),
+                                Some(file_action::Union::Receive(item)) => Some((item.id, "upload")),
+                                Some(file_action::Union::RemoveFile(item)) => Some((item.id, "delete")),
+                                Some(file_action::Union::RemoveDir(item)) => Some((item.id, "delete")),
+                                Some(file_action::Union::Create(item)) => Some((item.id, "create")),
+                                Some(file_action::Union::Rename(item)) => Some((item.id, "rename")),
+                                Some(file_action::Union::Cancel(item)) => {
+                                    self.finish_corporate_file(item.id, "cancelled");
+                                    None
+                                }
+                                _ => None,
+                            };
+                            if let Some((id, operation)) = action {
+                                let event = format!("file-{operation}-started-{id}");
+                                let pending = self.corporate_file_jobs.get(&id).copied();
+                                if id < 0 || pending.is_some_and(|item| item != operation) ||
+                                    (pending.is_none() && self.corporate_file_jobs.len() >= 128) ||
+                                    !self.record_corporate_desktop(&event).await
+                                {
+                                    self.send(fs::new_error(id, "No permission of file transfer", 0)).await;
+                                    return true;
+                                }
+                                self.corporate_file_jobs.insert(id, operation);
+                            }
+                        }
                         match fa.union {
                             Some(file_action::Union::ReadEmptyDirs(rd)) => {
                                 self.read_empty_dirs(&rd.path, rd.include_hidden);
@@ -3771,7 +3852,9 @@ impl Connection {
         }
         self.lr.my_id = format!("corporate:{}", admission.grant_id);
         self.corporate_grant_id = Some(admission.grant_id);
-        self.corporate_active = admission.unattended.map(Arc::new);
+        let grant = Arc::new(admission.audit_grant);
+        self.corporate_active = admission.unattended.then(|| grant.clone());
+        self.corporate_audit_grant = Some(grant);
         if self.corporate_active.is_some() {
             self.disable_keyboard = true;
             self.stream.set_send_timeout(1_500);
@@ -3813,7 +3896,7 @@ impl Connection {
             (Permission::Keyboard, self.keyboard),
             (Permission::Clipboard, self.clipboard),
             (Permission::Audio, self.audio),
-            (Permission::File, self.file),
+            (Permission::File, self.session_file_allowed()),
             (Permission::Restart, self.restart),
             (Permission::Recording, self.recording),
             (Permission::BlockInput, false),
@@ -3830,6 +3913,7 @@ impl Connection {
         log::info!("Corporate session admitted on connection {} (grant {})",
             self.inner.id(), self.corporate_grant_id.as_deref().unwrap_or_default());
         self.post_conn_audit(json!({"action": "corporate_admit", "grant_id": self.corporate_grant_id}));
+        self.record_corporate_desktop("connection-started").await;
         true
     }
 
@@ -4770,6 +4854,11 @@ impl Connection {
             self.corporate_input.store(CORPORATE_INPUT_CLOSED, Ordering::Release);
             log::info!("Corporate session {grant_id} closed: {reason}");
             self.post_conn_audit(json!({"action": "corporate_close", "grant_id": grant_id, "reason": reason}));
+            let pending: Vec<_> = self.corporate_file_jobs.keys().copied().collect();
+            for job in pending {
+                self.finish_corporate_file(job, "unconfirmed");
+            }
+            self.record_corporate_desktop("connection-closed").await;
         }
         // If voice A,B -> C, and A,B has voice call
         // B disconnects, C will reset the voice call input.

@@ -102,6 +102,15 @@ static partial class NativeOperations
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             return new { accepted = true };
         }
+        if (operation == "session_lock")
+        {
+            if (session.State != "active" || session.Transport is not ("console" or "rdp"))
+                throw new NativeFailure("target_changed");
+            LockSession(session, target, expires);
+            if (!Confirm(() => ReadSession(id) is { State: "locked" } current && SessionTarget(current) == target))
+                throw new NativeFailure("result_unconfirmed");
+            return new { changed = true };
+        }
         if (operation == "session_disconnect" && (session.Transport != "rdp" || session.State is not ("active" or "locked")))
             throw new NativeFailure("target_changed");
         var accepted = operation == "session_disconnect"
@@ -119,6 +128,41 @@ static partial class NativeOperations
         if (!confirmed) throw new NativeFailure("result_unconfirmed");
         return new { changed = true };
     }
+
+    private static void LockSession(Wts.Session session, string target, long expires)
+    {
+        if (!Wts.WTSQueryUserToken((uint)session.SessionId, out var token))
+        {
+            var error = Marshal.GetLastWin32Error();
+            token?.Dispose();
+            throw new Win32Exception(error);
+        }
+        using (token)
+        using (var identity = new System.Security.Principal.WindowsIdentity(token.DangerousGetHandle()))
+        {
+            if (identity.User?.Value != session.Sid || ReadSession(session.SessionId) is not { State: "active" } current ||
+                SessionTarget(current) != target)
+                throw new NativeFailure("target_changed");
+            var image = Environment.ProcessPath ?? throw new NativeFailure("operation_failed");
+            var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Desktop = @"winsta0\default" };
+            var command = new System.Text.StringBuilder(QuoteInstallerArgument(image) + " --lock-interactive-session");
+            EnsureJobCurrent(expires);
+            if (!CreateProcessAsUser(token, image, command, IntPtr.Zero, IntPtr.Zero, false,
+                    0x08000000, IntPtr.Zero, Environment.SystemDirectory, ref startup, out var child))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            using var process = new Microsoft.Win32.SafeHandles.SafeProcessHandle(child.Process, ownsHandle: true);
+            CloseHandle(child.Thread);
+            if (WaitForSingleObject(process, 3000) != 0 ||
+                !ReadMsiProcessExit(process, out var code) || code != 0)
+                throw new NativeFailure("result_unconfirmed");
+        }
+    }
+
+    // Only the interactive thread's own desktop can be locked by this Win32 API.
+    [DllImport("user32.dll", EntryPoint = "LockWorkStation", ExactSpelling = true)]
+    private static extern bool LockWorkStation();
+
+    internal static bool LockInteractiveDesktop() => LockWorkStation();
 
     private static Wts.Session? ReadSession(int id) =>
         (Wts.Snapshot(id) ?? throw new NativeFailure("result_unconfirmed")).SingleOrDefault();

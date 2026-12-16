@@ -3,6 +3,7 @@ import 'package:flutter_hbb/yesdesk/remote/session_bar.dart';
 import 'package:flutter_hbb/yesdesk/remote/session_metrics.dart';
 import 'package:flutter_hbb/yesdesk/remote/session_state.dart';
 import 'package:flutter_hbb/yesdesk/theme.dart';
+import 'package:flutter_hbb/yesdesk/ssh/widgets/ssh_strings.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -29,6 +30,30 @@ void main() {
         }
       }
     }
+  });
+
+  test('corporate view mode leaves only independently granted files enabled',
+      () {
+    for (final files in [false, true]) {
+      final permissions = RemoteSessionPermissions(
+        active: true,
+        viewOnly: true,
+        keyboard: true,
+        clipboard: true,
+        files: files,
+        independentFiles: true,
+      );
+      expect(permissions.canTransferFiles, files);
+      expect(permissions.canSendKeys, false);
+      expect(permissions.canUseClipboard, false);
+    }
+  });
+
+  test('saved language takes precedence and unsupported values use RU or EN', () {
+    expect(yesDeskLanguage('en', 'ru_RU'), 'en');
+    expect(yesDeskLanguage('ru', 'en_US'), 'ru');
+    expect(yesDeskLanguage('de', 'ru_RU'), 'ru');
+    expect(yesDeskLanguage('de', 'fr_FR'), 'en');
   });
 
   test('a stale frame cannot complete recovery before peer info arrives', () {

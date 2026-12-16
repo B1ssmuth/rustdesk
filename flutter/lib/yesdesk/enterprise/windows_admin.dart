@@ -42,9 +42,11 @@ class WindowsAdmin {
   Future<Map> powerStatus(String jobId) async =>
       await request('$_nativePath/jobs/$jobId') as Map;
 
-  Future<Map> removalRecipes(int offset) async =>
-      await request('/v2/windows-removal-recipes',
-          query: {'offset': offset.toString()}) as Map;
+  Future<Map> removalRecipes(int offset, {String? fingerprint}) async =>
+      await request('/v2/windows-removal-recipes', query: {
+        'offset': offset.toString(),
+        if (fingerprint != null) 'fingerprint': fingerprint,
+      }) as Map;
 
   Future<void> approveRemovalRecipe(
       String job, String fingerprint, Map<String, dynamic> policy) async {
@@ -107,6 +109,7 @@ class WindowsAdmin {
             'session_notify',
             'session_disconnect',
             'session_logoff',
+            'session_lock',
             'software_remove',
             'file_change',
           }.contains(operation) ||

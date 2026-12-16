@@ -85,6 +85,8 @@ class InstalledProgram(Payload):
     installer_type: Literal["msi", "exe", "appx"] | None = None
     user_sid: str | None = Field(default=None, pattern=r"^S-1-[0-9]+(-[0-9]+){1,15}$", max_length=184)
     package_name: str | None = Field(default=None, max_length=256)
+    display_name: str | None = Field(default=None, max_length=256)
+    system_app: bool | None = None
     registry_view: Literal["32", "64"] | None
     estimated_bytes: int | None = Field(default=None, ge=0, le=2**31 * 1024)
 
@@ -130,6 +132,7 @@ class WindowsMonitoring(Payload):
     mac_addresses: list[Annotated[str, Field(pattern=r"^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$")]] = Field(max_length=64)
     network_interfaces: list[MonitoringInterface] | None = Field(default=None, max_length=32)
     client_version: str | None = Field(default=None, max_length=40)
+    agent_build: str | None = Field(default=None, pattern=r"^(?:[a-f0-9]{40}|[a-f0-9]{64})$")
     disks: list[MonitoringDisk] = Field(max_length=32)
     programs: list[InstalledProgram] | None = Field(default=None, max_length=2048)
     programs_truncated: bool = False
@@ -527,6 +530,8 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
         metrics = payload.model_dump(mode="json", exclude=excluded)
         if payload.software_scanned:
             metrics["software_received_at"] = datetime.now(timezone.utc).isoformat()
+        if payload.additional_programs is not None and payload.additional_programs_status != "failed":
+            metrics["additional_programs_received_at"] = datetime.now(timezone.utc).isoformat()
         db.execute(
             """INSERT INTO windows_monitoring (device_id, received_at, metrics)
                VALUES (%s,clock_timestamp(),%s)
@@ -620,7 +625,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
         ).fetchone()
         return {"status": "ok", "software_identity_version": 1, "software_refresh_requested": bool(refresh),
                 "software_installer_events": True, "native_windows_version": 1, "software_program_sizes": True,
-                "software_expanded_inventory": True, "software_additional_status": True}
+                "software_expanded_inventory": True, "software_additional_status": True, "software_appx_display": True}
 
     @app.post("/v1/agents/heartbeat")
     def heartbeat(payload: Hardware, db: Db, device: Annotated[UUID, Depends(agent)]):

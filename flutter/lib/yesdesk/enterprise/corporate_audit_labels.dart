@@ -1,5 +1,6 @@
 /// Keeps the audit codes intact on the server and translates them for display.
-String corporateAuditLabel(Map entry, String Function(String, String) text) {
+String corporateAuditLabel(Map entry, String Function(String, String) text,
+    {bool includeDetails = true}) {
   final action = entry['action']?.toString() ?? '';
   final outcome = entry['outcome']?.toString() ?? '';
   final resultAction = action.endsWith('_result')
@@ -16,11 +17,14 @@ String corporateAuditLabel(Map entry, String Function(String, String) text) {
       ? text(action, 'Событие аудита ($action)')
       : text(verb.$1, verb.$2);
   final state = result == null
-      ? text(outcome, 'Статус ($outcome)')
+      ? (includeDetails
+          ? text(outcome, 'Статус ($outcome)')
+          : text('Recorded', 'Записано'))
       : text(result.$1, result.$2);
   final context =
       result != null && colon >= 0 ? prefix.substring(colon + 1).trim() : '';
-  return [label, state, if (context.isNotEmpty) context].join(' · ');
+  return [label, state, if (includeDetails && context.isNotEmpty) context]
+      .join(' · ');
 }
 
 const _actions = {
@@ -46,6 +50,26 @@ const _actions = {
   ),
   'session_grant_terminal-started': ('Terminal launch', 'Запуск терминала'),
   'session_grant_terminal-closed': ('Terminal closed', 'Завершение терминала'),
+  'session_grant_connection-started': (
+    'Desktop connection',
+    'Удалённое подключение'
+  ),
+  'session_grant_connection-closed': (
+    'Desktop connection',
+    'Удалённое подключение'
+  ),
+  'session_grant_file-download': ('Download', 'Скачивание'),
+  'session_grant_file-upload': ('Upload', 'Загрузка'),
+  'session_grant_file-delete': (
+    'Delete file or folder',
+    'Удаление файла или папки'
+  ),
+  'session_grant_file-create': ('Create folder', 'Создание папки'),
+  'session_grant_file-rename': (
+    'Rename file or folder',
+    'Переименование файла или папки'
+  ),
+  'session_grant_file-denied': ('File access', 'Доступ к файлам'),
   'session_grant_revoke': ('Grant revocation', 'Отзыв допуска'),
   'connection_consent': ('Attended connection', 'Подключение с подтверждением'),
   'connection_unattended': (
@@ -92,6 +116,7 @@ const _actions = {
   'windows_network_ping': ('Workstation ping', 'Ping с рабочей станции'),
   'windows_network_dns': ('Workstation DNS', 'Проверка DNS с рабочей станции'),
   'windows_print_cancel': ('Cancel print job', 'Отмена задания печати'),
+  'windows_session_lock': ('Lock Windows session', 'Блокировка сеанса Windows'),
   'windows_session_notify': ('Notify user', 'Уведомление пользователя'),
   'windows_session_disconnect': ('Disconnect RDP', 'Отключение RDP'),
   'windows_session_logoff': ('Sign out user', 'Завершение сеанса пользователя'),

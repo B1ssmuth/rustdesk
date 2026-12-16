@@ -146,6 +146,12 @@ class ManagedKerberosTests(unittest.TestCase):
 
 
 class ManagedDirectoryTests(unittest.TestCase):
+    def test_workstation_policy_excludes_nested_infrastructure_ous(self):
+        for infrastructure in ("Windows Servers", "NAS Storage", "Hyper-V", "ESXi", "Domain Controllers"):
+            with self.subTest(infrastructure=infrastructure):
+                self.assertFalse(managed_ad.workstation_policy_ou(["Workstations", infrastructure, "Nested"]))
+        self.assertTrue(managed_ad.workstation_policy_ou(["Workstations", "Branch"]))
+
     def test_operator_identity_normalizes_single_valued_ldap_attributes(self):
         raw = {
             "objectSid": [bytes.fromhex(managed_ad.sid_filter(OPERATOR_SID).replace("\\", ""))],
@@ -549,6 +555,25 @@ class ManagedAccessTests(unittest.TestCase):
                 self.assertIsNone(poll())
             self.assertEqual(cli.get(route + "/jobs/" + ping, headers=auth).json()["state"], "cancelled")
 
+        lock_args = {"session": 4, "target": target}
+        self.assertEqual(queue("session_lock", arguments=lock_args).status_code, 422)
+        self.assertEqual(queue("session_lock", arguments=lock_args, confirmed=True).status_code, 409)
+        before_lock = agent
+        agent = {**agent, "X-Yesdesk-Session-Lock": "1", "X-Yesdesk-Operator-Admin": "1",
+                 "X-Yesdesk-Agent-Software": "1", "X-Yesdesk-Agent-Files": "4"}
+        self.assertIsNone(poll())
+        self.assertTrue(cli.get(route, headers=auth).json()["session_lock"])
+        locked = enqueue("session_lock", arguments=lock_args, confirmed=True)
+        self.assertEqual(json.loads(base64.b64decode(poll()["payload"]))["arguments"], lock_args)
+        self.assertEqual(cli.post(agent_route + f"/jobs/{locked}/result", headers=agent, json={
+            "nonce": nonce, "outcome": "completed", "data": {"changed": False},
+        }).status_code, 422)
+        self.assertEqual(cli.post(agent_route + f"/jobs/{locked}/result", headers=agent, json={
+            "nonce": nonce, "outcome": "completed", "data": {"changed": True},
+        }).status_code, 200)
+        agent = before_lock
+        self.assertIsNone(poll())
+
         actions = [
             ("print_cancel", {"target": target}),
             ("session_disconnect", {"session": 4, "target": target}),
@@ -906,6 +931,8 @@ class ManagedAccessTests(unittest.TestCase):
                         self.assertEqual(cli.delete(f"/v2/windows-removal-recipes/{inno.json()['id']}",
                                                     headers=auth).status_code, 200)
 
+                        agent = {**agent, "X-Yesdesk-Session-Lock": "1"}
+                        self.assertIsNone(poll())
                         external = {"target": "2" * 64, "kind": "msi", "name": "External Fixture",
                                     "version": "2.0", "publisher": "Fixture", "product_code": str(uuid4())}
                         candidate = enqueue("software_candidates")
@@ -921,6 +948,17 @@ class ManagedAccessTests(unittest.TestCase):
                             "execution": "machine-msi-cache", "dependency_sha256": "7" * 64,
                         })
                         self.assertEqual(response.status_code, 201, response.text)
+                        self.assertEqual(queue("software_remove", confirmed=True, maintenance=True,
+                                               arguments=external_args).status_code, 403)
+                        candidate = enqueue("software_candidates", arguments={"review_target": external["target"]})
+                        options = json.loads(base64.b64decode(poll()["payload"]))["arguments"]
+                        self.assertEqual(options["review_target"], external["target"])
+                        self.assertEqual(cli.post(agent_route + f"/jobs/{candidate}/result", headers=agent, json={
+                            "nonce": nonce, "outcome": "completed", "data": {"rows": [external], "blocked": [],
+                                "review": {"target": external["target"], "dependency_sha256": "7" * 64,
+                                           "signature_status": "not_applicable"}},
+                        }).status_code, 200)
+                        external_args["candidate_job"] = candidate
                         removal = enqueue("software_remove", confirmed=True, maintenance=True, arguments=external_args)
                         ticket = json.loads(base64.b64decode(poll()["payload"]))["arguments"]["maintenance_ticket"]
                         self.assertEqual(json.loads(base64.b64decode(ticket["payload"]))["arguments"],
@@ -1375,6 +1413,25 @@ class ManagedAccessTests(unittest.TestCase):
                 member.return_value.discard("windows_terminal")
             self.assertEqual(terminal("terminal-status").status_code, 403)
             self.assertEqual(terminal("status").status_code, 204)
+            self.assertEqual(terminal("status").headers["X-Yesdesk-Session-Files"], "0")
+            self.assertEqual(terminal("file-upload-started-4").status_code, 403)
+            member.return_value.add("windows_files")
+            try:
+                self.assertEqual(terminal("status").headers["X-Yesdesk-Session-Files"], "1")
+                self.assertEqual(terminal("connection-started").status_code, 204)
+                self.assertEqual(terminal("file-upload-started-4").status_code, 204)
+                self.assertEqual(terminal("file-upload-completed-4").status_code, 204)
+                self.assertEqual(terminal("connection-closed").status_code, 204)
+                log = cli.get(path + "/audit", headers=auth, params={
+                    "technical": "false", "category": "files", "operator": "fixture",
+                    "result": "completed", "limit": 1,
+                })
+                self.assertEqual(log.status_code, 200, log.text)
+                self.assertEqual([row["outcome"] for row in log.json()], ["completed:job=4"])
+            finally:
+                member.return_value.discard("windows_files")
+            self.assertEqual(terminal("status").headers["X-Yesdesk-Session-Files"], "0")
+
 
             unused_nonce, unused_token, unused_claims = issue_grant()
             with psycopg.connect(database_url()) as db:

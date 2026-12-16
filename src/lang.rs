@@ -103,6 +103,15 @@ pub fn translate(name: String) -> String {
     translate_locale(name, &locale)
 }
 
+pub fn yesdesk_language(saved: &str, locale: &str) -> &'static str {
+    match saved {
+        "ru" => "ru",
+        "en" => "en",
+        _ if locale.split(['-', '_']).next().is_some_and(|value| value.eq_ignore_ascii_case("ru")) => "ru",
+        _ => "en",
+    }
+}
+
 pub fn translate_locale(name: String, locale: &str) -> String {
     let locale = locale.to_lowercase();
     let mut lang = hbb_common::config::LocalConfig::get_option("lang").to_lowercase();
@@ -124,6 +133,9 @@ pub fn translate_locale(name: String, locale: &str) -> String {
             .map(|x| x.split("_").next().unwrap_or_default())
             .unwrap_or_default()
             .to_owned();
+    }
+    if crate::get_app_name() == "YES Desk" {
+        lang = yesdesk_language(&lang, &locale).to_owned();
     }
     let lang = lang.to_lowercase();
     let m = match lang.as_str() {

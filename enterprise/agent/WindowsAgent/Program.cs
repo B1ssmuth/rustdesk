@@ -17,11 +17,26 @@ if (args is ["--version"])
     Console.WriteLine($"YES Desk Windows Agent {AgentService.Version}");
     return;
 }
+if (args is ["--lock-interactive-session"])
+{
+    Environment.ExitCode = NativeOperations.LockInteractiveDesktop() ? 0 : 1;
+    return;
+}
 ServiceBase.Run(args is ["--maintenance-service"] ? MaintenanceService.Create(AgentService.Root, AgentService.EnsureStateDirectory) : new AgentService());
 
 sealed class AgentService : ServiceBase
 {
     internal const string Version = "4.5.8";
+    private static readonly string? AgentBuild = BuildRevision();
+
+    private static string? BuildRevision()
+    {
+        var info = System.Reflection.CustomAttributeExtensions
+            .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(AgentService).Assembly);
+        var revision = info?.InformationalVersion.Split('+').LastOrDefault();
+        return revision is { Length: 40 or 64 } && revision.All(char.IsAsciiHexDigitLower) ? revision : null;
+    }
+
     private const string CorporateSessionKey = @"SOFTWARE\YES Apart\YES Desk\CorporateSession";
     internal static readonly string Root = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "YESDeskAgent");
@@ -197,9 +212,11 @@ sealed class AgentService : ServiceBase
                         && expanded.ValueKind == JsonValueKind.True;
                     var additionalStatus = body.RootElement.TryGetProperty("software_additional_status", out var inventoryStatus)
                         && inventoryStatus.ValueKind == JsonValueKind.True;
+                    var appxDisplay = body.RootElement.TryGetProperty("software_appx_display", out var displaySupport)
+                        && displaySupport.ValueKind == JsonValueKind.True;
                     nextMonitoring = Environment.TickCount64 + await ReportMonitoringAsync(
                         client, config, guid, token, long.Parse(machine[2]), machine[4], softwareIdentity,
-                        installerEvents, nativeMetrics, programSizes, expandedPrograms, additionalStatus, stop.Token);
+                        installerEvents, nativeMetrics, programSizes, expandedPrograms, additionalStatus, appxDisplay, stop.Token);
                 }
                 if (verifiedIdentity is not null)
                     native = (Endpoint(config, $"{guid}/native-windows/"), guid, token);
@@ -261,7 +278,7 @@ sealed class AgentService : ServiceBase
 
     private async Task<int> ReportMonitoringAsync(HttpClient client, Config config, Guid guid,
         string token, long ramBytes, string manufacturer, bool softwareIdentity, bool installerEvents, bool nativeMetrics,
-        bool programSizes, bool expandedPrograms, bool additionalStatus, CancellationToken cancel)
+        bool programSizes, bool expandedPrograms, bool additionalStatus, bool appxDisplay, CancellationToken cancel)
     {
         try
         {
@@ -274,6 +291,15 @@ sealed class AgentService : ServiceBase
                 programSizes, expandedPrograms, WriteStatus);
             var payload = JsonSerializer.SerializeToNode(report, Json)!.AsObject();
             if (!nativeMetrics) payload.Remove("network_interfaces");
+            if (appxDisplay && AgentBuild is not null) payload["agent_build"] = AgentBuild;
+            if (!appxDisplay)
+                foreach (var category in new[] { "programs", "additional_programs" })
+                    if (payload[category] is System.Text.Json.Nodes.JsonArray entries)
+                        foreach (var entry in entries)
+                        {
+                            entry?.AsObject().Remove("display_name");
+                            entry?.AsObject().Remove("system_app");
+                        }
             if (!additionalStatus) payload.Remove("additional_programs_status");
             var additionalFailed = payload["additional_programs_status"]?.GetValue<string>() == "failed";
             if (!expandedPrograms)

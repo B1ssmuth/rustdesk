@@ -60,7 +60,7 @@ static class Wts
     [DllImport("wtsapi32.dll", EntryPoint = "WTSQuerySessionInformationW", SetLastError = true)]
     private static extern bool Query(IntPtr server, int session, int infoClass, out IntPtr buffer, out int size);
     [DllImport("wtsapi32.dll", SetLastError = true)]
-    private static extern bool WTSQueryUserToken(uint sessionId, out SafeAccessTokenHandle token);
+    internal static extern bool WTSQueryUserToken(uint sessionId, out SafeAccessTokenHandle token);
     [DllImport("wtsapi32.dll")]
     private static extern void WTSFreeMemory(IntPtr buffer);
 

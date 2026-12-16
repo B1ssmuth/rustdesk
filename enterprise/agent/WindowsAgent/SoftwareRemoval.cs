@@ -132,7 +132,7 @@ static partial class NativeOperations
     }
 
     private sealed record RemovalBlock(string Name, string Version, string Publisher, string Reason,
-        Guid? ProductCode, string? Scope = null, string? ApprovalTarget = null, string? ImageSha256 = null, string? ImagePath = null);
+        Guid? ProductCode, string? Scope = null, string? ApprovalTarget = null, string? ImageSha256 = null, string? ImagePath = null, string? ProfileHint = null);
 
     private static IList<RemovalProduct> ReadRemovalPolicy(string? target = null, List<RemovalBlock>? blocked = null,
         bool explainApproval = false, string? approvedTarget = null)
@@ -214,7 +214,9 @@ static partial class NativeOperations
                                 "exe", null, view, key, command.Value.Executable, command.Value.Arguments, hash);
                         else if (explainApproval)
                             blocked?.Add(new(name, version, publisher, "removal_approval_required", null,
-                                ApprovalTarget: fingerprint, ImageSha256: hash.ToLowerInvariant(), ImagePath: command.Value.Executable));
+                                ApprovalTarget: fingerprint, ImageSha256: hash.ToLowerInvariant(),
+                                ImagePath: command.Value.Executable,
+                                ProfileHint: UninstallerProfile(command.Value.Executable, command.Value.Arguments)));
                         continue;
                     }
                     if (installedMsi)
@@ -507,7 +509,16 @@ static partial class NativeOperations
     [DllImport("kernel32.dll")]
     private static extern IntPtr LocalFree(IntPtr address);
 
-    private static object RemovalCandidates(JsonElement args, string? operatorSid = null)
+    private static string? UninstallerProfile(string image, string[] arguments)
+    {
+        if (arguments is ["/S"]) return "standalone-s";
+        return arguments is [var flag] && flag.Equals("/SILENT", StringComparison.OrdinalIgnoreCase) &&
+            System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(image), @"\Aunins[0-9]{3}\.exe\z",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+            ? "inno-silent" : null;
+    }
+
+    private static object RemovalCandidates(JsonElement args, string? operatorSid = null, bool? operatorAdmin = null)
     {
         if (args.TryGetProperty("explain", out var value) && value.ValueKind != JsonValueKind.True)
             throw new InvalidDataException();
@@ -521,7 +532,13 @@ static partial class NativeOperations
             .Concat(ReadOperatorAppx(operatorSid));
         var details = args.TryGetProperty("approval_details", out _);
         var rows = personal.Concat(machine).Take(256).Select(product =>
-            details && product.Kind == "exe" && product.Executable is not null && product.Sha256 is not null
+            operatorAdmin.HasValue && product.Scope is null
+            ? (object)new { product.Target, product.Name, product.Version, product.Publisher, product.Kind,
+                product.ProductCode, image_path = product.Executable, image_sha256 = product.Sha256?.ToLowerInvariant(),
+                profile_hint = product.Kind == "msi" ? "machine-msi-cache" :
+                    product.Executable is null ? null : UninstallerProfile(product.Executable, product.Arguments),
+                personal_execution = operatorAdmin.Value }
+            : details && product.Kind == "exe" && product.Executable is not null && product.Sha256 is not null
             ? (object)new { product.Target, product.Name, product.Version, product.Publisher, product.Kind,
                 product.ProductCode, image_path = product.Executable, image_sha256 = product.Sha256.ToLowerInvariant() }
             : product.Scope is null
@@ -532,28 +549,76 @@ static partial class NativeOperations
                 : (object)new { product.Target, product.Name, product.Version, product.Publisher, product.Kind,
                     product.ProductCode, product.Scope, product.PackageName })
             .ToArray();
-        return blocked is null ? new { rows } : (object)new
-        {
-            rows,
-            blocked = blocked.Distinct().Take(256).Select(item =>
+        var review = args.TryGetProperty("review_target", out _) ? ReviewUninstaller(Text(args, "review_target", 64)) : null;
+        if (blocked is null) return new { rows };
+        var blockedRows = blocked.Distinct().Take(256).Select(item =>
             {
                 var reason = !fileReasons && item.Reason == "unverified_uninstaller_file" ? "no_verified_uninstaller" : item.Reason;
                 if (item.ApprovalTarget is not null)
                     return details
-                        ? (object)new { item.Name, item.Version, item.Publisher, item.ProductCode, reason,
-                            item.ApprovalTarget, item.ImageSha256, item.ImagePath }
+                        ? operatorAdmin.HasValue
+                            ? (object)new { item.Name, item.Version, item.Publisher, item.ProductCode, reason,
+                                item.ApprovalTarget, item.ImageSha256, item.ImagePath,
+                                profile_hint = item.ProfileHint, personal_execution = operatorAdmin.Value }
+                            : new { item.Name, item.Version, item.Publisher, item.ProductCode, reason,
+                                item.ApprovalTarget, item.ImageSha256, item.ImagePath }
                         : new { item.Name, item.Version, item.Publisher, item.ProductCode, reason, item.ApprovalTarget };
                 return item.Scope is null
                     ? (object)new { item.Name, item.Version, item.Publisher, item.ProductCode, reason }
                     : new { item.Name, item.Version, item.Publisher, item.ProductCode, reason, item.Scope };
-            }).ToArray(),
-        };
+            }).ToArray();
+        return review is null ? (object)new { rows, blocked = blockedRows }
+            : new { rows, blocked = blockedRows, review };
+    }
+
+    private static object? ReviewUninstaller(string target)
+    {
+        if (target.Length != 64 || !target.All(char.IsAsciiHexDigitLower)) throw new InvalidDataException();
+        try
+        {
+            var product = ReadRemovalPolicy(target, approvedTarget: target).SingleOrDefault();
+            if (product is null) return null;
+            if (product.Kind == "msi" && product.ProductCode is Guid productCode)
+            {
+                var cache = MachineMsiProperty(productCode, "LocalPackage");
+                var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Installer");
+                var digest = cache is not null && string.Equals(Path.GetDirectoryName(cache), folder, StringComparison.OrdinalIgnoreCase)
+                    && TrustedInstallerCache(new DirectoryInfo(folder)) && TrustedInstallerCache(new FileInfo(cache))
+                    && CachedMsiMatchesRegistration(cache, productCode, MachineMsiProperty(productCode, "VersionString"))
+                    ? ReviewDependency(cache, 512L * 1024 * 1024) : null;
+                return new { target, dependency_sha256 = digest, signature_status = "not_applicable" };
+            }
+            if (product.Executable is not { } image || !AllowedUninstallerPath(image)) return null;
+            var inno = UninstallerProfile(image, product.Arguments) == "inno-silent";
+            return new
+            {
+                target, dependency_sha256 = inno ? ReviewDependency(Path.ChangeExtension(image, ".dat"), 4L * 1024 * 1024, innoLog: true) : null,
+                signature_status = TrustedUninstallerSignature(image) ? "trusted" : "not_verified",
+            };
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return new { target, signature_status = "unavailable" };
+        }
+    }
+
+    private static string? ReviewDependency(string path, long limit, bool innoLog = false)
+    {
+        if (!TrustedInstallerCache(new FileInfo(path))) return null;
+        using var handle = OpenInstallerForOperator(path, 0x81, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+        if (handle.IsInvalid) return null;
+        using var stream = FileContent(handle, FileAccess.Read);
+        if (stream.Length > limit || innoLog && !SafeInnoLog(stream)) return null;
+        stream.Position = 0;
+        return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
     }
 
     internal static Task<object> ListRemovalForOperator(NativeJobs.Job job) =>
-        RunAsOperator(job, "operator_identity", _ => Task.FromResult(
-            RemovalCandidates(Arguments(job.Arguments, "explain", "file_reasons", "operator_inventory", "operator_context", "explain_approval", "approval_details"),
-                job.OperatorSid)));
+        RunAsOperator(job, "operator_identity", identity => Task.FromResult(
+            RemovalCandidates(Arguments(job.Arguments, "explain", "file_reasons", "operator_inventory", "operator_context",
+                "explain_approval", "approval_details", "operator_removal_rights", "review_target"), job.OperatorSid,
+                job.Arguments.TryGetProperty("operator_removal_rights", out _)
+                    ? new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator) : null)));
 
     private static IEnumerable<RemovalProduct> ReadOperatorMsi(string sid, List<RemovalBlock>? blocked = null)
     {

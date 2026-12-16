@@ -266,8 +266,7 @@ class _PeerTabPageState extends State<PeerTabPage>
     final supportsSsh = desktop && professional;
     final supportsRdp = supportsSsh && isWindows && !bind.isIncomingOnly();
     final language = desktop ? bind.mainGetLocalOption(key: 'lang') : '';
-    final workspaceLanguage =
-        language.isEmpty ? localeName.toString() : language;
+    final workspaceLanguage = yesDeskLanguage(language, localeName.toString());
     final labels = SshStrings(workspaceLanguage);
     final tabFixed = isOptionFixed(kOptionPeerTabIndex);
     final software = desktop && corporateSession.canUseSoftware;

@@ -685,6 +685,15 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                      COALESCE(d.hostname,a.hostname) AS hostname,
                      COALESCE(d.dns_name,a.dns_name) AS dns_name,
                      COALESCE(a.ou_path,'{}') AS ou_path,d.yesdesk_id,d.last_heartbeat,
+                     m.metrics->>'client_version' AS client_version,
+                     m.metrics->>'agent_build' AS agent_build,
+                     COALESCE(d.windows_enrollment AND EXISTS (
+                         SELECT 1 FROM managed_device_leases lease
+                         JOIN ad_workstations station ON station.object_id=lease.ad_id
+                         WHERE lease.device_id=d.id AND lease.agent_hash=d.agent_hash
+                           AND lease.valid_until>clock_timestamp() AND station.account_enabled
+                           AND station.computer_sid=d.computer_sid AND station.dns_name=d.dns_name
+                     ), false) AS workstation_policy_eligible,
                      COALESCE(a.hotel,'') AS hotel,
                      d.agent_hash IS NOT NULL AS agent_registered,COALESCE(d.metadata,'{}') AS metadata,
                      d.agent_hash IS NOT NULL AND
@@ -692,6 +701,9 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                      COALESCE(p.favorite,false) AS favorite, COALESCE(p.group_name,'') AS group_name,
                      COALESCE(person.names[1],last_person.name) AS windows_user,
                      COALESCE(person.names,'{}') AS windows_users,
+                     CASE WHEN d.windows_inventory_known AND d.agent_hash IS NOT NULL AND
+                               d.last_heartbeat > now()-interval '2 minutes'
+                          THEN COALESCE(person.active_count,0) END AS active_session_count,
                      COALESCE(person.matches,false) AS active_user_match,
                      CASE
                        WHEN d.agent_hash IS NOT NULL AND COALESCE(d.last_heartbeat > now()-interval '2 minutes',false)
@@ -729,7 +741,8 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                   LEFT JOIN LATERAL (
                      SELECT array_agg(name ORDER BY priority,logon_at DESC,session_id,user_sid) AS names,
                             array_agg(label ORDER BY priority,logon_at DESC,session_id,user_sid) AS states,
-                            bool_or(matches) AS matches,bool_or(label='rdp') AS active_rdp
+                            bool_or(matches) AS matches,bool_or(label='rdp') AS active_rdp,
+                            count(*) FILTER (WHERE priority < 2) AS active_count
                      FROM (
                        SELECT COALESCE(u.display_name,w.username) AS name,
                               w.logon_at,w.session_id,w.user_sid,
@@ -780,6 +793,8 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                ORDER BY hotel"""
         ).fetchall()
         sync = db.execute("SELECT attempted_at,successful_at,result,computer_count FROM ad_sync_status").fetchone()
+        for row in rows:
+            row["workstation_policy_eligible"] &= managed_ad.workstation_policy_ou(row["ou_path"])
         return {"rows": rows[:100], "has_next": len(rows) > 100,
                 "ou_paths": [row["ou_path"] for row in paths],
                 "hotels": [row["hotel"] for row in hotels], "sync": sync}
@@ -951,18 +966,79 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
             raise HTTPException(404, "Device unavailable")
         if programs and row["metrics"] and row["metrics"].get("programs"):
             agent_software.decorate_device_programs(db, row["metrics"]["programs"])
+        if programs and row["metrics"] and row["metrics"].get("additional_programs"):
+            entries = row["metrics"]["additional_programs"]
+            identities = list({entry["user_sid"] for entry in entries if entry.get("user_sid")})
+            names = db.execute(
+                """SELECT DISTINCT ON (sid) sid,name FROM (
+                     SELECT sid,display_name AS name,0 AS priority FROM ad_catalog_users WHERE sid=ANY(%s)
+                     UNION ALL SELECT user_sid,username,1 FROM windows_sessions
+                       WHERE device_id=%s AND user_sid=ANY(%s)
+                   ) users ORDER BY sid,priority,name""", (identities, device_id, identities),
+            ).fetchall()
+            by_sid = {owner["sid"]: owner["name"] for owner in names if owner["name"]}
+            for entry in entries:
+                if entry.get("user_sid") in by_sid:
+                    entry["owner_name"] = by_sid[entry["user_sid"]]
         write_audit(db, user["username"],
                     "read_device_programs" if programs else "read_device_monitoring", device_id, "allowed")
         return row
 
     @app.get("/v2/devices/{device_id}/audit")
     def device_audit(device_id: UUID, db: Db, user: Annotated[dict, Depends(auditor)],
-                     offset: Annotated[int, Query(ge=0)] = 0):
+                     offset: Annotated[int, Query(ge=0)] = 0,
+                     limit: Annotated[int, Query(ge=1, le=101)] = 100,
+                     since: AwareDatetime | None = None, until: AwareDatetime | None = None,
+                     technical: bool | None = None,
+                     category: Literal["connection", "files", "terminal", "software", "processes",
+                                       "services", "sessions", "power", "policy", "other"] | None = None,
+                     operator: Annotated[str, Query(max_length=128)] = "",
+                     result: Literal["authorized", "started", "completed", "failed", "denied", "unconfirmed"] | None = None):
+        if since and until and since >= until:
+            raise HTTPException(422, "Invalid audit date range")
         return db.execute(
-            """SELECT actor, actor_display_name, action, outcome, recorded_at
-               FROM audit WHERE target=%s
-               ORDER BY recorded_at DESC,id DESC LIMIT 100 OFFSET %s""",
-            (str(device_id), offset),
+            """WITH entries AS (
+                SELECT a.*, CASE
+                  WHEN action LIKE 'session_grant_terminal-%%' THEN 'terminal'
+                  WHEN action LIKE 'session_grant_file-%%' OR action LIKE 'windows_file_%%' THEN 'files'
+                  WHEN action LIKE 'session_grant_%%' THEN 'connection'
+                  WHEN action LIKE 'windows_software_%%' OR action LIKE 'software_%%' THEN 'software'
+                  WHEN action LIKE 'windows_process_%%' THEN 'processes'
+                  WHEN action LIKE 'windows_service_%%' THEN 'services'
+                  WHEN action LIKE 'windows_session_%%' THEN 'sessions'
+                  WHEN action LIKE 'windows_power_%%' THEN 'power'
+                  WHEN action IN ('windows_removal_recipe','windows_maintenance_policy') THEN 'policy'
+                  ELSE 'other' END AS category,
+                  CASE
+                    WHEN split_part(outcome,':',1) IN ('authorized','allowed','consumed','issued') THEN 'authorized'
+                    WHEN split_part(outcome,':',1) IN ('running','started','executed') THEN 'started'
+                    WHEN split_part(outcome,':',1) IN ('completed','closed','approved','revoked') THEN 'completed'
+                    WHEN outcome LIKE 'receipt=%%:completed:%%' THEN 'completed'
+                    WHEN outcome LIKE 'receipt=%%:unconfirmed:%%' THEN 'unconfirmed'
+                    WHEN split_part(outcome,':',1) IN ('failed','error') THEN 'failed'
+                    WHEN split_part(outcome,':',1) IN ('scheduled','unconfirmed','expired') THEN 'unconfirmed'
+                    WHEN split_part(outcome,':',1) IN ('denied','cancelled') THEN 'denied'
+                    ELSE NULL END AS result,
+                  action LIKE 'read_%%' OR action IN ('session_grant_status','session_grant_identity',
+                    'session_grant_terminal-status', 'windows_software_candidates','windows_diagnostics',
+                    'windows_process_list','windows_service_list','windows_file_list','software_inventory_refresh')
+                    OR split_part(outcome,':',1) IN ('requested','queued','issued') AS technical
+                FROM audit a WHERE a.target=%(target)s OR a.target IN (
+                    SELECT id::text FROM corporate_session_grants WHERE device_id=%(device)s
+                    UNION ALL SELECT id::text FROM windows_maintenance_policies WHERE device_id=%(device)s
+                    UNION ALL SELECT id::text FROM windows_removal_recipes WHERE device_id=%(device)s
+                )
+            )
+            SELECT actor,actor_display_name,action,target,outcome,recorded_at,category,result,technical
+            FROM entries WHERE (%(technical)s::boolean IS DISTINCT FROM false OR NOT technical)
+              AND (%(since)s::timestamptz IS NULL OR recorded_at >= %(since)s)
+              AND (%(until)s::timestamptz IS NULL OR recorded_at < %(until)s)
+              AND (%(category)s::text IS NULL OR category=%(category)s)
+              AND (%(operator)s='' OR strpos(lower(concat_ws(' ',actor,actor_display_name)),lower(%(operator)s))>0)
+              AND (%(result)s::text IS NULL OR result=%(result)s)
+            ORDER BY recorded_at DESC,id DESC LIMIT %(limit)s OFFSET %(offset)s""",
+            dict(target=str(device_id), device=device_id, technical=technical, since=since, until=until,
+                 category=category, operator=operator, result=result, offset=offset, limit=limit),
         ).fetchall()
 
     @app.get("/v2/devices/{device_id}/history")

@@ -905,6 +905,9 @@ pub fn get_async_job_status() -> String {
 #[inline]
 pub fn get_langs() -> String {
     use serde_json::json;
+    if crate::get_app_name() == "YES Desk" {
+        return json!([["ru", "Русский"], ["en", "English"]]).to_string();
+    }
     let mut x: Vec<(&str, String)> = crate::lang::LANGS
         .iter()
         .map(|a| (a.0, format!("{} ({})", a.1, a.0)))

@@ -88,6 +88,84 @@ class _WindowsPowerState extends State<WindowsPower> {
     }
   }
 
+  Future<void> _lock() async {
+    if (_busy || _jobId != null) return;
+    setState(() {
+      _busy = true;
+      _notice = null;
+    });
+    try {
+      final result = await widget.admin
+          .read('diagnostics', '', () => mounted, {'category': 'sessions'});
+      if (!mounted) return;
+      final sessions = [
+        for (final row in windowsResultRows(result))
+          if (row['target'] is String &&
+              row['values'] is Map &&
+              row['values']['state'] == 'active' &&
+              ['console', 'rdp'].contains(row['values']['transport']))
+            row,
+      ];
+      if (sessions.isEmpty) {
+        setState(() => _notice = t('No active Windows session to lock.',
+            'Нет активного сеанса Windows для блокировки.'));
+        return;
+      }
+      Map? target = sessions.length == 1 ? sessions.single : null;
+      final selected = await showDialog<Map>(
+        context: context,
+        builder: (context) => StatefulBuilder(
+          builder: (context, update) => AlertDialog(
+            title:
+                Text(t('Lock Windows session', 'Заблокировать сеанс Windows')),
+            content: DropdownButton<Map>(
+              isExpanded: true,
+              value: target,
+              hint: Text(t('Select a session', 'Выберите сеанс')),
+              items: [
+                for (final row in sessions)
+                  DropdownMenuItem(
+                    value: row,
+                    child: Text(
+                      "${row['values']['username']} · ${row['values']['transport']} · #${row['values']['session_id']}",
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+              ],
+              onChanged: (value) => update(() => target = value),
+            ),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: Text(t('Cancel', 'Отмена'))),
+              FilledButton(
+                onPressed: target == null
+                    ? null
+                    : () => Navigator.pop(context, target),
+                child: Text(t('Lock', 'Заблокировать')),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (!mounted || selected == null) return;
+      final locked = await widget.admin.run('session_lock', '', {
+        'session': selected['values']['session_id'],
+        'target': selected['target'],
+      });
+      if (mounted)
+        setState(() => _notice = locked['changed'] == true
+            ? t('Windows confirmed the session lock.',
+                'Windows подтвердила блокировку сеанса.')
+            : t('Windows did not confirm the result.',
+                'Windows не подтвердила результат.'));
+    } catch (error) {
+      if (mounted) setState(() => _notice = windowsAdminError(error, t));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<void> _refresh() async {
     final jobId = _jobId;
     setState(() {
@@ -167,6 +245,11 @@ class _WindowsPowerState extends State<WindowsPower> {
                             ? t('Restart', 'Перезагрузить')
                             : t('Shut down', 'Выключить')),
                       ),
+                  if (info?['session_lock'] == true)
+                    TextButton(
+                      onPressed: _busy || _jobId != null ? null : _lock,
+                      child: Text(t('Lock', 'Заблокировать')),
+                    ),
                 ],
               ),
               if (_busy) const LinearProgressIndicator(),

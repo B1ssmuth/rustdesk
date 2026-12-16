@@ -312,6 +312,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Pinch to Zoom", "Масштабирование щипком"),
         ("Canvas Zoom", "Масштаб холста"),
         ("Reset canvas", "Сбросить масштаб холста"),
+        ("End call", "Завершить вызов"),
+        ("confirm-clear-shortcuts-inhibitor-permission-tip", "Сбросить разрешение на перехват сочетаний клавиш?"),
         ("No permission of file transfer", "Нет разрешения на передачу файлов"),
         ("Note", "Заметка"),
         ("Connection", "Подключение"),

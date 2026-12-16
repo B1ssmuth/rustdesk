@@ -83,7 +83,8 @@ internal static class Monitoring
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         long? EstimatedBytes,
         string? InstallerType = null, string? UserSid = null, string? PackageName = null,
-        [property: System.Text.Json.Serialization.JsonIgnore] string? RegistrationIdentity = null);
+        [property: System.Text.Json.Serialization.JsonIgnore] string? RegistrationIdentity = null,
+        string? DisplayName = null, bool? SystemApp = null);
 
     private static ProgramEntry[]? BoundedPrograms(ProgramEntry[]? programs, JsonSerializerOptions json,
         out bool truncated)
@@ -265,6 +266,8 @@ internal static class Monitoring
                       name = [string]$package.Name; version = [string]$package.Version
                       publisher = [string]$package.Publisher; architecture = [string]$package.Architecture
                       sid = Get-AppxOwnerSid $user.UserSecurityId; package = [string]$package.PackageFullName
+                      display_name = [string]$package.DisplayName
+                      system_app = $package.NonRemovable -eq $true -or [string]$package.SignatureKind -eq 'System'
                     }
                   }
                 }
@@ -376,11 +379,18 @@ internal static class Monitoring
                     "X64" or "Arm64" => "64",
                     _ => null,
                 },
-                null, null, "appx", sid, package));
+                null, null, "appx", sid, package,
+                DisplayName: AppxDisplayName(AppxString(item, "display_name")),
+                SystemApp: item.TryGetProperty("system_app", out var system) && system.ValueKind == JsonValueKind.True
+                    ? true : null));
         }
         if (unknownOwner) throw new AppxPayloadException("invalid_owner_sid");
         return entries.DistinctBy(entry => (entry.UserSid, entry.PackageName)).ToArray();
     }
+
+    private static string? AppxDisplayName(string? value) =>
+        value?.StartsWith("ms-resource:", StringComparison.OrdinalIgnoreCase) == true ||
+        value?.StartsWith("@", StringComparison.Ordinal) == true ? null : Text(value);
 
     private static string? AppxString(JsonElement item, string name) =>
         item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String

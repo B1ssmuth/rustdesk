@@ -6,6 +6,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import '../../yesdesk/ssh/widgets/ssh_strings.dart' show yesDeskLanguage;
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -762,12 +763,18 @@ class _GeneralState extends State<_General> {
       Map<String, String> langsMap = {for (var v in langsList) v[0]: v[1]};
       List<String> keys = langsMap.keys.toList();
       List<String> values = langsMap.values.toList();
-      keys.insert(0, defaultOptionLang);
-      values.insert(0, translate('Default'));
-      String currentKey = bind.mainGetLocalOption(key: kCommConfKeyLang);
-      if (!keys.contains(currentKey)) {
-        currentKey = defaultOptionLang;
+      final twoLanguages =
+          keys.length == 2 && keys.contains('ru') && keys.contains('en');
+      if (!twoLanguages) {
+        keys.insert(0, defaultOptionLang);
+        values.insert(0, translate('Default'));
       }
+      final saved = bind.mainGetLocalOption(key: kCommConfKeyLang);
+      final currentKey = twoLanguages
+          ? yesDeskLanguage(saved, localeName.toString())
+          : keys.contains(saved)
+              ? saved
+              : defaultOptionLang;
       final isOptFixed = isOptionFixed(kCommConfKeyLang);
       return ComboBox(
         keys: keys,

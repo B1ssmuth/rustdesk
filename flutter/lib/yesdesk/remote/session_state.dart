@@ -16,6 +16,7 @@ class RemoteSessionPermissions {
     required this.keyboard,
     required this.clipboard,
     required this.files,
+    this.independentFiles = false,
   });
 
   final bool active;
@@ -23,8 +24,10 @@ class RemoteSessionPermissions {
   final bool keyboard;
   final bool clipboard;
   final bool files;
+  final bool independentFiles;
 
   bool get canSendKeys => active && keyboard && !viewOnly;
   bool get canUseClipboard => canSendKeys && clipboard;
-  bool get canTransferFiles => active && files && !viewOnly;
+  bool get canTransferFiles =>
+      active && files && (!viewOnly || independentFiles);
 }

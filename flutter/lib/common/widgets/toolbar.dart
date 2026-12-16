@@ -109,6 +109,7 @@ void connectWithSessionToken(
 List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
     {bool showSessionShortcuts = true,
     bool showLegacyTools = true,
+    bool showDeviceActions = true,
     bool readOnly = false}) {
   final ffiModel = ffi.ffiModel;
   final pi = ffiModel.pi;
@@ -213,7 +214,7 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
     ]);
   }
   // note
-  if (isDefaultConn && !bind.isDisableAccount()) {
+  if (showDeviceActions && isDefaultConn && !bind.isDisableAccount()) {
     v.add(
       TTextMenu(
           child: Text(translate('Note')),
@@ -236,7 +237,7 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
     );
   }
   // divider
-  if (isDefaultConn && (isDesktop || isWebDesktop)) {
+  if (v.isNotEmpty && isDefaultConn && (isDesktop || isWebDesktop)) {
     v.add(TTextMenu(child: Offstage(), onPressed: () {}, divider: true));
   }
   // ctrlAltDel
@@ -253,7 +254,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
     );
   }
   // restart
-  if (!readOnly &&
+  if (showDeviceActions &&
+      !readOnly &&
       isDefaultConn &&
       perms['restart'] != false &&
       (pi.platform == kPeerPlatformLinux ||
@@ -267,7 +269,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
     );
   }
   // insertLock
-  if (!readOnly &&
+  if (showDeviceActions &&
+      !readOnly &&
       isDefaultConn &&
       !ffiModel.viewOnly &&
       ffi.ffiModel.keyboard) {

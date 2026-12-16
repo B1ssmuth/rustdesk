@@ -1,3 +1,8 @@
+String yesDeskLanguage(String saved, String locale) {
+  if (saved == 'ru' || saved == 'en') return saved;
+  return locale.toLowerCase().split(RegExp('[-_]')).first == 'ru' ? 'ru' : 'en';
+}
+
 class SshStrings {
   SshStrings(String language)
       : russian = language.toLowerCase().split(RegExp('[-_]')).first == 'ru';

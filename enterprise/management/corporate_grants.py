@@ -2,6 +2,7 @@
 import hmac
 import logging
 import os
+import re
 from pathlib import Path
 import time
 from typing import Annotated, Literal
@@ -241,7 +242,10 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         # JWT exp is the redemption deadline. Status requires a consumed grant,
         # a fresh endpoint proof, and a still-authorized session below.
         terminal = purpose in ("terminal-open", "terminal-status", "terminal-started", "terminal-closed")
-        active = purpose == "status" or terminal
+        file_event = purpose.startswith("file-")
+        connection_event = purpose in ("connection-started", "connection-closed")
+        closing = purpose == "connection-closed"
+        active = purpose == "status" or terminal or file_event or connection_event
         if proof.mode == "unattended" and not unattended:
             deny(db, "unverified", action, device_id, "unattended_disabled")
         context = claims_context(device_id, proof)
@@ -262,7 +266,7 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         if (claims.get("windows_session") != proof.windows_session or
                 any(claims[field] != expected for field, expected in context.items())):
             deny(db, claims["sub"], action, grant_id, "context_mismatch")
-        if terminal and (proof.mode != "unattended" or claims.get("managed") is not True):
+        if (terminal or file_event) and (proof.mode != "unattended" or claims.get("managed") is not True):
             deny(db, claims["sub"], action, grant_id, "mode_denied")
         if pilot_device is not None and device_id != pilot_device:
             deny(db, claims["sub"], action, grant_id, "outside_pilot")
@@ -270,7 +274,7 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         digest = token_hash(proof.grant)
         verified_ad = False
         permissions = ()
-        if terminal and managed_ad.rollout() == "off":
+        if (terminal or file_event) and managed_ad.rollout() == "off":
             deny(db, claims["sub"], action, grant_id, "managed_grant_required")
         managed_unattended = proof.mode == "unattended" and managed_ad.rollout() != "off"
         anchor = db.execute(
@@ -280,7 +284,7 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
                JOIN local_ad_mfa_sessions m ON m.token_hash=g.session_hash AND m.sid=i.sid
                WHERE g.id=%s AND g.token_hash=%s AND g.revoked_at IS NULL AND i.login IS NOT NULL""", (grant_id, digest),
         ).fetchone()
-        if anchor or managed_ad.ad_only() or managed_unattended:
+        if not closing and (anchor or managed_ad.ad_only() or managed_unattended):
             if managed_unattended and claims.get("managed") is not True:
                 deny(db, claims["sub"], action, grant_id, "managed_grant_required")
             enrolled = endpoint_key(db, device_id, lock=False)
@@ -302,9 +306,11 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
                 deny(db, claims["sub"], action, grant_id, "entitlement_revoked")
             if terminal and "windows_terminal" not in permissions:
                 deny(db, claims["sub"], action, grant_id, "terminal_entitlement_revoked")
+            if file_event and "windows_files" not in permissions:
+                deny(db, claims["sub"], "session_grant_file-denied", grant_id, "denied:file_entitlement_revoked")
         db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
         row = db.execute("SELECT * FROM corporate_session_grants WHERE id=%s FOR UPDATE", (grant_id,)).fetchone()
-        if (not row or row["certificate_fingerprint"] is not None or row["revoked_at"] or
+        if (not row or row["certificate_fingerprint"] is not None or (row["revoked_at"] and not closing) or
                 bool(row["consumed_at"]) != active or row["mode"] != proof.mode or
                 not hmac.compare_digest(row["token_hash"], digest)):
             deny(db, claims["sub"], action, grant_id, "grant_unavailable")
@@ -312,6 +318,10 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         error = endpoint_proof_error(enrolled, purpose, device_id, proof, digest, claims)
         if error:
             deny_endpoint_proof(db, claims["sub"], action, grant_id, error)
+        if closing:
+            # A consumed, endpoint-authenticated connection can report its end
+            # after operator access is revoked. This endpoint grants no access.
+            return claims, grant_id, permissions
         rights = session_entitlement(db, row["username"], device_id, row["session_hash"],
                                      enrolled["agent_hash"], proof.mode, verified_ad=verified_ad,
                                      public_key=bytes(enrolled["public_key"]))
@@ -353,8 +363,9 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
     def status(device_id: UUID, proof: Redemption, db: Db):
         if proof.mode != "unattended":
             deny(db, "unverified", "session_grant_status", device_id, "mode_denied")
-        validate(device_id, proof, db, "status")
-        return Response(status_code=204)
+        claims, _, permissions = validate(device_id, proof, db, "status")
+        files = claims.get("managed") is True and "windows_files" in permissions
+        return Response(status_code=204, headers={"X-Yesdesk-Session-Files": "1" if files else "0"})
 
     @app.post("/v2/devices/{device_id}/session-grants/terminal-open")
     def terminal_open(device_id: UUID, proof: Redemption, db: Db):
@@ -384,6 +395,25 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
     def terminal_closed(device_id: UUID, proof: Redemption, db: Db):
         claims, grant_id, _ = validate(device_id, proof, db, "terminal-closed")
         write_audit(db, claims["sub"], "session_grant_terminal-closed", grant_id, "closed")
+        db.commit()
+        return Response(status_code=204)
+
+    @app.post("/v2/devices/{device_id}/session-grants/{event}", status_code=204, response_class=Response)
+    def desktop_operation(device_id: UUID, event: str, proof: Redemption, db: Db):
+        file_event = re.fullmatch(r"file-(upload|download|create|delete|rename)-(started|completed|failed|cancelled|unconfirmed)-([0-9]{1,10})", event)
+        if file_event:
+            operation, state, job = file_event.groups()
+            action, outcome = f"session_grant_file-{operation}", f"{state}:job={job}"
+        elif event in ("connection-started", "connection-closed"):
+            action, outcome = f"session_grant_{event}", event.removeprefix("connection-")
+        else:
+            raise HTTPException(404, "Unknown desktop audit event")
+        claims, grant_id, _ = validate(device_id, proof, db, event)
+        repeated = file_event is None and db.execute(
+            "SELECT 1 FROM audit WHERE target=%s AND action=%s LIMIT 1", (str(grant_id), action),
+        ).fetchone()
+        if not repeated:
+            write_audit(db, claims["sub"], action, grant_id, outcome)
         db.commit()
         return Response(status_code=204)
 

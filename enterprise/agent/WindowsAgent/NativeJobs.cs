@@ -66,6 +66,7 @@ static class NativeJobs
         request.Headers.Add("X-Yesdesk-Agent-Files", "4");
         request.Headers.Add("X-Yesdesk-Operator-Admin", "1");
         request.Headers.Add("X-Yesdesk-Approved-Removal", "1");
+        request.Headers.Add("X-Yesdesk-Session-Lock", "1");
         request.Headers.Add("X-Yesdesk-Removal-Recipes", "1");
         if (MaintenanceService.Available()) request.Headers.Add("X-Yesdesk-Maintenance", "3");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);

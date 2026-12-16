@@ -115,27 +115,33 @@ class _MaintenancePolicyDialogState extends State<MaintenancePolicyDialog> {
                   if (error != null) Text(error),
                   if (snapshot.connectionState == ConnectionState.waiting)
                     const LinearProgressIndicator(),
-                  Expanded(
-                    child: ListView(children: [
-                      for (final row in rows)
-                        ListTile(
-                          title: Text(
-                            "${row['target']} · ${maintenanceScopeLabel(row)}",
+                  if (page != null && rows.isEmpty)
+                    Expanded(
+                        child: Center(
+                            child: Text(t('No maintenance policies.',
+                                'Политики обслуживания не созданы.'))))
+                  else
+                    Expanded(
+                      child: ListView(children: [
+                        for (final row in rows)
+                          ListTile(
+                            title: Text(
+                              "${row['target']} · ${maintenanceScopeLabel(row)}",
+                            ),
+                            subtitle: Text(
+                              "${row['approved_by']} · ${maintenanceTime(row['created_at'])}\n"
+                              "${(row['rule']['operations'] as List?)?.join(', ') ?? row['rule']['sha256']}"
+                              "${maintenanceRevocation(row, t)}",
+                            ),
+                            trailing: row['revoked_at'] != null
+                                ? null
+                                : TextButton(
+                                    onPressed: () => _revoke(row),
+                                    child: Text(t('Revoke', 'Отозвать')),
+                                  ),
                           ),
-                          subtitle: Text(
-                            "${row['approved_by']} · ${maintenanceTime(row['created_at'])}\n"
-                            "${(row['rule']['operations'] as List?)?.join(', ') ?? row['rule']['sha256']}"
-                            "${maintenanceRevocation(row, t)}",
-                          ),
-                          trailing: row['revoked_at'] != null
-                              ? null
-                              : TextButton(
-                                  onPressed: () => _revoke(row),
-                                  child: Text(t('Revoke', 'Отозвать')),
-                                ),
-                        ),
-                    ]),
-                  ),
+                      ]),
+                    ),
                 ],
               ),
             ),

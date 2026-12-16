@@ -232,13 +232,13 @@ void main() {
     );
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(
-          body: WindowsDiagnostics(admin: admin, text: _english, active: true)),
+          body: WindowsDiagnostics(
+        admin: admin,
+        text: _english,
+        active: true,
+        sessionsOnly: true,
+      )),
     ));
-    await tester.tap(find.text('Hardware'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Sessions').last);
-    await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Get data'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Disconnect RDP'));
     await tester.pumpAndSettle();

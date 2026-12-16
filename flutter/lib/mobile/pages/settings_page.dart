@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import '../../yesdesk/ssh/widgets/ssh_strings.dart' show yesDeskLanguage;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
@@ -526,7 +528,8 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
               title: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(translate('Keep RustDesk background service').replaceAll('RustDesk', bind.mainGetAppNameSync())),
+                    Text(translate('Keep RustDesk background service')
+                        .replaceAll('RustDesk', bind.mainGetAppNameSync())),
                     Text('* ${translate('Ignore Battery Optimizations')}',
                         style: Theme.of(context).textTheme.bodySmall),
                   ]),
@@ -1000,7 +1003,11 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
 void showLanguageSettings(OverlayDialogManager dialogManager) async {
   try {
     final langs = json.decode(await bind.mainGetLangs()) as List<dynamic>;
+    final twoLanguages = langs.length == 2 &&
+        langs.any((entry) => entry[0] == 'ru') &&
+        langs.any((entry) => entry[0] == 'en');
     var lang = bind.mainGetLocalOption(key: kCommConfKeyLang);
+    if (twoLanguages) lang = yesDeskLanguage(lang, localeName.toString());
     dialogManager.show((setState, close, context) {
       setLang(v) async {
         if (lang != v) {
@@ -1017,9 +1024,11 @@ void showLanguageSettings(OverlayDialogManager dialogManager) async {
       return CustomAlertDialog(
         content: Column(
           children: [
-                getRadio(Text(translate('Default')), defaultOptionLang, lang,
-                    isOptFixed ? null : setLang),
-                Divider(color: MyTheme.border),
+                if (!twoLanguages) ...[
+                  getRadio(Text(translate('Default')), defaultOptionLang, lang,
+                      isOptFixed ? null : setLang),
+                  Divider(color: MyTheme.border),
+                ],
               ] +
               langs.map((e) {
                 final key = e[0] as String;
@@ -1066,7 +1075,8 @@ void showThemeSettings(OverlayDialogManager dialogManager) async {
 void showAbout(OverlayDialogManager dialogManager) {
   dialogManager.show((setState, close, context) {
     return CustomAlertDialog(
-      title: Text(translate('About RustDesk').replaceAll('RustDesk', bind.mainGetAppNameSync())),
+      title: Text(translate('About RustDesk')
+          .replaceAll('RustDesk', bind.mainGetAppNameSync())),
       content: Wrap(direction: Axis.vertical, spacing: 12, children: [
         Text('Version: $version'),
         InkWell(

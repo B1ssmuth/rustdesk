@@ -18,11 +18,13 @@ class DeviceMonitoring extends StatefulWidget {
     this.softwareAdmin,
     this.canRemoveSoftware = false,
     this.refreshPrograms,
+    this.administrationOnly = false,
   });
 
   final Future<dynamic> Function() load;
   final String Function(String, String) text;
   final bool programs;
+  final bool administrationOnly;
   final WindowsAdmin? softwareAdmin;
   final bool canRemoveSoftware;
   final Future<void> Function()? refreshPrograms;
@@ -36,6 +38,10 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
   String _search = '';
   String _sort = 'name';
   String _installer = 'all';
+  String _scope = 'all';
+  String _availability = 'all';
+  bool _showSystem = false;
+  bool _confirmingRemoval = false;
   Map? _lastSnapshot;
   bool _ascending = true;
   bool _removalBusy = false;
@@ -155,7 +161,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         'publisher': t('Publisher', 'Издатель'),
         'installed_on': t('Installation date', 'Дата установки'),
         'installer': t('Installer', 'Установщик'),
-        'install_scope': t('Installation scope', 'Область установки'),
+        'install_scope': t('Installed for', 'Установлено для'),
         'catalog': t('Catalog', 'Каталог'),
         'catalog_update': t('Available update', 'Доступное обновление'),
         'gpsi': t('Deployment', 'Развёртывание'),
@@ -199,7 +205,8 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
     }
   }
 
-  Future<void> _findRemovalOptions({bool preserveNotice = false}) async {
+  Future<void> _findRemovalOptions(
+      {bool preserveNotice = false, String? reviewTarget}) async {
     final admin = widget.softwareAdmin;
     if (admin == null || _removalBusy) return;
     setState(() {
@@ -210,7 +217,8 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       if (!preserveNotice) _removalNotice = null;
     });
     try {
-      final result = await admin.read('software_candidates', '', () => mounted);
+      final result = await admin.read('software_candidates', '', () => mounted,
+          {if (reviewTarget != null) 'review_target': reviewTarget});
       final rows = windowsResultRows(result);
       if (!mounted) return;
       setState(() {
@@ -271,6 +279,18 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
   }
 
   String _removalReason(Map row) {
+    if (!widget.canRemoveSoftware) {
+      return t('Software removal permission is required.',
+          'Требуются полномочия на удаление программ.');
+    }
+    if (_systemPackage(row)) {
+      return t('Protected Windows system application.',
+          'Защищённое системное приложение Windows.');
+    }
+    if (row['user_sid'] != null && row['scope'] != 'operator') {
+      return t('Installed for a different Windows user.',
+          'Установлено для другого пользователя Windows.');
+    }
     if (row['installer_type'] == 'appx') {
       return _candidateJob == null
           ? t('Removal availability has not been verified',
@@ -278,10 +298,14 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           : t('Windows did not confirm a removable Store package for this operator. System, provisioned and managed packages are protected.',
               'Windows не подтвердила удаляемый пакет Store для этого оператора. Системные, предустановленные и управляемые пакеты защищены.');
     }
-    if (row['user_sid'] != null && row['scope'] != 'operator') {
+    if (_removalOption(row)?['maintenance_review_failed'] == true) {
       return t(
-          'This registration needs its owning Windows user and a verified uninstaller.',
-          'Для этой установки нужны её пользователь Windows и проверенный деинсталлятор.');
+          'Windows could not verify the approved uninstaller or its dependencies.',
+          'Windows не подтвердила доверенность деинсталлятора или его зависимостей.');
+    }
+    if (_removalOption(row)?['personal_execution'] == false) {
+      return t('The operator cannot remove this machine installation.',
+          'У оператора недостаточно прав для удаления машинной установки.');
     }
     final block = _removalBlock(row);
     return switch (block?['reason']) {
@@ -289,10 +313,13 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         t('Managed by Windows policy', 'Управляется политикой Windows'),
       'protected' => t('Protected component', 'Защищённый компонент'),
       'removal_approval_required' => t(
-          'An administrator must approve the exact uninstaller. ID: ${block?['approval_target'] ?? '—'}',
-          'Нужно утвердить проверенный деинсталлятор. ID: ${block?['approval_target'] ?? '—'}'),
+          'An approved uninstall recipe is required.',
+          'Требуется предварительное утверждение рецепта удаления.'),
       'untrusted_registration' => t('Unsafe registry permissions',
           'Недоверенные права на запись в реестре'),
+      'windows_permission' => t(
+          'The operator does not have permission for this installation.',
+          'У оператора недостаточно прав для этой установки.'),
       'msi_identity' => t(
           'Windows Installer did not confirm the registered product',
           'Windows Installer не подтвердил регистрацию продукта'),
@@ -311,134 +338,200 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
 
   Future<void> _approveRecipe(Map product, String fingerprint) async {
     final admin = widget.softwareAdmin;
-    final job = _candidateJob;
-    if (admin == null || job == null) return;
+    final initialJob = _candidateJob;
+    if (admin == null || initialJob == null || _removalBusy) return;
+    String job = initialJob;
+    Map? review;
+    setState(() => _removalBusy = true);
     try {
-      final catalog = await admin.removalRecipes(0);
+      final collected = await admin.read('software_candidates', '',
+          () => mounted, {'review_target': fingerprint});
+      if (!mounted) return;
+      job = collected['candidate_job'] as String? ?? job;
+      review = collected['review'] as Map?;
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _removalNotice = windowsAdminError(error, t));
+    } finally {
+      if (mounted) setState(() => _removalBusy = false);
+    }
+    if (!mounted) return;
+    try {
+      final catalog = await admin.removalRecipes(0, fingerprint: fingerprint);
       if (!mounted) return;
       final scopes = (catalog['scopes'] as List).cast<Map>();
       final imageDigest = product['image_sha256'] as String?;
+      final hint = product['profile_hint'] as String?;
+      final sample = (catalog['rows'] as List)
+          .whereType<Map>()
+          .where((row) =>
+              row['revoked_at'] == null &&
+              row['image_sha256'] == imageDigest &&
+              row['execution_profile'] != null)
+          .firstOrNull;
       var verifiedDigest = '';
       var dependency = '';
-      var execution = '';
+      var useSample = sample != null;
+      var elevated = hint != null && hint != 'machine-msi-cache';
       int? selected;
       final policy = await showDialog<Map<String, dynamic>>(
         context: context,
         builder: (context) => StatefulBuilder(
-          builder: (context, update) => AlertDialog(
-            title: Text(
-                t('Approve uninstall recipe', 'Утвердить рецепт удаления')),
-            content: SizedBox(
-              width: 520,
-              child: SingleChildScrollView(
-                child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  Text(
-                      "${product['name']} · ${product['version']} · ${product['publisher'] ?? '—'}"),
-                  const SizedBox(height: 8),
-                  SelectableText(fingerprint),
-                  if (imageDigest != null) ...[
-                    SelectableText(
-                        "${product['image_path']}\nSHA-256: $imageDigest"),
-                    TextField(
-                      onChanged: (value) => update(
-                          () => verifiedDigest = value.trim().toLowerCase()),
-                      decoration: InputDecoration(
-                          labelText: t(
-                        'Independently verified SHA-256',
-                        'Независимо проверенный SHA-256',
-                      )),
-                    ),
-                  ],
-                  const SizedBox(height: 8),
-                  Text(t(
-                      'Review the recipe before approving it for the selected device or AD organizational unit.',
-                      'Перед утверждением проверьте рецепт для выбранного устройства или подразделения AD.')),
-                  DropdownButton<String>(
-                    isExpanded: true,
-                    value: execution,
-                    items: [
-                      DropdownMenuItem(
-                          value: '',
-                          child: Text(t('Existing execution policy',
-                              'Действующая политика исполнения'))),
-                      if (imageDigest != null) ...[
-                        const DropdownMenuItem(
-                            value: 'standalone-s',
-                            child: Text('Standalone /S')),
-                        const DropdownMenuItem(
-                            value: 'inno-silent',
-                            child: Text('Inno Setup /SILENT')),
-                      ] else
-                        DropdownMenuItem(
-                            value: 'machine-msi-cache',
-                            child: Text(t('Verified Windows Installer cache',
-                                'Проверенный кеш Windows Installer'))),
-                    ],
-                    onChanged: (value) => update(() => execution = value ?? ''),
-                  ),
-                  if (execution == 'inno-silent' ||
-                      execution == 'machine-msi-cache')
-                    TextField(
-                      onChanged: (value) =>
-                          update(() => dependency = value.trim().toLowerCase()),
-                      decoration: InputDecoration(
-                          labelText: execution == 'inno-silent'
-                              ? t('Verified uninstall log SHA-256 (.dat)',
-                                  'Проверенный SHA-256 журнала удаления (.dat)')
-                              : t('Verified local MSI cache SHA-256',
-                                  'Проверенный SHA-256 локального кеша MSI')),
-                    ),
-                  DropdownButton<int>(
-                    isExpanded: true,
-                    value: selected,
-                    hint: Text(t('Scope', 'Область применения')),
-                    items: [
-                      if (admin.deviceId != null)
-                        DropdownMenuItem(
-                            value: -1,
-                            child: Text(
-                                t('Current device', 'Текущее устройство'))),
-                      for (var index = 0; index < scopes.length; index++)
-                        DropdownMenuItem(
-                          value: index,
-                          child: Text(
-                            "${(scopes[index]['ou_path'] as List).join(' / ')} · ${scopes[index]['device_count']}",
-                            overflow: TextOverflow.ellipsis,
-                          ),
+          builder: (context, update) {
+            final needsDependency = elevated &&
+                (hint == 'inno-silent' || hint == 'machine-msi-cache');
+            final valid = selected != null &&
+                (useSample ||
+                    ((imageDigest == null || verifiedDigest == imageDigest) &&
+                        (!needsDependency ||
+                            (RegExp(r'^[a-f0-9]{64}$').hasMatch(dependency) &&
+                                (review?['dependency_sha256'] == null ||
+                                    review?['dependency_sha256'] ==
+                                        dependency)))));
+            return AlertDialog(
+              title: Text(
+                  t('Approve uninstall recipe', 'Утвердить рецепт удаления')),
+              content: SizedBox(
+                  width: 520,
+                  child: SingleChildScrollView(
+                      child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                          "${product['name']} · ${product['version']} · ${product['publisher'] ?? '—'}"),
+                      if (sample != null)
+                        CheckboxListTile(
+                          value: useSample,
+                          onChanged: (value) =>
+                              update(() => useSample = value == true),
+                          title: Text(t('Reuse verified corporate sample',
+                              'Использовать проверенный корпоративный образец')),
+                          subtitle: Text(
+                              "${sample['approved_by']} · ${maintenanceTime(sample['created_at'])}"),
+                        )
+                      else
+                        Text(t(
+                            'Independent verification is required for a new recipe.',
+                            'Для нового рецепта нужна независимая проверка.')),
+                      if (!useSample && hint != null)
+                        CheckboxListTile(
+                          value: elevated,
+                          onChanged: (value) =>
+                              update(() => elevated = value == true),
+                          title: Text(t('Allow device maintenance',
+                              'Разрешить обслуживание устройства')),
+                          subtitle: Text(switch (hint) {
+                            'inno-silent' => 'Inno Setup /SILENT',
+                            'standalone-s' => 'Standalone /S',
+                            _ => t('Windows Installer cache',
+                                'Кеш Windows Installer'),
+                          }),
                         ),
+                      ExpansionTile(
+                        initiallyExpanded: !useSample &&
+                            (imageDigest != null || needsDependency),
+                        title: Text(
+                            t('Verification details', 'Подробности проверки')),
+                        children: [
+                          SelectableText(fingerprint),
+                          if (review?['dependency_sha256']
+                              case final String observed)
+                            SelectableText(
+                                "${t('Reported dependency SHA-256', 'SHA-256 зависимости по данным агента')}: $observed"),
+                          if (review != null)
+                            Text(switch (review['signature_status']) {
+                              'trusted' => t(
+                                  'Windows recognized a trusted signature.',
+                                  'Windows признала подпись доверенной.'),
+                              'not_verified' => t(
+                                  'Windows could not verify the signature.',
+                                  'Windows не подтвердила доверенность подписи.'),
+                              'not_applicable' => t(
+                                  'Windows Installer package.',
+                                  'Пакет Windows Installer.'),
+                              _ => t('Signature check unavailable.',
+                                  'Проверка подписи недоступна.'),
+                            }),
+                          if (imageDigest != null) ...[
+                            SelectableText(
+                                "${product['image_path']}\nSHA-256: $imageDigest"),
+                            Text(t(
+                                'Windows checks the signature when the maintenance recipe runs.',
+                                'Windows проверяет подпись при выполнении рецепта обслуживания.')),
+                            if (!useSample)
+                              TextField(
+                                onChanged: (value) => update(() =>
+                                    verifiedDigest =
+                                        value.trim().toLowerCase()),
+                                decoration: InputDecoration(
+                                    labelText: t(
+                                        'Independently verified SHA-256',
+                                        'Независимо проверенный SHA-256')),
+                              ),
+                          ],
+                          if (!useSample && needsDependency)
+                            TextField(
+                              onChanged: (value) => update(() =>
+                                  dependency = value.trim().toLowerCase()),
+                              decoration: InputDecoration(
+                                  labelText: hint == 'inno-silent'
+                                      ? t('Verified uninstall log SHA-256 (.dat)',
+                                          'Проверенный SHA-256 журнала удаления (.dat)')
+                                      : t('Verified local MSI cache SHA-256',
+                                          'Проверенный SHA-256 локального кеша MSI')),
+                            ),
+                        ],
+                      ),
+                      DropdownButton<int>(
+                        isExpanded: true,
+                        value: selected,
+                        hint: Text(t('Scope', 'Область применения')),
+                        items: [
+                          if (admin.deviceId != null)
+                            DropdownMenuItem(
+                                value: -1,
+                                child: Text(
+                                    t('Current device', 'Текущее устройство'))),
+                          for (var index = 0; index < scopes.length; index++)
+                            DropdownMenuItem(
+                              value: index,
+                              child: Text(
+                                  "${(scopes[index]['ou_path'] as List).join(' / ')} · ${scopes[index]['device_count']}",
+                                  overflow: TextOverflow.ellipsis),
+                            ),
+                        ],
+                        onChanged: (value) => update(() => selected = value),
+                      ),
                     ],
-                    onChanged: (value) => update(() => selected = value),
-                  ),
-                ]),
-              ),
-            ),
-            actions: [
-              TextButton(
-                  onPressed: () => Navigator.pop(context),
-                  child: Text(t('Cancel', 'Отмена'))),
-              FilledButton(
-                onPressed: selected == null ||
-                        imageDigest != null && verifiedDigest != imageDigest ||
-                        ((execution == 'inno-silent' ||
-                                execution == 'machine-msi-cache') &&
-                            !RegExp(r'^[a-f0-9]{64}$').hasMatch(dependency))
-                    ? null
-                    : () => Navigator.pop(context, <String, dynamic>{
-                          if (selected == -1)
-                            'device_id': admin.deviceId
-                          else
-                            'ou_path': scopes[selected!]['ou_path'],
-                          if (imageDigest != null)
-                            'verified_sha256': verifiedDigest,
-                          if (execution.isNotEmpty) 'execution': execution,
-                          if (execution == 'inno-silent' ||
-                              execution == 'machine-msi-cache')
-                            'dependency_sha256': dependency,
-                        }),
-                child: Text(t('Approve', 'Утвердить')),
-              ),
-            ],
-          ),
+                  ))),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: Text(t('Cancel', 'Отмена'))),
+                FilledButton(
+                  onPressed: !valid
+                      ? null
+                      : () => Navigator.pop(context, <String, dynamic>{
+                            if (selected == -1)
+                              'device_id': admin.deviceId
+                            else
+                              'ou_path': scopes[selected!]['ou_path'],
+                            if (useSample)
+                              'sample_recipe': sample!['id']
+                            else ...{
+                              if (imageDigest != null)
+                                'verified_sha256': verifiedDigest,
+                              if (elevated && hint != null) 'execution': hint,
+                              if (needsDependency)
+                                'dependency_sha256': dependency,
+                            },
+                          }),
+                  child: Text(t('Approve', 'Утвердить')),
+                ),
+              ],
+            );
+          },
         ),
       );
       if (policy == null || !mounted) return;
@@ -541,66 +634,56 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
     }
   }
 
-  Future<void> _remove(Map product, {bool maintenance = false}) async {
+  Future<void> _remove(Map row) async {
     final admin = widget.softwareAdmin;
-    if (admin == null || _removalBusy) return;
+    if (admin == null || _removalBusy || _confirmingRemoval) return;
     if (_candidateExpiry?.isAfter(DateTime.now()) != true) {
       await _findRemovalOptions();
       if (!mounted) return;
-      final refreshed = _removalOption(product);
-      if (refreshed == null ||
-          maintenance && refreshed['maintenance'] != true) {
-        setState(() => _removalNotice = _removalReason(product));
+    }
+    final pendingReview = _availableRemoval(row);
+    if (pendingReview?['maintenance_review_required'] == true) {
+      await _findRemovalOptions(
+          reviewTarget: pendingReview!['target'] as String);
+      if (!mounted) return;
+      if (_availableRemoval(row)?['maintenance'] != true) {
+        setState(() => _removalNotice = _removalReason(row));
         return;
       }
-      product = refreshed;
     }
+    final product = _availableRemoval(row);
     final job = _candidateJob;
-    if (job == null) return;
-    final decision = await showDialog<String>(
+    if (product == null || job == null) {
+      setState(() => _removalNotice = _removalReason(row));
+      return;
+    }
+    final maintenance = product['maintenance'] == true;
+    _confirmingRemoval = true;
+    final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text(maintenance
-            ? t('Uninstall via device maintenance',
-                'Удалить через обслуживание устройства')
-            : t('Uninstall program', 'Удалить программу')),
-        content: Text('${product['name']} · ${product['version']}\n'
-            '${t('Windows may require a restart.', 'Windows может потребовать перезагрузку.')}'),
+        title: Text(t('Uninstall program', 'Удалить программу')),
+        content: Text([
+          "${row['display_name'] ?? row['name']} · ${row['version'] ?? '—'}",
+          _ownerLabel(row),
+          if (maintenance)
+            t('The approved device maintenance recipe will be used.',
+                'Будет использован утверждённый рецепт обслуживания устройства.'),
+          t('Windows may require a restart.',
+              'Windows может потребовать перезагрузку.'),
+        ].join('\n')),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: Text(t('Cancel', 'Отмена')),
-          ),
-          if (!maintenance &&
-              product['scope'] == null &&
-              (product['kind'] == 'msi' || product['image_sha256'] != null))
-            TextButton(
-              onPressed: () => Navigator.pop(context, 'approve'),
-              child: Text(t('Approve recipe for an AD unit',
-                  'Утвердить рецепт для подразделения AD')),
-            ),
-          if (!maintenance && product['maintenance'] == true)
-            TextButton(
-              onPressed: () => Navigator.pop(context, 'maintenance'),
-              child: Text(t('Uninstall via device maintenance',
-                  'Удалить через обслуживание устройства')),
-            ),
+              onPressed: () => Navigator.pop(context),
+              child: Text(t('Cancel', 'Отмена'))),
           FilledButton(
-            onPressed: () => Navigator.pop(context, 'remove'),
-            child: Text(t('Uninstall', 'Удалить')),
-          ),
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(t('Uninstall', 'Удалить'))),
         ],
       ),
     );
-    if (!mounted || decision == null || _removalBusy) return;
-    if (decision == 'approve') {
-      await _approveRecipe(product, product['target'] as String);
-      return;
-    }
-    if (decision == 'maintenance') {
-      await _remove(product, maintenance: true);
-      return;
-    }
+    _confirmingRemoval = false;
+    if (!mounted || confirmed != true || _removalBusy) return;
     setState(() {
       _removalBusy = true;
       _candidateJob = null;
@@ -618,11 +701,12 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           : await admin.run('software_remove', '', args);
       if (!mounted) return;
       setState(() {
-        _removalNotice =
-            product['scope'] == 'operator' && result['state'] == 'completed'
-                ? t('Removal confirmed by Windows Installer',
-                    'Удаление подтверждено Windows Installer')
-                : softwareRemovalOutcome(result['state'], result, t);
+        _removalNotice = product['kind'] == 'msi' &&
+                product['scope'] == 'operator' &&
+                result['state'] == 'completed'
+            ? t('Removal confirmed by Windows Installer',
+                'Удаление подтверждено Windows Installer')
+            : softwareRemovalOutcome(result['state'], result, t);
         _snapshot = widget.load();
       });
     } catch (error) {
@@ -681,6 +765,63 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           first['package_name'] != null &&
               first['package_name'] == second['package_name']);
 
+  bool _systemPackage(Map row) => row['system_app'] == true;
+
+  String _ownerLabel(Map row) {
+    if (row['user_sid'] == null)
+      return t('All users', 'Для всех пользователей');
+    return (row['owner_name'] ?? row['user_sid']).toString();
+  }
+
+  Map? _availableRemoval(Map row) {
+    final option = _removalOption(row);
+    if (!widget.canRemoveSoftware || option == null || _systemPackage(row))
+      return null;
+    return option['personal_execution'] == false &&
+            option['maintenance'] != true
+        ? null
+        : option;
+  }
+
+  Future<void> _showOwners(List<Map> group, {bool uninstall = false}) async {
+    final selected = await showDialog<Map>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(
+            (group.first['display_name'] ?? group.first['name']).toString()),
+        content: SizedBox(
+            width: 440,
+            child: SingleChildScrollView(
+                child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final row in group)
+                  ListTile(
+                    title: Text(_ownerLabel(row)),
+                    subtitle: Text([
+                      if (row['owner_name'] != null) row['user_sid'],
+                      if (_availableRemoval(row) == null) _removalReason(row),
+                    ].whereType<String>().join(' · ')),
+                    enabled: !uninstall || _availableRemoval(row) != null,
+                    trailing: uninstall && _availableRemoval(row) != null
+                        ? const Icon(Icons.delete_outline)
+                        : null,
+                    onTap: uninstall && _availableRemoval(row) != null
+                        ? () => Navigator.pop(context, row)
+                        : null,
+                  ),
+              ],
+            ))),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(t('Close', 'Закрыть')))
+        ],
+      ),
+    );
+    if (mounted && selected != null) await _remove(selected);
+  }
+
   Widget _programs(Map metrics) {
     final programs = metrics['programs'] as List?;
     final additional = metrics['additional_programs'] as List?;
@@ -693,7 +834,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           child: Text(
               t('No software inventory.', 'Нет данных об установленном ПО.')));
     }
-    final rows = [
+    final inventoryRows = [
       ...?programs,
       for (final item in (additional ?? const []).whereType<Map>())
         {
@@ -733,7 +874,23 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                               : '—',
             })
         .where((entry) {
+      if (widget.administrationOnly) {
+        final block = _removalBlock(entry);
+        final candidate = _removalOption(entry);
+        return (block?['approval_target'] is String &&
+                block?['image_sha256'] != null) ||
+            candidate != null &&
+                candidate['scope'] == null &&
+                (candidate['kind'] == 'msi' ||
+                    candidate['image_sha256'] != null);
+      }
+      if (!_showSystem && _systemPackage(entry)) return false;
       if (_installer != 'all' && entry['installer'] != _installer) return false;
+      if (_scope != 'all' && (entry['user_sid'] != null) != (_scope == 'user'))
+        return false;
+      if (_availability != 'all' &&
+          (_availableRemoval(entry) != null) != (_availability == 'available'))
+        return false;
       return entry.values.any((value) =>
           value?.toString().toLowerCase().contains(_search) ?? false);
     }).toList()
@@ -745,11 +902,25 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
             : _value(left).toLowerCase().compareTo(_value(right).toLowerCase());
         return _ascending ? comparison : -comparison;
       });
+    final groups = <(String, Object?, Object?, Object?, bool), List<Map>>{};
+    for (final row in inventoryRows) {
+      final key = (
+        row['name'].toString().toLowerCase(),
+        row['version'],
+        row['publisher'],
+        row['installer'],
+        row['user_sid'] != null,
+      );
+      groups.putIfAbsent(key, () => []).add(row);
+    }
+    final rows = widget.administrationOnly
+        ? inventoryRows.map((row) => <Map>[row]).toList()
+        : groups.values.toList();
     return Column(children: [
-      if (widget.softwareAdmin case final WindowsAdmin admin)
+      if (!widget.administrationOnly && widget.softwareAdmin != null)
         Wrap(spacing: 8, children: [
           TextButton(
-            onPressed: () => _removalHistory(admin),
+            onPressed: () => _removalHistory(widget.softwareAdmin!),
             child:
                 Text(t('Software operation history', 'История операций с ПО')),
           ),
@@ -800,11 +971,12 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           onPressed: () => setState(() => _ascending = !_ascending),
         ),
         TextButton(
-          onPressed: rows.isEmpty ? null : () => _export(rows),
+          onPressed:
+              inventoryRows.isEmpty ? null : () => _export(inventoryRows),
           child: Text(t('Export CSV', 'Экспорт CSV')),
         ),
       ]),
-      if (widget.canRemoveSoftware)
+      if (widget.administrationOnly && widget.canRemoveSoftware)
         Align(
           alignment: AlignmentDirectional.centerStart,
           child: Wrap(children: [
@@ -827,6 +999,55 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
               ),
           ]),
         ),
+      if (!widget.administrationOnly)
+        Wrap(
+            spacing: 12,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(t("${rows.length} programs", "${rows.length} программ")),
+              DropdownButton<String>(
+                value: _scope,
+                items: [
+                  DropdownMenuItem(
+                      value: 'all',
+                      child: Text(t('All scopes', 'Все области'))),
+                  DropdownMenuItem(
+                      value: 'user',
+                      child: Text(t('Per user', 'Для пользователя'))),
+                  DropdownMenuItem(
+                      value: 'machine',
+                      child: Text(t('All users', 'Для всех пользователей'))),
+                ],
+                onChanged: (value) => setState(() => _scope = value!),
+              ),
+              DropdownButton<String>(
+                value: _availability,
+                items: [
+                  DropdownMenuItem(
+                      value: 'all',
+                      child: Text(t('Any availability', 'Любая доступность'))),
+                  DropdownMenuItem(
+                      value: 'available',
+                      child:
+                          Text(t('Uninstall available', 'Удаление доступно'))),
+                  DropdownMenuItem(
+                      value: 'blocked',
+                      child: Text(
+                          t('Uninstall unavailable', 'Удаление недоступно'))),
+                ],
+                onChanged: (value) => setState(() => _availability = value!),
+              ),
+              FilterChip(
+                label: Text(t('System packages', 'Системные пакеты')),
+                selected: _showSystem,
+                onSelected: (value) => setState(() => _showSystem = value),
+              ),
+            ]),
+      if (rows.isEmpty && !_removalBusy)
+        Text(widget.administrationOnly
+            ? t('No recipes to review.', 'Нет рецептов для проверки.')
+            : t('No matching programs.',
+                'Нет программ по выбранным фильтрам.')),
       if (_removalBusy) const LinearProgressIndicator(),
       if (_removalNotice != null) Text(_removalNotice!),
       Expanded(
@@ -834,38 +1055,75 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           headings: _columns.values.toList(),
           rowCount: rows.length,
           leadingAction: true,
-          action: !widget.canRemoveSoftware
+          onOpen: widget.administrationOnly
               ? null
               : (index) {
-                  final product = _removalOption(rows[index]);
-                  if (_removalBusy) return const SizedBox.shrink();
-                  final block = _removalBlock(rows[index]);
-                  final approval = block?['approval_target'];
-                  if (product == null &&
-                      block?['image_sha256'] != null &&
-                      approval is String) {
-                    return IconButton(
-                      tooltip: _removalReason(rows[index]),
-                      icon: const Icon(Icons.fact_check_outlined),
-                      onPressed: () => _approveRecipe(block!, approval),
-                    );
-                  }
-                  return product == null
-                      ? Tooltip(
-                          message: _removalReason(rows[index]),
-                          child: const Icon(Icons.info_outline))
-                      : IconButton.filledTonal(
-                          tooltip: t('Uninstall', 'Удалить'),
-                          onPressed: () => _remove(product),
-                          icon: const Icon(Icons.delete_outline),
-                        );
+                  if (rows[index].any((row) => row['user_sid'] != null))
+                    _showOwners(rows[index]);
                 },
+          action: (index) {
+            if (_removalBusy) return const SizedBox.shrink();
+            final group = rows[index];
+            final row = group.first;
+            final available =
+                group.where((item) => _availableRemoval(item) != null);
+            if (widget.administrationOnly) {
+              final candidate = _removalOption(row);
+              final block = _removalBlock(row);
+              final recipe = candidate ?? block;
+              final fingerprint =
+                  candidate?['target'] ?? block?['approval_target'];
+              return IconButton(
+                tooltip:
+                    t('Review uninstall recipe', 'Проверить рецепт удаления'),
+                onPressed: recipe == null || fingerprint is! String
+                    ? null
+                    : () => _approveRecipe(recipe, fingerprint),
+                icon: const Icon(Icons.fact_check_outlined),
+              );
+            }
+            if (available.isEmpty) {
+              final reason = _removalReason(row);
+              return IconButton(
+                tooltip: reason,
+                icon: const Icon(Icons.info_outline),
+                onPressed: () => showDialog<void>(
+                  context: context,
+                  builder: (context) => AlertDialog(
+                    title:
+                        Text(t('Uninstall unavailable', 'Удаление недоступно')),
+                    content: Text(reason),
+                    actions: [
+                      TextButton(
+                          onPressed: () => Navigator.pop(context),
+                          child: Text(t('Close', 'Закрыть')))
+                    ],
+                  ),
+                ),
+              );
+            }
+            return IconButton.filledTonal(
+              tooltip: t('Uninstall', 'Удалить'),
+              onPressed: () => group.length > 1
+                  ? _showOwners(group, uninstall: true)
+                  : _remove(available.single),
+              icon: const Icon(Icons.delete_outline),
+            );
+          },
           cells: (index) => [
             for (final key in _columns.keys)
-              if (key == 'estimated_bytes' && rows[index][key] is num)
-                '${((rows[index][key] as num) / (1 << 20)).toStringAsFixed(1)} MiB'
+              if (key == 'install_scope' &&
+                  rows[index].first['user_sid'] != null)
+                t("${rows[index].map((row) => row['user_sid']).toSet().length} owners",
+                    "Владельцев: ${rows[index].map((row) => row['user_sid']).toSet().length}")
+              else if (key == 'name')
+                _value(rows[index].first['display_name'] ??
+                    rows[index].first['name'])
+              else if (key == 'estimated_bytes' &&
+                  rows[index].first[key] is num)
+                '${((rows[index].first[key] as num) / (1 << 20)).toStringAsFixed(1)} MiB'
               else
-                _value(rows[index][key]),
+                _value(rows[index].first[key]),
           ],
         ),
       ),
@@ -882,21 +1140,29 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           return Column(children: [
             ListTile(
               dense: true,
-              title: Text(state.hasError
-                  ? snapshot == null
-                      ? t('Could not load data', 'Не удалось загрузить данные')
-                      : t('Refresh failed. Showing previous data.',
-                          'Обновление не удалось. Показаны предыдущие данные.')
-                  : metrics == null
-                      ? t('No agent measurements', 'Нет замеров агента')
-                      : snapshot?['fresh'] == true
-                          ? t('Agent measurements', 'Замеры агента')
-                          : t('Last known data', 'Последние известные данные')),
+              title: Text(widget.programs && !state.hasError
+                  ? t('Last successful software inventory',
+                      'Последняя успешная инвентаризация ПО')
+                  : state.hasError
+                      ? snapshot == null
+                          ? t('Could not load data',
+                              'Не удалось загрузить данные')
+                          : t('Refresh failed. Showing previous data.',
+                              'Обновление не удалось. Показаны предыдущие данные.')
+                      : metrics == null
+                          ? t('No agent measurements', 'Нет замеров агента')
+                          : snapshot?['fresh'] == true
+                              ? t('Agent measurements', 'Замеры агента')
+                              : t('Last known data',
+                                  'Последние известные данные')),
               subtitle: metrics == null
                   ? null
                   : Text(formatYesDeskTime(
                       widget.programs
-                          ? metrics['software_received_at']
+                          ? metrics['additional_programs_received_at'] ??
+                              (metrics['additional_programs_status'] == 'failed'
+                                  ? null
+                                  : metrics['software_received_at'])
                           : snapshot?['received_at'],
                       seconds: true)),
               trailing: widget.programs

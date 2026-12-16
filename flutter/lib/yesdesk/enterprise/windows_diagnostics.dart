@@ -10,18 +10,44 @@ class WindowsDiagnostics extends StatefulWidget {
     required this.admin,
     required this.text,
     required this.active,
+    this.sessionsOnly = false,
   });
 
   final WindowsAdmin admin;
   final String Function(String, String) text;
   final bool active;
+  final bool sessionsOnly;
 
   @override
   State<WindowsDiagnostics> createState() => _WindowsDiagnosticsState();
 }
 
 class _WindowsDiagnosticsState extends State<WindowsDiagnostics> {
-  String _category = 'hardware';
+  late String _category = widget.sessionsOnly ? 'sessions' : 'hardware';
+
+  @override
+  void didUpdateWidget(covariant WindowsDiagnostics oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.sessionsOnly &&
+        widget.active &&
+        !oldWidget.active &&
+        !_results.containsKey('sessions')) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _load();
+      });
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.sessionsOnly && widget.active) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _load();
+      });
+    }
+  }
+
   final _results = <String, (DateTime, Map<String, dynamic>)>{};
   final _errors = <String, String>{};
   bool _busy = false;
@@ -544,7 +570,6 @@ class _WindowsDiagnosticsState extends State<WindowsDiagnostics> {
       'disks': t('Disks', 'Диски'),
       'updates': t('Windows Update', 'Обновления Windows'),
       'printers': t('Printers', 'Принтеры'),
-      'sessions': t('Sessions', 'Сеансы'),
     };
     final result = _results[_category];
     final error = _errors[_category];
@@ -558,19 +583,20 @@ class _WindowsDiagnosticsState extends State<WindowsDiagnostics> {
           crossAxisAlignment: WrapCrossAlignment.center,
           spacing: 8,
           children: [
-            DropdownButton<String>(
-              value: _category,
-              items: [
-                for (final item in categories.entries)
-                  DropdownMenuItem(value: item.key, child: Text(item.value)),
-              ],
-              onChanged: _busy
-                  ? null
-                  : (value) => setState(() {
-                        _category = value!;
-                        _notice = null;
-                      }),
-            ),
+            if (!widget.sessionsOnly)
+              DropdownButton<String>(
+                value: _category,
+                items: [
+                  for (final item in categories.entries)
+                    DropdownMenuItem(value: item.key, child: Text(item.value)),
+                ],
+                onChanged: _busy
+                    ? null
+                    : (value) => setState(() {
+                          _category = value!;
+                          _notice = null;
+                        }),
+              ),
             IconButton(
               onPressed: _busy || !widget.active ? null : _load,
               icon: const Icon(Icons.refresh),

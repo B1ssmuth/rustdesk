@@ -1114,6 +1114,7 @@ class _ControlMenu extends StatelessWidget {
           return toolbarControls(context, id, ffi,
                   showSessionShortcuts: !yesDesk,
                   showLegacyTools: false,
+                  showDeviceActions: !yesDesk,
                   readOnly: readOnly)
               .map((e) {
             if (e.divider) return const Divider();

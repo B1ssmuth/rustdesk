@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -13,7 +15,6 @@ import 'corporate_session.dart';
 import 'corporate_audit_labels.dart';
 import 'device_monitoring.dart';
 import 'windows_admin.dart';
-import 'workstation_files.dart';
 import 'windows_diagnostics.dart';
 import 'windows_power.dart';
 import 'windows_events.dart';
@@ -400,12 +401,12 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     final audit = _session.canReadAudit;
     final windowsIndex = audit ? 5 : 4;
     final security = _session.hasPermission('windows_security');
-    final files = windows != null &&
-        deviceId is String &&
-        _session.hasPermission('windows_files');
+    final policies = windows != null &&
+        _session.canManageSoftware &&
+        row['workstation_policy_eligible'] == true;
     return DefaultTabController(
-        key: ValueKey((_rowKey(row), audit, windows != null, files)),
-        length: windowsIndex + (windows == null ? 0 : 4) + (files ? 1 : 0),
+        key: ValueKey((_rowKey(row), audit, windows != null, policies)),
+        length: windowsIndex + (windows == null ? 0 : 5) + (policies ? 1 : 0),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -436,13 +437,14 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               Tab(text: t('Usage history', 'История использования')),
               Tab(text: t('Monitoring', 'Мониторинг')),
               Tab(text: t('Programs', 'Программы')),
-              if (audit) Tab(text: t('Action history', 'История действий')),
+              if (audit) Tab(text: t('Action log', 'Журнал действий')),
               if (windows != null)
                 Tab(text: t('Windows events', 'Журналы Windows')),
               if (windows != null) Tab(text: t('Processes', 'Процессы')),
               if (windows != null) Tab(text: t('Services', 'Службы')),
               if (windows != null) Tab(text: t('Diagnostics', 'Диагностика')),
-              if (files) Tab(text: t('Files', 'Файлы')),
+              if (windows != null) Tab(text: t('Sessions', 'Сеансы')),
+              if (policies) Tab(text: t('Administration', 'Администрирование')),
             ]),
             Expanded(
                 child: TabBarView(children: [
@@ -463,6 +465,18 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                     (hardware['addresses'] as List?)?.join(', ') ?? '—'),
                 _detail(t('Operating system', 'Операционная система'),
                     _value(hardware['os'])),
+                _detail(t('Active sessions', 'Активные сеансы'),
+                    _value(row['active_session_count'])),
+                _detail(t('Agent version', 'Версия агента'),
+                    _value(hardware['agent_version'])),
+                _detail(t('Agent build', 'Сборка агента'),
+                    _value(row['agent_build'])),
+                _detail(
+                    t('Client version', 'Версия клиента'),
+                    _value(
+                        row['client_version'] ?? hardware['client_version'])),
+                _detail(t('Client build', 'Сборка клиента'),
+                    _value(hardware['client_build'])),
                 _detail('CPU', _value(hardware['cpu'])),
                 _detail('RAM', _size(hardware['ram_bytes'])),
                 _detail(
@@ -540,7 +554,8 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                 _DeviceAudit(
                     key: ValueKey(deviceId),
                     text: t,
-                    load: () => request('/v2/devices/$deviceId/audit'))
+                    load: (query) =>
+                        request('/v2/devices/$deviceId/audit', query: query))
               else if (audit)
                 Center(
                     child: Text(t('No device audit', 'Нет аудита устройства'))),
@@ -576,20 +591,24 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                   builder: (active) => WindowsDiagnostics(
                       admin: windows, text: t, active: active),
                 ),
-              ],
-              if (files)
                 WindowsReadTab(
-                  key: ValueKey((_rowKey(row), 'files')),
+                  key: ValueKey((_rowKey(row), 'sessions')),
                   index: windowsIndex + 4,
                   visible: widget.visible,
-                  builder: (active) => WorkstationFiles(
+                  builder: (active) => WindowsDiagnostics(
                     admin: windows,
-                    workstationName: _value(row['hostname']),
-                    session: _session,
                     text: t,
                     active: active,
+                    sessionsOnly: true,
                   ),
                 ),
+              ],
+              if (policies)
+                _deviceInventory(deviceId,
+                    programs: true,
+                    softwareAdmin: windows,
+                    canRemoveSoftware: true,
+                    administrationOnly: true),
             ])),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -604,17 +623,19 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     required bool programs,
     WindowsAdmin? softwareAdmin,
     bool canRemoveSoftware = false,
+    bool administrationOnly = false,
   }) {
     if (deviceId == null) {
       return Center(
           child: Text(t('No inventory agent', 'Агент не зарегистрирован')));
     }
     return DeviceMonitoring(
-      key: ValueKey((deviceId, programs)),
+      key: ValueKey((deviceId, programs, administrationOnly)),
       text: t,
       programs: programs,
       softwareAdmin: softwareAdmin,
       canRemoveSoftware: canRemoveSoftware,
+      administrationOnly: administrationOnly,
       refreshPrograms: programs && canRemoveSoftware
           ? () async => request('/v2/software/agent/devices/$deviceId/refresh',
               method: 'POST')
@@ -1173,7 +1194,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
 class _DeviceAudit extends StatefulWidget {
   const _DeviceAudit({super.key, required this.load, required this.text});
 
-  final Future<dynamic> Function() load;
+  final Future<dynamic> Function(Map<String, String>) load;
   final String Function(String, String) text;
 
   @override
@@ -1181,50 +1202,268 @@ class _DeviceAudit extends StatefulWidget {
 }
 
 class _DeviceAuditState extends State<_DeviceAudit> {
-  late Future<dynamic> _entries = widget.load();
+  late Future<dynamic> _entries = widget.load(_query());
+  static const _pageSize = 50;
+  int _offset = 0;
+  bool _technical = false;
+  bool _exporting = false;
+  String _operator = '';
+  String _category = '';
+  String _result = '';
+  DateTimeRange? _period;
+
+  String t(String en, String ru) => widget.text(en, ru);
+
+  Map<String, String> _query({int? offset, int limit = _pageSize + 1}) => {
+        'offset': (offset ?? _offset).toString(),
+        'limit': limit.toString(),
+        'technical': _technical.toString(),
+        if (_operator.isNotEmpty) 'operator': _operator,
+        if (_category.isNotEmpty) 'category': _category,
+        if (_result.isNotEmpty) 'result': _result,
+        if (_period case final DateTimeRange range) ...{
+          'since': range.start.toUtc().toIso8601String(),
+          'until': DateTime(range.end.year, range.end.month, range.end.day + 1)
+              .toUtc()
+              .toIso8601String(),
+        },
+      };
+
+  void _reload([int offset = 0]) {
+    setState(() {
+      _offset = offset;
+      _entries = widget.load(_query());
+    });
+  }
+
+  Future<void> _export() async {
+    if (_exporting) return;
+    final query = _query(offset: 0, limit: 100);
+    query.putIfAbsent('until', () => DateTime.now().toUtc().toIso8601String());
+    setState(() => _exporting = true);
+    try {
+      final destination = await FilePicker.platform.saveFile(
+        fileName: 'yesdesk-audit.csv',
+        type: FileType.custom,
+        allowedExtensions: ['csv'],
+      );
+      if (destination == null || !mounted) return;
+      String cell(Object? value) {
+        final text = value?.toString() ?? '';
+        final safe =
+            RegExp(r'^\s*[=+\-@]|^[\t\r\n]').hasMatch(text) ? "'$text" : text;
+        return '"${safe.replaceAll('"', '""')}"';
+      }
+
+      final lines = <String>[
+        [
+          t('Operator', 'Оператор'),
+          t('Time', 'Время'),
+          t('Action', 'Действие'),
+          t('Target', 'Цель'),
+          t('Result', 'Результат')
+        ].map(cell).join(','),
+      ];
+      for (var offset = 0; mounted; offset += 100) {
+        final page =
+            await widget.load({...query, 'offset': offset.toString()}) as List;
+        for (final entry in page.cast<Map>()) {
+          lines.add([
+            entry['actor_display_name'] ?? entry['actor'],
+            entry['recorded_at'],
+            entry['action'],
+            entry['target'],
+            entry['outcome']
+          ].map(cell).join(','));
+        }
+        if (page.length < 100) break;
+      }
+      if (mounted)
+        await File(destination)
+            .writeAsString('\uFEFF${lines.join('\r\n')}\r\n');
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(t(
+                'Audit export failed.', 'Не удалось экспортировать журнал.'))));
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
+  }
+
+  Widget _filter(String value, Map<String, String> items,
+          ValueChanged<String> change) =>
+      DropdownButton<String>(
+        value: value,
+        items: [
+          for (final item in items.entries)
+            DropdownMenuItem(value: item.key, child: Text(item.value))
+        ],
+        onChanged: (value) {
+          if (value == null) return;
+          change(value);
+          _reload();
+        },
+      );
 
   @override
   Widget build(BuildContext context) => Column(children: [
-        Align(
-          alignment: AlignmentDirectional.centerEnd,
-          child: IconButton(
-            tooltip: widget.text('Refresh', 'Обновить'),
-            icon: const Icon(Icons.refresh),
-            onPressed: () => setState(() => _entries = widget.load()),
-          ),
-        ),
+        Wrap(
+            spacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              SizedBox(
+                  width: 175,
+                  child: TextField(
+                    maxLength: 128,
+                    decoration: InputDecoration(
+                        labelText: t('Operator', 'Оператор'), counterText: ''),
+                    onSubmitted: (value) {
+                      _operator = value.trim();
+                      _reload();
+                    },
+                  )),
+              _filter(
+                  _category,
+                  {
+                    '': t('All categories', 'Все категории'),
+                    'connection': t('Connections', 'Подключения'),
+                    'files': t('Files', 'Файлы'),
+                    'terminal': t('Terminal', 'Терминал'),
+                    'software': t('Programs', 'Программы'),
+                    'processes': t('Processes', 'Процессы'),
+                    'services': t('Services', 'Службы'),
+                    'sessions': t('Sessions', 'Сеансы'),
+                    'power': t('Power', 'Питание'),
+                    'policy': t('Policies', 'Политики'),
+                    'other': t('Other', 'Прочее'),
+                  },
+                  (value) => _category = value),
+              _filter(
+                  _result,
+                  {
+                    '': t('All results', 'Все результаты'),
+                    'authorized': t('Authorized', 'Разрешено'),
+                    'started': t('Started', 'Начато'),
+                    'completed': t('Completed', 'Завершено'),
+                    'failed': t('Error', 'Ошибка'),
+                    'denied': t('Denied', 'Отказано'),
+                    'unconfirmed': t('Unconfirmed', 'Не подтверждено'),
+                  },
+                  (value) => _result = value),
+              TextButton(
+                onPressed: () async {
+                  final now = DateTime.now();
+                  final period = await showDateRangePicker(
+                    context: context,
+                    firstDate: DateTime(2020),
+                    lastDate: now,
+                    initialDateRange: _period,
+                  );
+                  if (mounted && period != null) {
+                    _period = period;
+                    _reload();
+                  }
+                },
+                child: Text(_period == null
+                    ? t('Period', 'Период')
+                    : "${MaterialLocalizations.of(context).formatShortDate(_period!.start)} – ${MaterialLocalizations.of(context).formatShortDate(_period!.end)}"),
+              ),
+              if (_period != null)
+                IconButton(
+                    icon: const Icon(Icons.clear),
+                    tooltip: t('Clear period', 'Сбросить период'),
+                    onPressed: () {
+                      _period = null;
+                      _reload();
+                    }),
+              FilterChip(
+                label: Text(t('Technical events', 'Технические события')),
+                selected: _technical,
+                onSelected: (value) {
+                  _technical = value;
+                  _reload();
+                },
+              ),
+              IconButton(
+                  icon: const Icon(Icons.refresh),
+                  tooltip: t('Refresh', 'Обновить'),
+                  onPressed: () => _reload(_offset)),
+              TextButton(
+                  onPressed: _exporting ? null : _export,
+                  child: Text(t('Export CSV', 'Экспорт CSV'))),
+            ]),
+        if (_exporting) const LinearProgressIndicator(),
         Expanded(
-          child: FutureBuilder<dynamic>(
-            future: _entries,
-            builder: (_, state) {
-              if (state.hasError) {
-                return Center(
-                    child: Text(widget.text('Action history unavailable.',
-                        'История действий недоступна.')));
-              }
-              final entries = state.data as List?;
-              if (entries == null)
-                return const Center(child: CircularProgressIndicator());
-              if (entries.isEmpty) {
-                return Center(
-                    child: Text(
-                        widget.text('No actions recorded.', 'Операций нет.')));
-              }
-              return ListView.builder(
-                itemCount: entries.length,
+            child: FutureBuilder<dynamic>(
+          future: _entries,
+          builder: (_, state) {
+            if (state.connectionState == ConnectionState.waiting)
+              return const Center(child: CircularProgressIndicator());
+            if (state.hasError)
+              return Center(
+                  child: Text(t('Action log unavailable.',
+                      'Журнал действий недоступен.')));
+            final entries = state.data as List? ?? [];
+            return Column(children: [
+              if (entries.isEmpty)
+                Text(t('No matching actions.',
+                    'Нет действий по выбранным фильтрам.')),
+              Expanded(
+                  child: ListView.builder(
+                itemCount:
+                    entries.length > _pageSize ? _pageSize : entries.length,
                 itemBuilder: (_, index) {
                   final entry = entries[index] as Map;
-                  return ListTile(
-                    title: Text(corporateAuditLabel(entry, widget.text)),
+                  final outcome = entry['outcome']?.toString() ?? '';
+                  final details = RegExp(
+                          r'(?:^|:)(code|win32|exit|session|pid|service)=([^:]+)')
+                      .allMatches(outcome);
+                  return ExpansionTile(
+                    title: Text(
+                        corporateAuditLabel(entry, t, includeDetails: false)),
                     subtitle: Text([
                       entry['actor_display_name'] ?? entry['actor'],
                       formatYesDeskTime(entry['recorded_at'], seconds: true),
-                    ].join(' · ')),
+                      for (final detail in details)
+                        if (detail[1] == 'code')
+                          windowsAdminError(WindowsAdminFailure(detail[2]!), t)
+                        else if (detail[1] == 'win32')
+                          'Win32 ${detail[2]}'
+                        else if (detail[1] == 'session')
+                          "${t('Session', 'Сеанс')} ${detail[2]}"
+                        else if (detail[1] == 'pid')
+                          "PID ${detail[2]}"
+                        else if (detail[1] == 'service')
+                          detail[2]
+                        else
+                          "${t('Exit code', 'Код завершения')} ${detail[2]}",
+                    ].whereType<String>().join(' · ')),
+                    children: [
+                      ListTile(
+                        title: Text(
+                            t('Technical details', 'Технические подробности')),
+                        subtitle: SelectableText(
+                            "${entry['action']}\n${entry['target']}\n$outcome"),
+                      )
+                    ],
                   );
                 },
-              );
-            },
-          ),
-        ),
+              )),
+              Wrap(children: [
+                TextButton(
+                    onPressed: _offset == 0
+                        ? null
+                        : () => _reload(_offset - _pageSize),
+                    child: Text(t('Previous', 'Назад'))),
+                TextButton(
+                    onPressed: entries.length <= _pageSize
+                        ? null
+                        : () => _reload(_offset + _pageSize),
+                    child: Text(t('Next', 'Далее'))),
+              ]),
+            ]);
+          },
+        )),
       ]);
 }

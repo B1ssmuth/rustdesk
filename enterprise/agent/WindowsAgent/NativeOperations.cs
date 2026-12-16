@@ -70,7 +70,7 @@ static partial class NativeOperations
         "service_restart" or "service_pause" or "service_continue" or "service_mode" or "events_system" or "events_application" or
         "events_security" or "diagnostics" or "power_restart" or "power_shutdown" or
         "network_ping" or "network_dns" or "print_cancel" or "session_notify" or
-        "session_disconnect" or "session_logoff" or "software_candidates" or "software_remove" or "software_install" or "file_list" or "file_change" or "file_transfer";
+        "session_disconnect" or "session_logoff" or "session_lock" or "software_candidates" or "software_remove" or "software_install" or "file_list" or "file_change" or "file_transfer";
 
     internal static Task<object> ExecuteOperatorAdministration(NativeJobs.Job job) =>
         RunAsOperator(job, "operator_identity", _ => Task.FromResult(job.Operation switch
@@ -96,7 +96,7 @@ static partial class NativeOperations
         "diagnostics" => Diagnostics(Arguments(job.Arguments, "category")),
         "network_ping" or "network_dns" => NetworkProbe(job.Operation, Arguments(job.Arguments, "target", "scope")),
         "print_cancel" => CancelPrint(Arguments(job.Arguments, "target"), job.Expires),
-        "session_notify" or "session_disconnect" or "session_logoff" =>
+        "session_notify" or "session_disconnect" or "session_logoff" or "session_lock" =>
             ChangeSession(job.Operation, Arguments(job.Arguments, "session", "target", "message"), job.Expires),
         "software_candidates" => RemovalCandidates(Arguments(job.Arguments, "explain", "file_reasons")),
         "events_system" => Events("System", EventArgs(job.Arguments)),

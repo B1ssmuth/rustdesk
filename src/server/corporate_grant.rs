@@ -280,7 +280,8 @@ pub(super) struct Admission {
     pub(super) grant_id: String,
     #[cfg(windows)]
     pub(super) console: Option<crate::platform::CorporateConsoleConsent>,
-    pub(super) unattended: Option<ActiveGrant>,
+    pub(super) unattended: bool,
+    pub(super) audit_grant: ActiveGrant,
     #[cfg(windows)]
     pub(super) windows_session: Option<crate::platform::CorporateWindowsSession>,
     #[cfg(windows)]
@@ -504,7 +505,8 @@ pub(super) async fn redeem(
         managed: claims.managed == Some(true),
         #[cfg(windows)]
         console,
-        unattended: (claims.mode == Mode::Unattended).then_some(active),
+        unattended: claims.mode == Mode::Unattended,
+        audit_grant: active,
         #[cfg(windows)]
         windows_session: attempt.windows_session,
         #[cfg(windows)]
@@ -558,6 +560,22 @@ impl ActiveGrant {
             .await
             .map_err(|error| log_endpoint_http_failure(purpose, &error))?;
         redemption_status(response.status())
+    }
+
+    pub(super) async fn file_entitlement(
+        &self,
+        transport: &Transport,
+    ) -> Result<bool, CorporateDenial> {
+        let response = self
+            .request(transport, "status")?
+            .send()
+            .await
+            .map_err(|error| log_endpoint_http_failure("status", &error))?;
+        redemption_status(response.status())?;
+        Ok(response
+            .headers()
+            .get("X-Yesdesk-Session-Files")
+            .is_some_and(|value| value.as_bytes() == b"1"))
     }
 
     #[cfg(windows)]
