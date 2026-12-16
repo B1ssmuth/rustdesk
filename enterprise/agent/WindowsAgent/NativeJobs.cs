@@ -67,7 +67,7 @@ static class NativeJobs
         request.Headers.Add("X-Yesdesk-Operator-Admin", "1");
         request.Headers.Add("X-Yesdesk-Approved-Removal", "1");
         request.Headers.Add("X-Yesdesk-Removal-Recipes", "1");
-        if (MaintenanceService.Available()) request.Headers.Add("X-Yesdesk-Maintenance", "2");
+        if (MaintenanceService.Available()) request.Headers.Add("X-Yesdesk-Maintenance", "3");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
         timeout.CancelAfter(TimeSpan.FromSeconds(6));
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);

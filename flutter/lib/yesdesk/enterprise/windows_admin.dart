@@ -46,15 +46,27 @@ class WindowsAdmin {
       await request('/v2/windows-removal-recipes',
           query: {'offset': offset.toString()}) as Map;
 
-  Future<void> approveRemovalRecipe(String job, String fingerprint, List scope,
-      {String? verifiedSha256}) async {
+  Future<void> approveRemovalRecipe(
+      String job, String fingerprint, Map<String, dynamic> policy) async {
     await request('$_nativePath/removal-recipes', method: 'POST', body: {
       'candidate_job': job,
       'target': fingerprint,
-      'ou_path': scope,
-      if (verifiedSha256 != null) 'verified_sha256': verifiedSha256,
+      ...policy,
       'confirmed': true,
     });
+  }
+
+  Future<Map> maintenancePolicies(int offset) async =>
+      await request('/v2/windows-maintenance-policies',
+          query: {'offset': offset.toString()}) as Map;
+
+  Future<void> approveMaintenancePolicy(Map<String, dynamic> policy) async {
+    await request('/v2/windows-maintenance-policies',
+        method: 'POST', body: {...policy, 'confirmed': true});
+  }
+
+  Future<void> revokeMaintenancePolicy(String id) async {
+    await request('/v2/windows-maintenance-policies/$id', method: 'DELETE');
   }
 
   Future<void> revokeRemovalRecipe(String id) async {
@@ -549,6 +561,21 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
       'restart_unsupported' => text(
           'The application is not approved for restart.',
           'Перезапуск этого приложения не разрешён.'),
+      'uninstaller_signature' => text(
+          'Windows could not verify the uninstaller signature.',
+          'Windows не подтвердила доверенную подпись деинсталлятора.'),
+      'uninstaller_dependencies' => text(
+          'The uninstall log changed or contains unsupported actions.',
+          'Журнал деинсталляции изменился или содержит недопустимые действия.'),
+      'restart_session_missing' => text(
+          'The process has no interactive user session.',
+          'Процесс не принадлежит интерактивному сеансу пользователя.'),
+      'restart_not_approved' => text(
+          'There is no approved restart policy for this executable and device.',
+          'Для этого образа и устройства нет утверждённой политики перезапуска.'),
+      'restart_arguments' => text(
+          'The current arguments do not match the approved launch.',
+          'Текущие аргументы не совпадают с утверждёнными.'),
       'restart_declined' => text(
           'The user declined the restart or did not respond.',
           'Пользователь отклонил перезапуск или не ответил.'),

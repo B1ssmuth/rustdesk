@@ -53,19 +53,57 @@ FAILURES = {"file_in_use", "service_disabled", "protected", "process_changed", "
             "installer_download", "installer_architecture", "installer_authorization", "installer_already_current", "file_scope",
             "file_conflict", "file_not_empty", "file_unsupported", "file_transfer", "file_too_large", "file_changed",
             "file_identity", "operator_identity", "file_tree_limit", "file_integrity", "file_move_incomplete", "file_delete_incomplete",
-            "maintenance_authorization", "maintenance_replay", "maintenance_unavailable", "restart_declined"}
+            "maintenance_authorization", "maintenance_replay", "maintenance_unavailable", "restart_declined",
+            "restart_arguments", "uninstaller_signature", "uninstaller_dependencies"}
 
 
 class Payload(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class RemovalApproval(Payload):
+class PolicyScope(Payload):
+    ou_path: list[Annotated[str, Field(min_length=1, max_length=256)]] | None = Field(default=None, min_length=1, max_length=32)
+    device_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
+    confirmed: Literal[True]
+
+    @model_validator(mode="after")
+    def check_scope(self):
+        if (self.ou_path is None) == (self.device_id is None):
+            raise ValueError("Select exactly one device or AD organizational unit")
+        return self
+
+
+class RemovalApproval(PolicyScope):
     candidate_job: str = Field(pattern=r"^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
     target: str = Field(pattern=TARGET)
-    ou_path: list[str] = Field(min_length=1, max_length=32)
-    confirmed: Literal[True]
     verified_sha256: str | None = Field(default=None, pattern=TARGET)
+    execution: Literal["standalone-s", "inno-silent", "machine-msi-cache"] | None = None
+    dependency_sha256: str | None = Field(default=None, pattern=TARGET)
+
+    @model_validator(mode="after")
+    def check_execution(self):
+        if (self.dependency_sha256 is not None) != (self.execution in {"inno-silent", "machine-msi-cache"}):
+            raise ValueError("The selected profile requires its own verified SHA-256")
+        return self
+
+
+class MaintenanceApproval(PolicyScope):
+    kind: Literal["service", "restart"]
+    target: str = Field(min_length=1, max_length=512)
+    operations: list[str] = Field(default_factory=list, max_length=4)
+    sha256: str | None = Field(default=None, pattern=TARGET)
+    args_sha256: str | None = Field(default=None, pattern=TARGET)
+
+    @model_validator(mode="after")
+    def check_target(self):
+        if self.kind == "service":
+            ServiceTarget.model_validate({"service": self.target})
+            if not self.operations or not set(self.operations) <= MAINTENANCE or self.sha256 or self.args_sha256:
+                raise ValueError("Choose supported service operations")
+        elif (self.operations or not self.sha256
+              or not re.fullmatch(r"[a-zA-Z]:\\[^\x00-\x1f]{1,503}[.]exe", self.target, re.IGNORECASE)):
+            raise ValueError("An absolute GUI executable path and SHA-256 are required")
+        return self
 
 
 class ProcessTarget(Payload):
@@ -445,14 +483,28 @@ def workstation_policy_slice(variable, device_id, default):
         return default
 
 
-def removal_recipes_for_device(db, device_id):
+def removal_recipes_for_device(db, device_id, include_revoked=False):
     return db.execute(
-        """SELECT r.id,r.fingerprint,r.kind,r.image_sha256 FROM windows_removal_recipes r
-           JOIN ad_workstations a ON a.ou_path=r.ou_path AND a.account_enabled
+        """SELECT r.id,r.fingerprint,r.kind,r.image_sha256,r.execution_profile,r.revoked_at FROM windows_removal_recipes r
            JOIN devices d ON d.id=%s AND d.enabled AND d.windows_enrollment
-                           AND d.computer_sid=a.computer_sid AND d.dns_name=a.dns_name
-           WHERE r.revoked_at IS NULL AND cardinality(r.ou_path)>0""", (device_id,),
+           JOIN ad_workstations a ON a.account_enabled AND d.computer_sid=a.computer_sid AND d.dns_name=a.dns_name
+           WHERE (r.revoked_at IS NULL OR %s) AND (r.device_id=d.id OR r.ou_path=a.ou_path)
+           ORDER BY r.device_id IS NULL,r.created_at DESC,r.id""", (device_id, include_revoked),
     ).fetchall()
+
+
+def central_maintenance(db, device_id, kind):
+    records = db.execute(
+        """SELECT p.id,p.target,p.rule,p.revoked_at FROM windows_maintenance_policies p
+           JOIN devices d ON d.id=%s AND d.enabled AND d.windows_enrollment
+           JOIN ad_workstations a ON a.account_enabled AND d.computer_sid=a.computer_sid AND d.dns_name=a.dns_name
+           WHERE p.kind=%s AND (p.device_id=d.id OR p.ou_path=a.ou_path)
+           ORDER BY p.revoked_at IS NOT NULL,p.device_id IS NULL,p.created_at DESC,p.id""", (device_id, kind),
+    ).fetchall()
+    rules = {}
+    for row in records:
+        rules.setdefault(row["target"].lower(), row)
+    return rules
 
 
 def exe_recipe_for_device(db, device_id, fingerprint):
@@ -461,25 +513,34 @@ def exe_recipe_for_device(db, device_id, fingerprint):
 
 
 def approved_exe_removals(db, device_id):
-    central = {row["fingerprint"] for row in removal_recipes_for_device(db, device_id) if row["kind"] == "exe"}
+    recipes = removal_recipes_for_device(db, device_id, include_revoked=True)
+    central = {row["fingerprint"] for row in recipes if row["kind"] == "exe" and row["revoked_at"] is None}
+    revoked = {row["fingerprint"] for row in recipes if row["kind"] == "exe" and row["revoked_at"] is not None}
     values = workstation_policy_slice("YESDESK_APPROVED_UNINSTALLERS_FILE", device_id, [])
     if not isinstance(values, list) or len(values) > 256:
         return central
-    return central | {value for value in values if isinstance(value, str) and re.fullmatch(TARGET, value)}
+    return central | {value for value in values
+                      if isinstance(value, str) and re.fullmatch(TARGET, value) and value not in revoked}
 
 
-def maintenance_services(device_id):
+def maintenance_services(db, device_id):
     if not os.getenv("YESDESK_MAINTENANCE_SIGNING_KEY_FILE"):
         return {}
     values = workstation_policy_slice("YESDESK_MAINTENANCE_POLICY_FILE", device_id, {})
     if not isinstance(values, dict) or len(values) > 128:
-        return {}
+        values = {}
     policy = service_policy()
-    return {name.lower(): sorted(set(operations)) for name, operations in values.items()
+    services = {name.lower(): sorted(set(operations)) for name, operations in values.items()
             if isinstance(name, str) and 1 <= len(name) <= 256
             and isinstance(operations, list) and 0 < len(operations) <= len(MAINTENANCE)
             and all(isinstance(op, str) and op in MAINTENANCE for op in operations)
             and (policy is None or name.lower() in policy)}
+    for name, row in central_maintenance(db, device_id, "service").items():
+        if row["revoked_at"] is not None:
+            services.pop(name, None)
+        elif policy is None or name in policy:
+            services[name] = row["rule"]["operations"]
+    return services
 
 
 def elevated_exe_profile(target):
@@ -501,14 +562,19 @@ def elevated_exe_profile(target):
     return None
 
 
-def maintenance_removal(db, device_id, product):
-    if (not os.getenv("YESDESK_MAINTENANCE_SIGNING_KEY_FILE") or product.get("scope") is not None
+def maintenance_removal(db, device_id, product, protocol):
+    if (protocol < 9 or not os.getenv("YESDESK_MAINTENANCE_SIGNING_KEY_FILE") or product.get("scope") is not None
             or product["kind"] not in {"exe", "msi"}):
         return None
     recipe = next((row for row in removal_recipes_for_device(db, device_id)
                    if row["kind"] == product["kind"] and row["fingerprint"] == product["target"]), None)
     if recipe is None:
         return None
+    if recipe["execution_profile"]:
+        profile = recipe["execution_profile"]
+        if protocol < 10 and profile["profile"] != "standalone-s":
+            return None
+        return {"recipe": str(recipe["id"]), "kind": product["kind"], **profile}
     if product["kind"] == "exe":
         profile = elevated_exe_profile(product["target"])
         return ({"recipe": str(recipe["id"]), "kind": "exe", **profile}
@@ -531,7 +597,7 @@ def delivered_machine_msi(db, device_id, product):
     return any(agent_software.msi_version(row["version"]) == version for row in deliveries)
 
 
-def managed_restart_images(db, device_id):
+def legacy_restart_images(db, device_id):
     policy_file = os.getenv("YESDESK_MANAGED_RESTART_FILE")
     if not policy_file or not os.getenv("YESDESK_MAINTENANCE_SIGNING_KEY_FILE"):
         return {}
@@ -550,13 +616,26 @@ def managed_restart_images(db, device_id):
         rules = json.loads(raw)
         if not isinstance(rules, list) or len(rules) > 1024:
             return {}
-        return {image.lower(): (image, digest) for rule in rules if isinstance(rule, dict)
+        return {image.lower(): (image, digest, None, None) for rule in rules if isinstance(rule, dict)
                 and rule.get("ou_path") == scope["ou_path"]
                 and isinstance(image := rule.get("image"), str)
                 and re.fullmatch(r"[a-zA-Z]:\\[^\x00-\x1f]{1,503}[.]exe", image, re.IGNORECASE)
                 and isinstance(digest := rule.get("sha256"), str) and re.fullmatch(TARGET, digest)}
     except (OSError, ValueError):
         return {}
+
+
+
+def managed_restart_images(db, device_id):
+    if not os.getenv("YESDESK_MAINTENANCE_SIGNING_KEY_FILE"):
+        return {}
+    images = legacy_restart_images(db, device_id)
+    for name, row in central_maintenance(db, device_id, "restart").items():
+        if row["revoked_at"] is not None:
+            images.pop(name, None)
+        else:
+            images[name] = (row["target"], row["rule"]["sha256"], row["rule"].get("args_sha256"), str(row["id"]))
+    return images
 
 
 def maintenance_signature(command):
@@ -683,6 +762,58 @@ def install_routes(app, Db, Cred, windows_agent_device):
             raise HTTPException(403, "Software removal approval denied")
         return user
 
+    def validate_policy_scope(db, payload):
+        if payload.device_id:
+            found = db.execute(
+                """SELECT 1 FROM devices d JOIN ad_workstations a
+                     ON a.account_enabled AND a.computer_sid=d.computer_sid AND a.dns_name=d.dns_name
+                   WHERE d.id=%s AND d.enabled AND d.windows_enrollment""", (payload.device_id,),
+            ).fetchone()
+        else:
+            found = db.execute(
+                """SELECT 1 FROM ad_workstations WHERE account_enabled AND ou_path=%s::text[]
+                   AND cardinality(ou_path)>0 LIMIT 1""", (payload.ou_path,),
+            ).fetchone()
+        if not found:
+            raise HTTPException(409, "Device or AD organizational unit unavailable")
+
+    @app.get("/v2/windows-maintenance-policies")
+    def list_maintenance_policies(db: Db, cred: Cred, offset: Annotated[int, Query(ge=0)] = 0):
+        recipe_operator(db, cred)
+        rows = db.execute(
+            """SELECT * FROM windows_maintenance_policies
+               ORDER BY created_at DESC,id LIMIT 101 OFFSET %s""", (offset,),
+        ).fetchall()
+        return {"rows": rows[:100], "has_next": len(rows) > 100}
+
+    @app.post("/v2/windows-maintenance-policies", status_code=201)
+    def create_maintenance_policy(payload: MaintenanceApproval, db: Db, cred: Cred):
+        user = recipe_operator(db, cred)
+        validate_policy_scope(db, payload)
+        rule = ({"operations": sorted(set(payload.operations))} if payload.kind == "service"
+                else {"sha256": payload.sha256, "args_sha256": payload.args_sha256})
+        row = db.execute(
+            """INSERT INTO windows_maintenance_policies(id,device_id,ou_path,kind,target,rule,approved_by)
+               VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id""",
+            (uuid4(), payload.device_id, payload.ou_path, payload.kind, payload.target, Jsonb(rule), user["username"]),
+        ).fetchone()
+        if not row:
+            raise HTTPException(409, "Maintenance policy already approved")
+        write_audit(db, user["username"], "windows_maintenance_policy", row["id"], f"approved:{payload.kind}")
+        return row
+
+    @app.delete("/v2/windows-maintenance-policies/{policy_id}")
+    def revoke_maintenance_policy(policy_id: UUID, db: Db, cred: Cred):
+        user = recipe_operator(db, cred)
+        row = db.execute(
+            """UPDATE windows_maintenance_policies SET revoked_at=clock_timestamp(),revoked_by=%s
+               WHERE id=%s AND revoked_at IS NULL RETURNING kind""", (user["username"], policy_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Maintenance policy unavailable")
+        write_audit(db, user["username"], "windows_maintenance_policy", policy_id, f"revoked:{row['kind']}")
+        return {"id": policy_id}
+
     @app.get("/v2/windows-removal-recipes")
     def list_removal_recipes(db: Db, cred: Cred, offset: Annotated[int, Query(ge=0)] = 0):
         recipe_operator(db, cred)
@@ -692,8 +823,9 @@ def install_routes(app, Db, Cred, windows_agent_device):
                GROUP BY ou_path ORDER BY ou_path""",
         ).fetchall()
         rows = db.execute(
-            """SELECT id,ou_path,fingerprint,image_sha256,name,version,publisher,kind,approved_by,created_at
-               FROM windows_removal_recipes WHERE revoked_at IS NULL
+            """SELECT id,device_id,ou_path,fingerprint,image_sha256,name,version,publisher,kind,approved_by,created_at,
+                      revoked_at,revoked_by,execution_profile
+               FROM windows_removal_recipes
                ORDER BY created_at DESC,id LIMIT 101 OFFSET %s""", (offset,),
         ).fetchall()
         return {"scopes": scopes, "rows": rows[:100], "has_next": len(rows) > 100}
@@ -726,18 +858,25 @@ def install_routes(app, Db, Cred, windows_agent_device):
             raise HTTPException(422, "Uninstaller digest verification required")
         if kind == "msi" and payload.verified_sha256 is not None:
             raise HTTPException(422, "Invalid MSI recipe")
-        scope = db.execute(
-            """SELECT 1 FROM ad_workstations WHERE account_enabled AND ou_path=%s::text[]
-               AND cardinality(ou_path)>0 LIMIT 1""", (payload.ou_path,),
-        ).fetchone()
-        if not scope:
-            raise HTTPException(409, "Device group unavailable")
+        validate_policy_scope(db, payload)
+        profile = None
+        if payload.execution == "machine-msi-cache":
+            if kind != "msi":
+                raise HTTPException(422, "A machine MSI registration is required")
+            profile = {"profile": payload.execution, "sha256": payload.dependency_sha256}
+        elif payload.execution:
+            if kind != "exe":
+                raise HTTPException(422, "A verified EXE registration is required")
+            profile = {"profile": "verified-standalone-s" if payload.execution == "standalone-s" else payload.execution,
+                       "sha256": payload.verified_sha256}
+            if payload.dependency_sha256:
+                profile["dependency_sha256"] = payload.dependency_sha256
         row = db.execute(
-            """INSERT INTO windows_removal_recipes(id,ou_path,fingerprint,kind,name,version,publisher,approved_by,image_sha256)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
-               ON CONFLICT(ou_path,fingerprint) WHERE revoked_at IS NULL DO NOTHING RETURNING id""",
-            (uuid4(), payload.ou_path, payload.target, kind, match["name"], match["version"],
-             match["publisher"], user["username"], payload.verified_sha256),
+            """INSERT INTO windows_removal_recipes(id,device_id,ou_path,fingerprint,kind,name,version,publisher,
+                                                 approved_by,image_sha256,execution_profile)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id""",
+            (uuid4(), payload.device_id, payload.ou_path, payload.target, kind, match["name"], match["version"],
+             match["publisher"], user["username"], payload.verified_sha256, Jsonb(profile) if profile else None),
         ).fetchone()
         if not row:
             raise HTTPException(409, "Removal recipe already approved")
@@ -749,8 +888,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
     def revoke_removal_recipe(recipe_id: UUID, db: Db, cred: Cred):
         user = recipe_operator(db, cred)
         row = db.execute(
-            """UPDATE windows_removal_recipes SET revoked_at=clock_timestamp()
-               WHERE id=%s AND revoked_at IS NULL RETURNING id""", (recipe_id,),
+            """UPDATE windows_removal_recipes SET revoked_at=clock_timestamp(),revoked_by=%s
+               WHERE id=%s AND revoked_at IS NULL RETURNING id""", (user["username"], recipe_id),
         ).fetchone()
         if not row:
             raise HTTPException(404, "Removal recipe unavailable")
@@ -815,18 +954,25 @@ def install_routes(app, Db, Cred, windows_agent_device):
         if payload.maintenance and payload.operation in MAINTENANCE:
             service = payload.arguments["service"].lower()
             if (device["protocol"] < 8 or
-                    payload.operation not in maintenance_services(device_id).get(service, [])):
+                    payload.operation not in maintenance_services(db, device_id).get(service, [])):
                 write_audit(db, user["username"], f"windows_{payload.operation}_maintenance", device_id, "denied")
                 db.commit()
                 raise HTTPException(403, "Maintenance authorization denied")
             payload.arguments["maintenance"] = True
+            policy = central_maintenance(db, device_id, "service").get(service)
+            if policy:
+                payload.arguments["service_policy"] = str(policy["id"])
         if payload.maintenance and payload.operation == "process_restart":
             image = managed_restart_images(db, device_id).get(payload.arguments["image"].lower())
-            if device["protocol"] < 9 or image is None:
+            if device["protocol"] < 9 or image is None or image[2] is not None and device["protocol"] < 10:
                 write_audit(db, user["username"], "windows_process_restart_maintenance", device_id, "denied")
                 db.commit()
                 raise HTTPException(403, "Maintenance authorization denied")
             payload.arguments.update(image=image[0], sha256=image[1], maintenance=True)
+            if image[2]:
+                payload.arguments["args_sha256"] = image[2]
+            if image[3]:
+                payload.arguments["restart_policy"] = image[3]
         if payload.operation in FILES:
             if device["protocol"] < 6 or not payload.operator_paths:
                 raise HTTPException(409, "Client and Agent must support operator drive paths")
@@ -854,7 +1000,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
                 raise HTTPException(409, "Agent update required for personal software removal")
             payload.arguments = {"target": product["target"], "operator_context": True}
             if payload.maintenance:
-                recipe = maintenance_removal(db, device_id, product) if device["protocol"] >= 9 else None
+                recipe = maintenance_removal(db, device_id, product, device["protocol"])
                 if recipe is None:
                     write_audit(db, user["username"], "windows_software_remove_maintenance", device_id, "denied")
                     db.commit()
@@ -952,21 +1098,34 @@ def install_routes(app, Db, Cred, windows_agent_device):
                                   (device_id,)).fetchone()
             for item in row["result"]["rows"]:
                 item["maintenance"] = bool(protocol and protocol["protocol"] >= 9
-                                           and maintenance_removal(db, device_id, item))
+                                           and maintenance_removal(db, device_id, item, protocol["protocol"]))
         if row["operation"] == "process_list" and row["state"] == "completed":
             capability = db.execute(
                 "SELECT protocol FROM native_windows_agents WHERE device_id=%s AND agent_hash=%s",
                 (device_id, row["agent_hash"]),
             ).fetchone()
-            if capability and capability["protocol"] >= 9:
-                images = managed_restart_images(db, device_id)
-                for item in row["result"].get("rows", ()):
-                    if (isinstance(item, dict) and isinstance(item.get("path"), str)
-                            and item.get("restartable") is not True
-                            and isinstance(item.get("started_at"), str)
-                            and type(item.get("session")) is int and item["session"] > 0
-                            and item["path"].lower() in images):
-                        item["maintenance_restart"] = True
+            protocol = capability["protocol"] if capability else 0
+            images = managed_restart_images(db, device_id) if protocol >= 9 else {}
+            for item in row["result"].get("rows", ()):
+                if not isinstance(item, dict) or item.get("restartable") is True:
+                    continue
+                path = item.get("path")
+                if item.get("restart_reason") == "protected":
+                    reason = "protected"
+                elif type(item.get("session")) is not int or item["session"] < 1:
+                    reason = "restart_session_missing"
+                elif not isinstance(item.get("started_at"), str) or not isinstance(path, str):
+                    reason = "process_changed"
+                elif protocol < 9:
+                    reason = "maintenance_unavailable"
+                elif path.lower() not in images:
+                    reason = "restart_not_approved"
+                elif images[path.lower()][2] and protocol < 10:
+                    reason = "maintenance_unavailable"
+                else:
+                    item["maintenance_restart"] = True
+                    continue
+                item["maintenance_restart_reason"] = reason
         if row["operation"] == "service_list" and row["state"] == "completed":
             policy = service_policy()
             if policy is None:
@@ -981,7 +1140,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
                 (device_id, row["agent_hash"]),
             ).fetchone()
             if capability and capability["protocol"] >= 8:
-                row["result"]["maintenance"] = maintenance_services(device_id)
+                row["result"]["maintenance"] = maintenance_services(db, device_id)
         if row["operation"] == "software_install":
             return summary(row) | {"received": row["installer_progress"], "size": row["software_product"]["size_bytes"],
                                    "installer_started": row["installer_started_at"] is not None}
@@ -1034,7 +1193,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
         if protocol == 7 and request.headers.get("X-Yesdesk-Operator-Admin") != "1":
             protocol = 6
         if protocol == 7:
-            protocol = {"1": 8, "2": 9}.get(request.headers.get("X-Yesdesk-Maintenance"), 7)
+            protocol = {"1": 8, "2": 9, "3": 10}.get(request.headers.get("X-Yesdesk-Maintenance"), 7)
         if protocol >= 4 and os.getenv("YESDESK_AD_WINDOWS_FILES_GROUP", "").strip():
             workstation_transfer.cleanup(db)
         db.execute(
@@ -1068,11 +1227,16 @@ def install_routes(app, Db, Cred, windows_agent_device):
                 permit = permit and protocol >= 7 and arguments.get("operator_context") is True
             maintenance = arguments.get("maintenance") is True
             if maintenance and operation in MAINTENANCE:
-                permit = (permit and protocol >= 8
-                          and operation in maintenance_services(device_id).get(arguments["service"].lower(), []))
+                service = arguments["service"].lower()
+                policy = central_maintenance(db, device_id, "service").get(service)
+                permit = (permit and protocol >= 8 and
+                          (str(policy["id"]) if policy else None) == arguments.get("service_policy") and
+                          operation in maintenance_services(db, device_id).get(service, ()))
             if maintenance and operation == "process_restart":
                 permit = (permit and protocol >= 9 and managed_restart_images(db, device_id)
-                          .get(arguments["image"].lower()) == (arguments["image"], arguments["sha256"]))
+                          .get(arguments["image"].lower()) ==
+                          (arguments["image"], arguments["sha256"], arguments.get("args_sha256"), arguments.get("restart_policy"))
+                          and (not arguments.get("args_sha256") or protocol >= 10))
             if operation in FILES:
                 permit = permit and protocol >= 6 and arguments.get("operator_context") is True
             if permit and operation in NETWORK:
@@ -1086,7 +1250,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
                     if permit and arguments.get("central_recipe"):
                         permit = str(exe_recipe_for_device(db, device_id, arguments["target"])) == arguments["central_recipe"]
                 if maintenance:
-                    recipe = maintenance_removal(db, device_id, row["software_product"]) if protocol >= 9 else None
+                    recipe = maintenance_removal(db, device_id, row["software_product"], protocol)
                     permit = permit and recipe is not None and all(arguments.get(key) == value
                                                                for key, value in recipe.items())
                 try:
@@ -1112,8 +1276,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
                     outbound = {key: value for key, value in arguments.items() if key != "central_recipe"}
                     if maintenance:
                         keys = {
-                            "software_remove": ("target", "kind", "profile", "sha256"),
-                            "process_restart": ("pid", "started", "session", "image", "sha256"),
+                            "software_remove": ("target", "kind", "profile", "sha256", "dependency_sha256"),
+                            "process_restart": ("pid", "started", "session", "image", "sha256", "args_sha256"),
                         }.get(operation, ("service", "mode"))
                         scoped = {key: arguments[key] for key in keys if key in arguments}
                         ticket = maintenance_signature({

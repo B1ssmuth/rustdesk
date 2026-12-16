@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -462,7 +463,8 @@ static partial class NativeOperations
 
     private static bool AllowedUninstallerPath(string path)
     {
-        if (!Path.IsPathFullyQualified(path) || path.Length > 512 || Path.GetFullPath(path) != path ||
+        if (!Path.IsPathFullyQualified(path) || path.Length is < 4 or > 512 ||
+            path[1] != ':' || path.AsSpan(2).Contains(':') || Path.GetFullPath(path) != path ||
             ProtectedFile(path) || !Path.GetExtension(path).Equals(".exe", StringComparison.OrdinalIgnoreCase))
             return false;
         var root = new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 }
@@ -657,12 +659,15 @@ static partial class NativeOperations
     {
         using var executor = WindowsIdentity.GetCurrent();
         if (!executor.IsSystem) throw new NativeFailure("maintenance_authorization");
-        var args = Arguments(arguments, "target", "kind", "profile", "sha256");
+        var args = Arguments(arguments, "target", "kind", "profile", "sha256", "dependency_sha256");
         var target = Target(args);
         var kind = Text(args, "kind", 3);
         RequireInstallerIdle();
         if (kind == "exe") return ExecuteMaintenanceExe(executor, args, target, expires);
-        if (kind != "msi" || args.TryGetProperty("profile", out _) || args.TryGetProperty("sha256", out _))
+        if (kind != "msi" || args.TryGetProperty("dependency_sha256", out _))
+            throw new InvalidDataException();
+        var external = args.TryGetProperty("profile", out var msiProfile);
+        if (external ? msiProfile.GetString() != "machine-msi-cache" : args.TryGetProperty("sha256", out _))
             throw new InvalidDataException();
         var product = ReadRemovalPolicy(target).SingleOrDefault(item =>
             item.Target == target && item.Kind == "msi" && item.ProductCode.HasValue)
@@ -670,11 +675,21 @@ static partial class NativeOperations
         var code = product.ProductCode!.Value;
         var cached = MachineMsiProperty(code, "LocalPackage");
         var cacheRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Installer");
-        if (cached is null || !Path.IsPathFullyQualified(cached) || Path.GetFullPath(cached) != cached ||
+        if (cached is null || !Path.IsPathFullyQualified(cached) || cached.Length < 4 ||
+            cached[1] != ':' || cached.AsSpan(2).Contains(':') || Path.GetFullPath(cached) != cached ||
             !string.Equals(Path.GetDirectoryName(cached), cacheRoot, StringComparison.OrdinalIgnoreCase) ||
             !Path.GetExtension(cached).Equals(".msi", StringComparison.OrdinalIgnoreCase) ||
             !TrustedInstallerCache(new FileInfo(cached)) || !TrustedInstallerCache(new DirectoryInfo(cacheRoot)))
             throw new NativeFailure("installer_integrity");
+
+        if (external)
+        {
+            using var cache = OpenInstallerForOperator(cached, 0x81, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+            using var data = cache.IsInvalid ? null : FileContent(cache, FileAccess.Read);
+            if (data is null || !MatchesUninstallDigest(data, Text(args, "sha256", 64), 512L * 1024 * 1024) ||
+                !CachedMsiMatchesRegistration(cached, code, MachineMsiProperty(code, "VersionString")))
+                throw new NativeFailure("installer_integrity");
+        }
 
         var executable = Path.Combine(Environment.SystemDirectory, "msiexec.exe");
         using var execution = OpenInstallerForOperator(executable, 0x21, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
@@ -691,15 +706,65 @@ static partial class NativeOperations
         };
     }
 
+    private static bool CachedMsiMatchesRegistration(string cache, Guid code, string? registeredVersion)
+    {
+        if (MsiOpenDatabase(cache, IntPtr.Zero, out var database) != 0) return false;
+        try
+        {
+            var cachedCode = ReadCachedMsiProperty(database, "SELECT `Value` FROM `Property` WHERE `Property` = 'ProductCode'");
+            if (!Guid.TryParse(cachedCode, out var actual) || actual != code) return false;
+            var cachedVersion = ReadCachedMsiProperty(database, "SELECT `Value` FROM `Property` WHERE `Property` = 'ProductVersion'");
+            return Version.TryParse(registeredVersion, out var registered) && Version.TryParse(cachedVersion, out var package) &&
+                registered.Major == package.Major && registered.Minor == package.Minor &&
+                Math.Max(0, registered.Build) == Math.Max(0, package.Build);
+        }
+        finally { MsiCloseHandle(database); }
+    }
+
+    private static string? ReadCachedMsiProperty(uint database, string sql)
+    {
+        if (MsiDatabaseOpenView(database, sql, out var view) != 0) return null;
+        try
+        {
+            if (MsiViewExecute(view, 0) != 0 || MsiViewFetch(view, out var record) != 0) return null;
+            try
+            {
+                var value = new System.Text.StringBuilder(128);
+                var length = (uint)value.Capacity;
+                return MsiRecordGetString(record, 1, value, ref length) == 0 ? value.ToString() : null;
+            }
+            finally { MsiCloseHandle(record); }
+        }
+        finally { MsiCloseHandle(view); }
+    }
+
+    [DllImport("msi.dll", EntryPoint = "MsiOpenDatabaseW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint MsiOpenDatabase(string name, IntPtr persist, out uint database);
+    [DllImport("msi.dll", EntryPoint = "MsiDatabaseOpenViewW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint MsiDatabaseOpenView(uint database, string query, out uint view);
+    [DllImport("msi.dll", ExactSpelling = true)]
+    private static extern uint MsiViewExecute(uint view, uint arguments);
+    [DllImport("msi.dll", ExactSpelling = true)]
+    private static extern uint MsiViewFetch(uint view, out uint record);
+    [DllImport("msi.dll", EntryPoint = "MsiRecordGetStringW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint MsiRecordGetString(uint record, uint field, System.Text.StringBuilder value, ref uint length);
+    [DllImport("msi.dll", ExactSpelling = true)]
+    private static extern uint MsiCloseHandle(uint handle);
+
     private static object ExecuteMaintenanceExe(WindowsIdentity executor, JsonElement args, string target, long expires)
     {
-        if (Text(args, "profile", 16) != "standalone-s") throw new InvalidDataException();
+        var profile = Text(args, "profile", 32);
+        var inno = profile == "inno-silent";
+        if (!inno && profile is not ("standalone-s" or "verified-standalone-s"))
+            throw new InvalidDataException();
+        if (inno != args.TryGetProperty("dependency_sha256", out _)) throw new InvalidDataException();
         var digest = Text(args, "sha256", 64);
-        if (digest.Length != 64 || !digest.All(char.IsAsciiHexDigit)) throw new InvalidDataException();
         var product = ReadRemovalPolicy(target, approvedTarget: target).SingleOrDefault(item =>
             item.Target == target && item.Kind == "exe" && item.ProductCode is null)
             ?? throw new NativeFailure("software_policy");
-        if (product.Arguments is not ["/S"] || product.Executable is not { } executable ||
+        if (product.Arguments is not [var registered] ||
+            (inno ? !registered.Equals("/SILENT", StringComparison.OrdinalIgnoreCase) : registered != "/S") ||
+            product.Executable is not { } executable ||
             !string.Equals(product.Sha256, digest, StringComparison.OrdinalIgnoreCase) ||
             !AllowedUninstallerPath(executable))
             throw new NativeFailure("installer_integrity");
@@ -708,12 +773,29 @@ static partial class NativeOperations
         if (execution.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
         using (var stream = FileContent(execution, FileAccess.Read))
         {
-            if (stream.Length > 256L * 1024 * 1024 ||
-                !CryptographicOperations.FixedTimeEquals(SHA256.HashData(stream), Convert.FromHexString(digest)))
+            if (!MatchesUninstallDigest(stream, digest, 256L * 1024 * 1024))
                 throw new NativeFailure("installer_integrity");
         }
+
+        if (profile != "standalone-s" && !TrustedUninstallerSignature(executable))
+            throw new NativeFailure("uninstaller_signature");
+        if (inno)
+        {
+            if (!System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(executable), @"\Aunins[0-9]{3}\.exe\z",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant))
+                throw new NativeFailure("uninstaller_dependencies");
+            var logPath = Path.ChangeExtension(executable, ".dat");
+            if (!TrustedInstallerCache(new FileInfo(logPath))) throw new NativeFailure("uninstaller_dependencies");
+            using var logHandle = OpenInstallerForOperator(logPath, 0x81, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+            using var log = logHandle.IsInvalid ? null : FileContent(logHandle, FileAccess.Read);
+            if (log is null || !MatchesUninstallDigest(log, Text(args, "dependency_sha256", 64), 4L * 1024 * 1024))
+                throw new NativeFailure("uninstaller_dependencies");
+            log.Position = 0;
+            if (!SafeInnoLog(log)) throw new NativeFailure("uninstaller_dependencies");
+        }
         EnsureJobCurrent(expires);
-        var code = StartOperatorUninstaller(executor, executable, ["/S"], execution);
+        var command = inno ? new[] { "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART" } : ["/S"];
+        var code = StartOperatorUninstaller(executor, executable, command, execution);
         return new
         {
             removed = code is 0 or 3010 or 1641 && Confirm(() => RemovalObserved(product)),
@@ -722,6 +804,146 @@ static partial class NativeOperations
             executor_sid = executor.User!.Value, executor_context = "maintenance",
         };
     }
+
+    private static bool MatchesUninstallDigest(Stream stream, string digest, long limit) =>
+        digest.Length == 64 && digest.All(char.IsAsciiHexDigit) && stream.Length <= limit &&
+        CryptographicOperations.FixedTimeEquals(SHA256.HashData(stream), Convert.FromHexString(digest));
+
+    // Format defined by TUninstallLogHeader and TUninstallLog.Load in Inno Setup.
+    // Code-bearing records and operations which load installed DLLs are excluded.
+    internal static bool SafeInnoLog(Stream log)
+    {
+        if (log.Length is < 460 or > 4 * 1024 * 1024) return false;
+        using var reader = new BinaryReader(log, System.Text.Encoding.ASCII, leaveOpen: true);
+        var header = reader.ReadBytes(448);
+        if (header.Length != 448) return false;
+        var id = System.Text.Encoding.ASCII.GetString(header, 0, 64).TrimEnd('\0');
+        if (id is not ("Inno Setup Uninstall Log (b)" or "Inno Setup Uninstall Log (b) 64-bit"))
+            return false;
+        var version = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(320));
+        var count = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(324));
+        var length = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(328));
+        if (version is < 1 or > 1055 || count is < 1 or > 50000 || length != log.Length ||
+            InnoCrc(header.AsSpan(0, 444)) != BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(444)))
+            return false;
+        using var records = new MemoryStream();
+        while (log.Position < length)
+        {
+            if (length - log.Position < 12) return false;
+            var size = reader.ReadUInt32();
+            var inverse = reader.ReadUInt32();
+            var crc = reader.ReadUInt32();
+            if (size is < 1 or > 4096 || inverse != ~size || size > length - log.Position)
+                return false;
+            var bytes = reader.ReadBytes((int)size);
+            if (bytes.Length != size || InnoCrc(bytes) != crc) return false;
+            records.Write(bytes);
+        }
+        records.Position = 0;
+        using var entries = new BinaryReader(records);
+        for (var index = 0; index < count; index++)
+        {
+            if (records.Length - records.Position < 10) return false;
+            var type = entries.ReadUInt16();
+            var flags = entries.ReadUInt32();
+            var size = entries.ReadUInt32();
+            if (type is not (0x10 or 0x11 or >= 0x81 and <= 0x89 or 0x8B or 0x8C) ||
+                type == 0x82 && (flags & (16u | 64u | 4096u | 16384u)) != 0 ||
+                size > records.Length - records.Position ||
+                !ValidInnoFields(entries.ReadBytes((int)size)))
+                return false;
+        }
+        return records.Position == records.Length;
+    }
+
+    private static bool ValidInnoFields(ReadOnlySpan<byte> fields)
+    {
+        while (!fields.IsEmpty)
+        {
+            var marker = fields[0];
+            fields = fields[1..];
+            if (marker == 0xff) return fields.IsEmpty;
+            var bytes = (int)marker;
+            if (marker == 0xfd)
+            {
+                if (fields.Length < 2) return false;
+                bytes = BinaryPrimitives.ReadUInt16LittleEndian(fields);
+                fields = fields[2..];
+            }
+            else if (marker == 0xfe)
+            {
+                if (fields.Length < 4) return false;
+                bytes = BinaryPrimitives.ReadInt32LittleEndian(fields);
+                fields = fields[4..];
+                if (bytes < 0)
+                {
+                    if (bytes == int.MinValue || (bytes & 1) != 0) return false;
+                    bytes = -bytes;
+                }
+            }
+            if (bytes > fields.Length) return false;
+            fields = fields[bytes..];
+        }
+        return false;
+    }
+
+    private static uint InnoCrc(ReadOnlySpan<byte> bytes)
+    {
+        var crc = uint.MaxValue;
+        foreach (var value in bytes)
+        {
+            crc ^= value;
+            for (var bit = 0; bit < 8; bit++)
+                crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xedb88320u : 0u);
+        }
+        return ~crc;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct UninstallerTrustFile
+    {
+        public uint Size;
+        [MarshalAs(UnmanagedType.LPWStr)] public string Path;
+        public IntPtr File, Subject;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct UninstallerTrustData
+    {
+        public uint Size;
+        public IntPtr Callback, Client;
+        public uint Ui, Revocation, Choice;
+        public IntPtr File;
+        public uint StateAction;
+        public IntPtr State, Url;
+        public uint Flags, UiContext;
+        public IntPtr SignatureSettings;
+    }
+
+    private static bool TrustedUninstallerSignature(string path)
+    {
+        var file = new UninstallerTrustFile { Size = (uint)Marshal.SizeOf<UninstallerTrustFile>(), Path = path };
+        var pointer = Marshal.AllocHGlobal(Marshal.SizeOf<UninstallerTrustFile>());
+        try
+        {
+            Marshal.StructureToPtr(file, pointer, false);
+            var data = new UninstallerTrustData
+            {
+                Size = (uint)Marshal.SizeOf<UninstallerTrustData>(), File = pointer,
+                Ui = 2, Revocation = 1, Choice = 1, Flags = 0x1000 | 0x80,
+            };
+            var action = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+            return WinVerifyTrust(new IntPtr(-1), ref action, ref data) == 0;
+        }
+        finally
+        {
+            Marshal.DestroyStructure<UninstallerTrustFile>(pointer);
+            Marshal.FreeHGlobal(pointer);
+        }
+    }
+
+    [DllImport("wintrust.dll", ExactSpelling = true)]
+    private static extern int WinVerifyTrust(IntPtr window, ref Guid action, ref UninstallerTrustData data);
 
     private static bool TrustedInstallerCache(FileSystemInfo path)
     {

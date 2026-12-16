@@ -104,6 +104,7 @@ const _actions = {
     'Установка и обновление ПО'
   ),
   'windows_software_remove': ('Uninstall software', 'Удаление программы'),
+  'windows_maintenance_policy': ('Maintenance policy', 'Политика обслуживания'),
   'windows_removal_recipe': ('Uninstall recipe', 'Рецепт удаления'),
   'windows_software_remove_maintenance': (
     'Uninstall via device maintenance',

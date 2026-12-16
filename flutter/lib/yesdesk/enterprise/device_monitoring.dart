@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../date_time.dart';
 import 'management_table.dart';
+import 'maintenance_policy_dialog.dart';
 import 'windows_admin.dart';
 import 'windows_software_history.dart';
 
@@ -318,8 +319,10 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       final scopes = (catalog['scopes'] as List).cast<Map>();
       final imageDigest = product['image_sha256'] as String?;
       var verifiedDigest = '';
+      var dependency = '';
+      var execution = '';
       int? selected;
-      final scope = await showDialog<List>(
+      final policy = await showDialog<Map<String, dynamic>>(
         context: context,
         builder: (context) => StatefulBuilder(
           builder: (context, update) => AlertDialog(
@@ -327,45 +330,87 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                 t('Approve uninstall recipe', 'Утвердить рецепт удаления')),
             content: SizedBox(
               width: 520,
-              child: Column(mainAxisSize: MainAxisSize.min, children: [
-                Text(
-                    "${product['name']} · ${product['version']} · ${product['publisher'] ?? '—'}"),
-                const SizedBox(height: 8),
-                SelectableText(fingerprint),
-                if (imageDigest != null) ...[
-                  SelectableText(
-                      "${product['image_path']}\nSHA-256: $imageDigest"),
-                  TextField(
-                    onChanged: (value) => update(
-                        () => verifiedDigest = value.trim().toLowerCase()),
-                    decoration: InputDecoration(
-                        labelText: t(
-                      'Independently verified SHA-256',
-                      'Независимо проверенный SHA-256',
-                    )),
-                  ),
-                ],
-                const SizedBox(height: 8),
-                Text(t(
-                    'Verify the exact uninstall recipe before approving it for the selected AD organizational unit.',
-                    'Перед утверждением проверьте точный рецепт удаления. Утверждение действует для выбранного подразделения AD.')),
-                DropdownButton<int>(
-                  isExpanded: true,
-                  value: selected,
-                  hint: Text(t('Organizational unit', 'Подразделение AD')),
-                  items: [
-                    for (var index = 0; index < scopes.length; index++)
-                      DropdownMenuItem(
-                        value: index,
-                        child: Text(
-                          "${(scopes[index]['ou_path'] as List).join(' / ')} · ${scopes[index]['device_count']}",
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
+              child: SingleChildScrollView(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Text(
+                      "${product['name']} · ${product['version']} · ${product['publisher'] ?? '—'}"),
+                  const SizedBox(height: 8),
+                  SelectableText(fingerprint),
+                  if (imageDigest != null) ...[
+                    SelectableText(
+                        "${product['image_path']}\nSHA-256: $imageDigest"),
+                    TextField(
+                      onChanged: (value) => update(
+                          () => verifiedDigest = value.trim().toLowerCase()),
+                      decoration: InputDecoration(
+                          labelText: t(
+                        'Independently verified SHA-256',
+                        'Независимо проверенный SHA-256',
+                      )),
+                    ),
                   ],
-                  onChanged: (value) => update(() => selected = value),
-                ),
-              ]),
+                  const SizedBox(height: 8),
+                  Text(t(
+                      'Review the recipe before approving it for the selected device or AD organizational unit.',
+                      'Перед утверждением проверьте рецепт для выбранного устройства или подразделения AD.')),
+                  DropdownButton<String>(
+                    isExpanded: true,
+                    value: execution,
+                    items: [
+                      DropdownMenuItem(
+                          value: '',
+                          child: Text(t('Existing execution policy',
+                              'Действующая политика исполнения'))),
+                      if (imageDigest != null) ...[
+                        const DropdownMenuItem(
+                            value: 'standalone-s',
+                            child: Text('Standalone /S')),
+                        const DropdownMenuItem(
+                            value: 'inno-silent',
+                            child: Text('Inno Setup /SILENT')),
+                      ] else
+                        DropdownMenuItem(
+                            value: 'machine-msi-cache',
+                            child: Text(t('Verified Windows Installer cache',
+                                'Проверенный кеш Windows Installer'))),
+                    ],
+                    onChanged: (value) => update(() => execution = value ?? ''),
+                  ),
+                  if (execution == 'inno-silent' ||
+                      execution == 'machine-msi-cache')
+                    TextField(
+                      onChanged: (value) =>
+                          update(() => dependency = value.trim().toLowerCase()),
+                      decoration: InputDecoration(
+                          labelText: execution == 'inno-silent'
+                              ? t('Verified uninstall log SHA-256 (.dat)',
+                                  'Проверенный SHA-256 журнала удаления (.dat)')
+                              : t('Verified local MSI cache SHA-256',
+                                  'Проверенный SHA-256 локального кеша MSI')),
+                    ),
+                  DropdownButton<int>(
+                    isExpanded: true,
+                    value: selected,
+                    hint: Text(t('Scope', 'Область применения')),
+                    items: [
+                      if (admin.deviceId != null)
+                        DropdownMenuItem(
+                            value: -1,
+                            child: Text(
+                                t('Current device', 'Текущее устройство'))),
+                      for (var index = 0; index < scopes.length; index++)
+                        DropdownMenuItem(
+                          value: index,
+                          child: Text(
+                            "${(scopes[index]['ou_path'] as List).join(' / ')} · ${scopes[index]['device_count']}",
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                    ],
+                    onChanged: (value) => update(() => selected = value),
+                  ),
+                ]),
+              ),
             ),
             actions: [
               TextButton(
@@ -373,19 +418,31 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                   child: Text(t('Cancel', 'Отмена'))),
               FilledButton(
                 onPressed: selected == null ||
-                        imageDigest != null && verifiedDigest != imageDigest
+                        imageDigest != null && verifiedDigest != imageDigest ||
+                        ((execution == 'inno-silent' ||
+                                execution == 'machine-msi-cache') &&
+                            !RegExp(r'^[a-f0-9]{64}$').hasMatch(dependency))
                     ? null
-                    : () =>
-                        Navigator.pop(context, scopes[selected!]['ou_path']),
+                    : () => Navigator.pop(context, <String, dynamic>{
+                          if (selected == -1)
+                            'device_id': admin.deviceId
+                          else
+                            'ou_path': scopes[selected!]['ou_path'],
+                          if (imageDigest != null)
+                            'verified_sha256': verifiedDigest,
+                          if (execution.isNotEmpty) 'execution': execution,
+                          if (execution == 'inno-silent' ||
+                              execution == 'machine-msi-cache')
+                            'dependency_sha256': dependency,
+                        }),
                 child: Text(t('Approve', 'Утвердить')),
               ),
             ],
           ),
         ),
       );
-      if (scope == null || !mounted) return;
-      await admin.approveRemovalRecipe(job, fingerprint, scope,
-          verifiedSha256: imageDigest == null ? null : verifiedDigest);
+      if (policy == null || !mounted) return;
+      await admin.approveRemovalRecipe(job, fingerprint, policy);
       if (!mounted) return;
       setState(() => _removalNotice =
           t('Uninstall recipe approved.', 'Рецепт удаления утверждён.'));
@@ -422,12 +479,15 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                           ListTile(
                             title: Text("${row['name']} · ${row['version']}"),
                             subtitle: Text(
-                                "${(row['ou_path'] as List).join(' / ')} · ${row['approved_by']}\n${row['fingerprint']}"),
-                            trailing: TextButton(
-                              onPressed: () =>
-                                  Navigator.pop(context, row['id']),
-                              child: Text(t('Revoke', 'Отозвать')),
-                            ),
+                                "${maintenanceScopeLabel(row)} · ${row['approved_by']} · ${maintenanceTime(row['created_at'])}\n"
+                                "${row['fingerprint']}${maintenanceRevocation(row, t)}"),
+                            trailing: row['revoked_at'] != null
+                                ? null
+                                : TextButton(
+                                    onPressed: () =>
+                                        Navigator.pop(context, row['id']),
+                                    child: Text(t('Revoke', 'Отозвать')),
+                                  ),
                           ),
                       ],
                     ),
@@ -458,8 +518,8 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           builder: (context) => AlertDialog(
             title: Text(
                 t('Revoke uninstall recipe?', 'Отозвать рецепт удаления?')),
-            content: Text(
-                "${recipe['name']} · ${(recipe['ou_path'] as List).join(' / ')}"),
+            content:
+                Text("${recipe['name']} · ${maintenanceScopeLabel(recipe)}"),
             actions: [
               TextButton(
                   onPressed: () => Navigator.pop(context, false),
@@ -747,11 +807,25 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       if (widget.canRemoveSoftware)
         Align(
           alignment: AlignmentDirectional.centerStart,
-          child: TextButton.icon(
-            onPressed: _removalBusy ? null : _manageRecipes,
-            icon: const Icon(Icons.rule),
-            label: Text(t('Uninstall recipes', 'Рецепты удаления')),
-          ),
+          child: Wrap(children: [
+            TextButton.icon(
+              onPressed: _removalBusy ? null : _manageRecipes,
+              icon: const Icon(Icons.rule),
+              label: Text(t('Uninstall recipes', 'Рецепты удаления')),
+            ),
+            if (widget.softwareAdmin case final WindowsAdmin admin)
+              TextButton.icon(
+                onPressed: () async {
+                  await showDialog<void>(
+                    context: context,
+                    builder: (_) =>
+                        MaintenancePolicyDialog(admin: admin, text: t),
+                  );
+                },
+                icon: const Icon(Icons.admin_panel_settings_outlined),
+                label: Text(t('Maintenance policies', 'Политики обслуживания')),
+              ),
+          ]),
         ),
       if (_removalBusy) const LinearProgressIndicator(),
       if (_removalNotice != null) Text(_removalNotice!),

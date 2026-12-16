@@ -2,10 +2,52 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/device_monitoring.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/corporate_session.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/windows_admin.dart';
+import 'package:flutter_hbb/yesdesk/enterprise/maintenance_policy_dialog.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   String russian(String _, String text) => text;
+
+  testWidgets('central service policy is submitted for the selected device',
+      (tester) async {
+    Map<String, dynamic>? submitted;
+    final admin = WindowsAdmin(
+      'directory-row',
+      (path, {query, String method = 'GET', body}) async {
+        if (method == 'POST') {
+          expect(path, '/v2/windows-maintenance-policies');
+          submitted = Map<String, dynamic>.from(body!);
+          return {'id': 'policy'};
+        }
+        return {'rows': [], 'scopes': [], 'has_next': false};
+      },
+      deviceId: 'target-device',
+      native: true,
+    );
+    await tester.pumpWidget(MaterialApp(
+      home:
+          Scaffold(body: MaintenancePolicyDialog(admin: admin, text: russian)),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Утвердить службу'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(DropdownButton<int>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Текущее устройство').last);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'ExampleService');
+    await tester.tap(find.text('Запуск'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Утвердить'));
+    await tester.pumpAndSettle();
+    expect(submitted, {
+      'kind': 'service',
+      'target': 'ExampleService',
+      'device_id': 'target-device',
+      'operations': ['service_start'],
+      'confirmed': true,
+    });
+  });
 
   testWidgets(
       'machine MSI gets a row action by ProductCode despite display differences',

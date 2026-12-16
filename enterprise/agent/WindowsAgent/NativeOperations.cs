@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Diagnostics.Eventing.Reader;
@@ -462,7 +463,7 @@ static partial class NativeOperations
     {
         using var executor = WindowsIdentity.GetCurrent();
         if (!executor.IsSystem) throw new NativeFailure("maintenance_authorization");
-        var args = Arguments(arguments, "pid", "started", "session", "image", "sha256");
+        var args = Arguments(arguments, "pid", "started", "session", "image", "sha256", "args_sha256");
         var pid = (uint)(Number(args, "pid", 5, int.MaxValue) ?? throw new InvalidDataException());
         var sessionId = (int)(Number(args, "session", 1, int.MaxValue) ?? throw new InvalidDataException());
         var expected = Text(args, "started", 20);
@@ -496,7 +497,10 @@ static partial class NativeOperations
         using var query = Query($"SELECT CommandLine FROM Win32_Process WHERE ProcessId={pid}");
         using var rows = query.Get();
         using var row = rows.Cast<ManagementObject>().SingleOrDefault();
-        if (!BareCommand(row?["CommandLine"] as string, path!)) throw new NativeFailure("restart_context");
+        var launch = RestartArguments(row?["CommandLine"] as string, path!);
+        if (launch is null || !MatchesRestartArguments(launch, args.TryGetProperty("args_sha256", out var fingerprint)
+                ? fingerprint.GetString() : null))
+            throw new NativeFailure("restart_arguments");
 
         const string title = "YES Desk";
         var message = $"ИТ-служба запрашивает перезапуск {Path.GetFileName(path)}. Сохраните изменения. Разрешить перезапуск?";
@@ -508,7 +512,23 @@ static partial class NativeOperations
         var current = ReadSession(sessionId);
         if (current is not { State: "active" } || current.LogonAt != employee.LogonAt || current.Sid != employee.Sid)
             throw new NativeFailure("restart_context");
-        return Restart(handle, session, path!, [], employee.Sid);
+        return Restart(handle, session, path!, launch, employee.Sid);
+    }
+
+    internal static bool MatchesRestartArguments(string[] arguments, string? approvedDigest)
+    {
+        if (approvedDigest is null) return arguments.Length == 0;
+        if (approvedDigest.Length != 64 || !approvedDigest.All(char.IsAsciiHexDigit)) return false;
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> size = stackalloc byte[sizeof(int)];
+        foreach (var argument in arguments)
+        {
+            var bytes = Encoding.UTF8.GetBytes(argument);
+            BinaryPrimitives.WriteInt32LittleEndian(size, bytes.Length);
+            sha.AppendData(size);
+            sha.AppendData(bytes);
+        }
+        return CryptographicOperations.FixedTimeEquals(sha.GetHashAndReset(), Convert.FromHexString(approvedDigest));
     }
 
     private static object Restart(SafeProcessHandle process, uint session, string path, string[] arguments,

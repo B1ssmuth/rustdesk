@@ -207,3 +207,39 @@ foreach (var invalid in new[]
     catch (InvalidDataException) { }
 }
 Console.WriteLine("AppX ownership, least file rights and maintenance ticket regressions passed.");
+
+static byte[] InnoLogFixture(ushort type, uint checksum)
+{
+    using var data = new MemoryStream();
+    using var writer = new BinaryWriter(data);
+    writer.Write(System.Text.Encoding.ASCII.GetBytes("Inno Setup Uninstall Log (b)"));
+    data.Position = 320;
+    writer.Write(1055);
+    writer.Write(1);
+    writer.Write(471);
+    data.Position = 444;
+    writer.Write(0x2b2b53a5u);
+    writer.Write(11u);
+    writer.Write(~11u);
+    writer.Write(checksum);
+    writer.Write(type);
+    writer.Write(0u);
+    writer.Write(1u);
+    writer.Write((byte)255);
+    return data.ToArray();
+}
+
+var reviewedLog = InnoLogFixture(0x81, 0xcd8a9d8eu);
+if (!NativeOperations.SafeInnoLog(new MemoryStream(reviewedLog)) ||
+    NativeOperations.SafeInnoLog(new MemoryStream(InnoLogFixture(0x80, 0x0c04424eu))) ||
+    NativeOperations.SafeInnoLog(new MemoryStream(InnoLogFixture(0x20, 0xfd79f806u))) ||
+    NativeOperations.SafeInnoLog(new MemoryStream(reviewedLog[..^1])))
+    throw new Exception("Inno uninstall log boundaries failed.");
+
+const string verifiedArguments = "29420f3d58894ffa450d06278757e132ac015f143e6ec484f891ad3d1016dc12";
+if (!NativeOperations.MatchesRestartArguments(["--view", "today"], verifiedArguments) ||
+    NativeOperations.MatchesRestartArguments(["--view", "tomorrow"], verifiedArguments) ||
+    NativeOperations.MatchesRestartArguments([""], null) ||
+    !NativeOperations.MatchesRestartArguments([], null))
+    throw new Exception("Managed restart accepted unexpected launch arguments.");
+Console.WriteLine("Inno uninstall records and managed restart argument fingerprints passed.");

@@ -859,6 +859,77 @@ class ManagedAccessTests(unittest.TestCase):
                         }).status_code, 200)
                         self.assertEqual(cli.get(route + f"/jobs/{managed_restart}", headers=auth).json()["result"],
                                          {"restarted": True, "pid": 43})
+                        agent = {**agent, "X-Yesdesk-Maintenance": "3"}
+                        self.assertIsNone(poll())
+                        policy_route = "/v2/windows-maintenance-policies"
+                        service = {"kind": "service", "target": "Example", "operations": ["service_stop"],
+                                   "device_id": device_id, "confirmed": True}
+                        member.return_value = {"workstations"}
+                        self.assertEqual(cli.post(policy_route, headers=auth, json=service).status_code, 403)
+                        member.return_value = {"workstations", "deployment"}
+                        service_policy = cli.post(policy_route, headers=auth, json=service)
+                        self.assertEqual(service_policy.status_code, 201, service_policy.text)
+                        job = enqueue("service_stop", maintenance=True, confirmed=True,
+                                      arguments={"service": "Example"})
+                        service_id = service_policy.json()["id"]
+                        self.assertEqual(cli.delete(f"{policy_route}/{service_id}", headers=auth).status_code, 200)
+                        self.assertIsNone(poll())
+                        self.assertEqual(cli.get(route + f"/jobs/{job}", headers=auth).json()["state"], "cancelled")
+                        rows = cli.get(policy_route, headers=auth).json()["rows"]
+                        self.assertTrue(any(row["id"] == service_id and row["revoked_by"] == row["approved_by"] and row["revoked_at"] for row in rows))
+
+                        restart_policy = cli.post(policy_route, headers=auth, json={
+                            "kind": "restart", "target": restart_image, "ou_path": ["Managed"], "confirmed": True,
+                            "sha256": published_digest, "args_sha256": "f" * 64,
+                        })
+                        self.assertEqual(restart_policy.status_code, 201, restart_policy.text)
+                        job = enqueue("process_restart", confirmed=True, maintenance=True, arguments=args)
+                        ticket = json.loads(base64.b64decode(poll()["payload"]))["arguments"]["maintenance_ticket"]
+                        self.assertEqual(json.loads(base64.b64decode(ticket["payload"]))["arguments"]["args_sha256"], "f" * 64)
+                        self.assertEqual(cli.post(agent_route + f"/jobs/{job}/result", headers=agent, json={
+                            "nonce": nonce, "outcome": "failed", "code": "restart_arguments",
+                        }).status_code, 200)
+
+                        inno = cli.post(approval_route, headers=auth, json={
+                            **approval, "ou_path": None, "device_id": device_id,
+                            "execution": "inno-silent", "dependency_sha256": "9" * 64,
+                        })
+                        self.assertEqual(inno.status_code, 201, inno.text)
+                        removal = enqueue("software_remove", confirmed=True, maintenance=True, arguments=removal_args)
+                        ticket = json.loads(base64.b64decode(poll()["payload"]))["arguments"]["maintenance_ticket"]
+                        self.assertEqual(json.loads(base64.b64decode(ticket["payload"]))["arguments"],
+                                         {"target": fingerprint, "kind": "exe", "profile": "inno-silent",
+                                          "sha256": published_digest, "dependency_sha256": "9" * 64})
+                        self.assertEqual(cli.post(agent_route + f"/jobs/{removal}/result", headers=agent, json={
+                            "nonce": nonce, "outcome": "failed", "code": "uninstaller_dependencies",
+                        }).status_code, 200)
+                        self.assertEqual(cli.delete(f"/v2/windows-removal-recipes/{inno.json()['id']}",
+                                                    headers=auth).status_code, 200)
+
+                        external = {"target": "2" * 64, "kind": "msi", "name": "External Fixture",
+                                    "version": "2.0", "publisher": "Fixture", "product_code": str(uuid4())}
+                        candidate = enqueue("software_candidates")
+                        self.assertIsNotNone(poll())
+                        self.assertEqual(cli.post(agent_route + f"/jobs/{candidate}/result", headers=agent, json={
+                            "nonce": nonce, "outcome": "completed", "data": {"rows": [external]},
+                        }).status_code, 200)
+                        external_args = {"candidate_job": candidate, "target": external["target"]}
+                        self.assertEqual(queue("software_remove", confirmed=True, maintenance=True,
+                                               arguments=external_args).status_code, 403)
+                        response = cli.post(approval_route, headers=auth, json={
+                            **external_args, "device_id": device_id, "confirmed": True,
+                            "execution": "machine-msi-cache", "dependency_sha256": "7" * 64,
+                        })
+                        self.assertEqual(response.status_code, 201, response.text)
+                        removal = enqueue("software_remove", confirmed=True, maintenance=True, arguments=external_args)
+                        ticket = json.loads(base64.b64decode(poll()["payload"]))["arguments"]["maintenance_ticket"]
+                        self.assertEqual(json.loads(base64.b64decode(ticket["payload"]))["arguments"],
+                                         {"target": external["target"], "kind": "msi", "profile": "machine-msi-cache",
+                                          "sha256": "7" * 64})
+                        self.assertEqual(cli.post(agent_route + f"/jobs/{removal}/result", headers=agent, json={
+                            "nonce": nonce, "outcome": "failed", "code": "installer_integrity",
+                        }).status_code, 200)
+
                     queued = enqueue("software_remove", confirmed=True, arguments=removal_args)
                     with psycopg.connect(database_url()) as db:
                         db.execute("UPDATE ad_workstations SET ou_path=ARRAY['Other'] WHERE account_enabled")
@@ -870,6 +941,15 @@ class ManagedAccessTests(unittest.TestCase):
                     self.assertEqual(cli.delete(f"/v2/windows-removal-recipes/{recipe_id}", headers=auth).status_code, 200)
                     self.assertIsNone(poll())
                     self.assertEqual(cli.get(route + f"/jobs/{queued}", headers=auth).json()["state"], "cancelled")
+                    approval_file.write_text(json.dumps({device_id: [fingerprint]}))
+                    blocked_by_revocation = enqueue("software_candidates")
+                    self.assertIsNotNone(poll())
+                    self.assertEqual(cli.post(agent_route + f"/jobs/{blocked_by_revocation}/result",
+                                              headers=agent, json=body).status_code, 200)
+                    self.assertEqual(cli.get(route + f"/jobs/{blocked_by_revocation}", headers=auth)
+                                     .json()["result"]["rows"], [])
+                    fingerprint = "8" * 64
+                    reviewed["approval_target"] = fingerprint
                     approval_file.write_text(json.dumps({device_id: [fingerprint]}))
                     approved = enqueue("software_candidates")
                     self.assertIsNotNone(poll())

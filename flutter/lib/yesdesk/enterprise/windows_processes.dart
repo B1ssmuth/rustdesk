@@ -213,6 +213,7 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
     final stop = row['stop_reason'] as String?;
     final restart = row['restart_reason'] as String?;
     final priority = row['priority_reason'] as String?;
+    final maintenance = row['maintenance_restart_reason'] as String?;
     return showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
@@ -230,7 +231,9 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
           if (priority != null)
             '${t('Change priority', 'Изменить приоритет')} · ${windowsAdminError(WindowsAdminFailure(priority), t)}',
           if (restart != null)
-            '${t('Restart application', 'Перезапустить приложение')} · ${windowsAdminError(WindowsAdminFailure(restart), t)}',
+            '${t('Restart as operator', 'Перезапуск от имени оператора')} · ${windowsAdminError(WindowsAdminFailure(restart), t)}',
+          if (maintenance != null)
+            '${t('Restart in user session', 'Перезапуск в сеансе пользователя')} · ${windowsAdminError(WindowsAdminFailure(maintenance), t)}',
         ].join('\n'))),
       ),
     );
