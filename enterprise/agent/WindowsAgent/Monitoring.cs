@@ -11,7 +11,8 @@ using System.Text.Json;
 internal static class Monitoring
 {
     internal static object Collect(Guid machineGuid, long ramBytes, string manufacturer,
-        object usageEvents, bool scanPrograms, JsonSerializerOptions json, bool nativeMetrics, bool programSizes, bool expandedPrograms)
+        object usageEvents, bool scanPrograms, JsonSerializerOptions json, bool nativeMetrics, bool programSizes,
+        bool expandedPrograms, Action<string> writeStatus)
     {
         var uptimeSeconds = Environment.TickCount64 / 1000;
         var os = Read(() => Wmi("SELECT FreePhysicalMemory,LastBootUpTime FROM Win32_OperatingSystem",
@@ -25,7 +26,7 @@ internal static class Monitoring
             "PercentProcessorTime").FirstOrDefault()?[0]);
         var programs = scanPrograms ? Read(() => InstalledPrograms(programSizes, expandedPrograms)) : null;
         var additionalPrograms = scanPrograms && expandedPrograms
-            ? Read(AdditionalPrograms) : null;
+            ? Read(() => AdditionalPrograms(writeStatus)) : null;
         return new
         {
             MachineGuid = machineGuid,
@@ -157,7 +158,7 @@ internal static class Monitoring
         }
     }
 
-    private static ProgramEntry[] AdditionalPrograms()
+    private static ProgramEntry[] AdditionalPrograms(Action<string> writeStatus)
     {
         var entries = new List<ProgramEntry>();
         foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
@@ -171,7 +172,7 @@ internal static class Monitoring
                         RegistryView.Registry32, account, entries, true, true);
             }
         }
-        entries.AddRange(ReadPackagedApplications(checkProvisioning: false));
+        entries.AddRange(ReadPackagedApplications(checkProvisioning: false, writeStatus));
         // Per-user registrations are often mirrored in both views. Keep separate owners and versions.
         return entries.DistinctBy(entry => (entry.UserSid, entry.PackageName, entry.ProductCode,
                 entry.Name.ToUpperInvariant(), entry.Version, entry.Publisher, entry.InstallerType, entry.RegistrationIdentity))
@@ -214,20 +215,43 @@ internal static class Monitoring
         }) ?? [];
     }
 
-    private static ProgramEntry[] ReadPackagedApplications(bool checkProvisioning)
+    internal const string AppxOwnerFunction = """
+        function Get-AppxOwnerSid($owner) {
+          if ($owner -is [string]) { return $owner }
+          if ($owner -is [System.Security.Principal.SecurityIdentifier]) { return $owner.Value }
+          if ($null -ne $owner) {
+            $sid = $owner.PSObject.Properties['Sid']
+            if ($null -ne $sid -and $sid.Value -is [string]) { return $sid.Value }
+          }
+          return $null
+        }
+        """;
+
+    private sealed class AppxPayloadException(string reason) : JsonException(reason)
     {
-        // A fixed inbox cmdlet returns identities only. No package content or
-        // uninstall command is evaluated, and the query is bounded by time and rows.
+        internal string Reason { get; } = reason;
+    }
+
+    private static ProgramEntry[] ReadPackagedApplications(bool checkProvisioning, Action<string>? writeStatus = null)
+    {
+        // The fixed inbox query returns identities only. Its diagnostics use
+        // fixed stage identifiers and numeric error codes, never cmdlet output.
         const string script = """
             $ErrorActionPreference = 'Stop'
             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-            Import-Module (Join-Path $PSHOME 'Modules/Appx/Appx.psd1')
-            if ($checkProvisioning) {
-              Import-Module (Join-Path $PSHOME 'Modules/Dism/Dism.psd1')
-              $provisioned = @(Dism\Get-AppxProvisionedPackage -Online | ForEach-Object DisplayName)
-            }
-            $packages = @(Appx\Get-AppxPackage -AllUsers -PackageTypeFilter Main |
-              ForEach-Object {
+            try {
+              $stage = 10
+              Import-Module (Join-Path $PSHOME 'Modules/Appx/Appx.psd1')
+              if ($checkProvisioning) {
+                $stage = 11
+                Import-Module (Join-Path $PSHOME 'Modules/Dism/Dism.psd1')
+                $stage = 12
+                $provisioned = @(Dism\Get-AppxProvisionedPackage -Online | ForEach-Object DisplayName)
+              }
+              $stage = 13
+              $installed = @(Appx\Get-AppxPackage -AllUsers -PackageTypeFilter Main)
+              $stage = 14
+              $packages = @($installed | ForEach-Object {
                 $package = $_
                 if ($package.IsFramework -or $package.IsResourcePackage -or $package.IsBundle) { return }
                 if ($checkProvisioning -and
@@ -237,56 +261,99 @@ internal static class Monitoring
                 }
                 foreach ($user in $package.PackageUserInformation) {
                   if ([string]$user.InstallState -eq 'Installed') {
-                    $owner = $user.UserSecurityId
-                    if ($owner -is [System.Security.Principal.SecurityIdentifier]) {
-                      $owner = $owner.Value
-                    }
                     [pscustomobject]@{
                       name = [string]$package.Name; version = [string]$package.Version
                       publisher = [string]$package.Publisher; architecture = [string]$package.Architecture
-                      sid = [string]$owner; package = [string]$package.PackageFullName
+                      sid = Get-AppxOwnerSid $user.UserSecurityId; package = [string]$package.PackageFullName
                     }
                   }
                 }
               } | Select-Object -First 2049)
-            ConvertTo-Json -InputObject $packages -Compress
+              $stage = 15
+              ConvertTo-Json -InputObject $packages -Compress
+            } catch {
+              [Console]::Error.WriteLine([int]$_.Exception.HResult)
+              exit $stage
+            }
             """;
-        var startInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,
-            "WindowsPowerShell", "v1.0", "powershell.exe"))
+        var stage = "launch";
+        try
         {
-            UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true, RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8,
-        };
-        foreach (var argument in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
-            Convert.ToBase64String(Encoding.Unicode.GetBytes(
-                (checkProvisioning ? "$checkProvisioning = $true\n" : "$checkProvisioning = $false\n") + script)) })
-            startInfo.ArgumentList.Add(argument);
-        using var child = Process.Start(startInfo);
-        if (child is null) throw new InvalidOperationException("AppX collector did not start.");
-        var output = child.StandardOutput.ReadToEndAsync();
-        var errors = child.StandardError.ReadToEndAsync();
-        if (!child.WaitForExit(8_000))
-        {
-            child.Kill();
-            throw new InvalidOperationException("AppX collection timed out.");
+            var startInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,
+                "WindowsPowerShell", "v1.0", "powershell.exe"))
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+            };
+            foreach (var argument in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+                Convert.ToBase64String(Encoding.Unicode.GetBytes(
+                    (checkProvisioning ? "$checkProvisioning = $true\n" : "$checkProvisioning = $false\n")
+                    + AppxOwnerFunction + "\n" + script)) })
+                startInfo.ArgumentList.Add(argument);
+            using var child = Process.Start(startInfo)
+                ?? throw new InvalidOperationException("AppX collector did not start.");
+            stage = "collect";
+            var output = child.StandardOutput.ReadToEndAsync();
+            var errors = child.StandardError.ReadToEndAsync();
+            if (!child.WaitForExit(8_000))
+            {
+                try { child.Kill(); }
+                catch (InvalidOperationException) when (child.HasExited) { }
+                throw new TimeoutException();
+            }
+            stage = "read_output";
+            Task.WhenAll(output, errors).WaitAsync(TimeSpan.FromSeconds(1)).GetAwaiter().GetResult();
+            if (child.ExitCode != 0)
+            {
+                stage = child.ExitCode switch
+                {
+                    10 => "import_appx",
+                    11 => "import_dism",
+                    12 => "query_provisioning",
+                    13 => "query_appx",
+                    14 => "project_registrations",
+                    15 => "serialize",
+                    _ => "process_exit",
+                };
+                var code = int.TryParse(errors.Result.Trim(), NumberStyles.AllowLeadingSign,
+                    CultureInfo.InvariantCulture, out var hresult) ? $" hresult=0x{hresult:X8}" : "";
+                writeStatus?.Invoke($"AppX inventory stage={stage} reason=collector_exit exit={child.ExitCode}{code}");
+                throw new InvalidOperationException("AppX collector failed.");
+            }
+            stage = "parse";
+            return ParsePackagedApplications(output.Result.TrimStart('\uFEFF'));
         }
-        if (child.ExitCode != 0 || !Task.WaitAll([output, errors], 1000))
-            throw new InvalidOperationException("AppX collection failed.");
-        return ParsePackagedApplications(output.GetAwaiter().GetResult().TrimStart('\uFEFF'));
+        catch (Exception error) when (error is JsonException or TimeoutException or IOException or
+                                      UnauthorizedAccessException or System.ComponentModel.Win32Exception ||
+                                      error is InvalidOperationException && stage is ("launch" or "collect" or "read_output"))
+        {
+            var reason = error switch
+            {
+                AppxPayloadException payload => payload.Reason,
+                JsonException => "invalid_json",
+                TimeoutException => "timeout",
+                System.ComponentModel.Win32Exception windows => $"win32_error win32={windows.NativeErrorCode}",
+                UnauthorizedAccessException => "access_denied",
+                IOException => "io_error",
+                _ => "process_unavailable",
+            };
+            writeStatus?.Invoke($"AppX inventory stage={stage} reason={reason}");
+            throw new InvalidOperationException("AppX collection failed.", error);
+        }
     }
 
     internal static ProgramEntry[] ParsePackagedApplications(string text)
     {
         using var document = JsonDocument.Parse(text);
         if (document.RootElement.ValueKind != JsonValueKind.Array || document.RootElement.GetArrayLength() > 2048)
-            throw new JsonException("Expected an AppX result array.");
+            throw new AppxPayloadException("invalid_result_shape_or_limit");
         var entries = new List<ProgramEntry>();
         var unknownOwner = false;
         foreach (var item in document.RootElement.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.Object)
-                throw new JsonException("Invalid AppX registration.");
+                throw new AppxPayloadException("invalid_registration");
             var name = Text(AppxString(item, "name"));
             var rawSid = AppxString(item, "sid");
             var sid = PackageOwnerSid(rawSid);
@@ -300,7 +367,7 @@ internal static class Monitoring
                     rawSid.StartsWith("S-1-12-1-", StringComparison.Ordinal);
                 continue;
             }
-            if (name is null || package is null) throw new JsonException("Incomplete AppX registration.");
+            if (name is null || package is null) throw new AppxPayloadException("incomplete_registration");
             entries.Add(new ProgramEntry(name, Text(AppxString(item, "version")),
                 Text(AppxString(item, "publisher")), null,
                 AppxString(item, "architecture") switch
@@ -311,7 +378,7 @@ internal static class Monitoring
                 },
                 null, null, "appx", sid, package));
         }
-        if (unknownOwner) throw new JsonException("AppX returned an invalid user registration.");
+        if (unknownOwner) throw new AppxPayloadException("invalid_owner_sid");
         return entries.DistinctBy(entry => (entry.UserSid, entry.PackageName)).ToArray();
     }
 

@@ -171,6 +171,70 @@ try
     throw new Exception("A malformed AppX user registration was accepted as an empty inventory.");
 }
 catch (JsonException) { }
+var powershell = Environment.GetEnvironmentVariable("YESDESK_TEST_POWERSHELL");
+if (powershell is null && OperatingSystem.IsWindows())
+    powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+if (powershell is not null)
+{
+    const string fixture = """
+        $ErrorActionPreference = 'Stop'
+        class AppxUserSecurityId {
+          [string] $Sid
+          [string] $Username
+        }
+        $local = [AppxUserSecurityId]::new()
+        $local.Sid = 'S-1-5-21-66-77-88-1004'
+        $local.Username = 'WORKSTATION\qqq'
+        $domain = [AppxUserSecurityId]::new()
+        $domain.Sid = 'S-1-5-21-12-34-56-1001'
+        $domain.Username = 'CORP\pilot'
+        if ([string]$local -eq $local.Sid) { throw 'Fixture must reproduce non-SID string conversion.' }
+        $invalid = [AppxUserSecurityId]::new()
+        $invalid.Sid = 'invalid'
+        $invalid.Username = $local.Sid
+        if ((Get-AppxOwnerSid $invalid) -ne 'invalid') { throw 'Username must not be used as a SID.' }
+        $owners = @($local, $domain, 'S-1-5-21-12-34-56-1001 [CORP\pilot]')
+        if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+          $identity = [System.Security.Principal.SecurityIdentifier]::new($domain.Sid)
+          if ((Get-AppxOwnerSid $identity) -ne $domain.Sid) { throw 'SecurityIdentifier.Value failed.' }
+          $owners += $identity
+        }
+        $rows = @($owners | ForEach-Object {
+          [pscustomobject]@{
+            sid = Get-AppxOwnerSid $_
+            name = 'Fixture'
+            package = 'Fixture_1.2.3.4_x64__8wekyb3d8bbwe'
+          }
+        })
+        ConvertTo-Json -InputObject $rows -Compress
+        """;
+
+    var start = new System.Diagnostics.ProcessStartInfo(powershell)
+    {
+        UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
+    };
+    foreach (var argument in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+        Convert.ToBase64String(Encoding.Unicode.GetBytes(Monitoring.AppxOwnerFunction + "\n" + fixture)) })
+        start.ArgumentList.Add(argument);
+    using var shell = System.Diagnostics.Process.Start(start)!;
+    var stdout = shell.StandardOutput.ReadToEndAsync();
+    var stderr = shell.StandardError.ReadToEndAsync();
+    if (!shell.WaitForExit(20_000))
+    {
+        shell.Kill();
+        throw new Exception("AppX owner object test timed out.");
+    }
+    if (shell.ExitCode != 0) throw new Exception(await stderr);
+    var owners = Monitoring.ParsePackagedApplications((await stdout).TrimStart('\uFEFF'));
+    if (!owners.Select(entry => entry.UserSid).Order().SequenceEqual(
+            new[] { "S-1-5-21-12-34-56-1001", "S-1-5-21-66-77-88-1004" }))
+        throw new Exception("AppX owner objects must retain distinct local and domain registrations.");
+    Console.WriteLine("PowerShell AppX Sid/Username owner object and string cases passed.");
+}
+else
+{
+    Console.WriteLine("AppX PowerShell fixture skipped (set YESDESK_TEST_POWERSHELL on non-Windows hosts).");
+}
 if (NativeOperations.ManagedSourceAccess("delete", false, true, false) != 0x10080 ||
     NativeOperations.ManagedSourceAccess("copy", false, false, false) != 0x81 ||
     NativeOperations.ManagedSourceAccess("move", false, true, false) != 0x10080 ||

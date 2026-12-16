@@ -270,7 +270,8 @@ sealed class AgentService : ServiceBase
             UsageEvent[] batch;
             lock (sessionLock) batch = usageEvents.ToArray();
             var scanPrograms = Environment.TickCount64 >= nextProgramScan;
-            var report = Monitoring.Collect(guid, ramBytes, manufacturer, batch, scanPrograms, Json, nativeMetrics, programSizes, expandedPrograms);
+            var report = Monitoring.Collect(guid, ramBytes, manufacturer, batch, scanPrograms, Json, nativeMetrics,
+                programSizes, expandedPrograms, WriteStatus);
             var payload = JsonSerializer.SerializeToNode(report, Json)!.AsObject();
             if (!nativeMetrics) payload.Remove("network_interfaces");
             if (!additionalStatus) payload.Remove("additional_programs_status");
