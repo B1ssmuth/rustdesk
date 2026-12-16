@@ -193,9 +193,11 @@ sealed class AgentService : ServiceBase
                         && nativeVersion == 1;
                     var programSizes = body.RootElement.TryGetProperty("software_program_sizes", out var sizes)
                         && sizes.ValueKind == JsonValueKind.True;
+                    var expandedPrograms = body.RootElement.TryGetProperty("software_expanded_inventory", out var expanded)
+                        && expanded.ValueKind == JsonValueKind.True;
                     nextMonitoring = Environment.TickCount64 + await ReportMonitoringAsync(
                         client, config, guid, token, long.Parse(machine[2]), machine[4], softwareIdentity,
-                        installerEvents, nativeMetrics, programSizes, stop.Token);
+                        installerEvents, nativeMetrics, programSizes, expandedPrograms, stop.Token);
                 }
                 if (verifiedIdentity is not null)
                     native = (Endpoint(config, $"{guid}/native-windows/"), guid, token);
@@ -257,7 +259,7 @@ sealed class AgentService : ServiceBase
 
     private async Task<int> ReportMonitoringAsync(HttpClient client, Config config, Guid guid,
         string token, long ramBytes, string manufacturer, bool softwareIdentity, bool installerEvents, bool nativeMetrics,
-        bool programSizes, CancellationToken cancel)
+        bool programSizes, bool expandedPrograms, CancellationToken cancel)
     {
         try
         {
@@ -266,9 +268,21 @@ sealed class AgentService : ServiceBase
             UsageEvent[] batch;
             lock (sessionLock) batch = usageEvents.ToArray();
             var scanPrograms = Environment.TickCount64 >= nextProgramScan;
-            var report = Monitoring.Collect(guid, ramBytes, manufacturer, batch, scanPrograms, Json, nativeMetrics, programSizes);
+            var report = Monitoring.Collect(guid, ramBytes, manufacturer, batch, scanPrograms, Json, nativeMetrics, programSizes, expandedPrograms);
             var payload = JsonSerializer.SerializeToNode(report, Json)!.AsObject();
             if (!nativeMetrics) payload.Remove("network_interfaces");
+            if (!expandedPrograms)
+            {
+                payload.Remove("additional_programs");
+                payload.Remove("additional_programs_truncated");
+                if (payload["programs"] is System.Text.Json.Nodes.JsonArray knownPrograms)
+                    foreach (var entry in knownPrograms)
+                    {
+                        entry?.AsObject().Remove("installer_type");
+                        entry?.AsObject().Remove("user_sid");
+                        entry?.AsObject().Remove("package_name");
+                    }
+            }
             if (!softwareIdentity)
             {
                 payload.Remove("software_identity_version");

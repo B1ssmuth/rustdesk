@@ -133,7 +133,9 @@ class WindowsAdmin {
             return {...Map<String, dynamic>.from(result), 'state': 'failed'};
           }
           final code = result is Map ? result['code'] : null;
-          throw WindowsAdminFailure(code is String ? code : 'operation_failed');
+          final windowsError = result is Map ? result['windows_error'] : null;
+          throw WindowsAdminFailure(code is String ? code : 'operation_failed',
+              windowsError: windowsError is int ? windowsError : null);
         case 'cancelled':
           throw const WindowsAdminFailure('job_revoked');
         case 'expired':
@@ -381,8 +383,9 @@ $script
 }
 
 class WindowsAdminFailure implements Exception {
-  const WindowsAdminFailure(this.code);
+  const WindowsAdminFailure(this.code, {this.windowsError});
   final String code;
+  final int? windowsError;
 }
 
 String? windowsAdminError(Object error, String Function(String, String) text) {
@@ -406,7 +409,7 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
     };
   }
   if (error is WindowsAdminFailure) {
-    return switch (error.code) {
+    final message = switch (error.code) {
       'cancelled' => null,
       'target_changed' => text('The target changed. Refresh the list.',
           'Объект изменился. Обновите список.'),
@@ -444,6 +447,9 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
       'job_unconfirmed' => text(
           'No execution result. Check the target before repeating.',
           'Результат не получен. Проверьте рабочую станцию перед повтором.'),
+      'service_disabled' => text(
+          'The service is disabled. Change its startup type before starting it.',
+          'Служба отключена. Перед запуском измените тип запуска.'),
       'service_state' => text('The service state changed. Refresh the list.',
           'Состояние службы изменилось. Обновите список.'),
       'service_dependents' => text(
@@ -485,6 +491,8 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
           'Проверенная копия сохранена. Часть исходных записей удалить не удалось.'),
       'file_conflict' => text('An item with that name already exists.',
           'Запись с таким именем уже существует.'),
+      'file_in_use' => text('Another process is using this file.',
+          'Файл занят другим процессом.'),
       'file_not_empty' =>
         text('The directory is not empty.', 'Папка не пуста.'),
       'file_unsupported' => text(
@@ -497,8 +505,8 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
       'file_too_large' => text('The file exceeds the configured size limit.',
           'Размер файла превышает установленный предел.'),
       'file_scope' => text(
-          'This directory is outside the managed file area or its ACL is unsafe.',
-          'Папка находится вне управляемой области или имеет небезопасные права доступа.'),
+          'YES Desk protects this object or cannot verify its path safely.',
+          'Объект защищён политикой YES Desk или его путь нельзя безопасно проверить.'),
       'windows_permission' => text('Windows denied the operation.',
           'Windows запретила операцию. Проверьте права на целевой машине.'),
       'restart_unsupported' => text(
@@ -523,6 +531,10 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
       _ => text('Windows did not complete the operation.',
           'Windows не подтвердила выполнение операции.'),
     };
+    final windowsError = error.windowsError;
+    return message == null || windowsError == null
+        ? message
+        : '$message (Win32 $windowsError)';
   }
   if (error is StateError &&
       ['Corporate sign-in required', 'Corporate session ended']

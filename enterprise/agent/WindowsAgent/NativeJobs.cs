@@ -23,7 +23,9 @@ static class NativeJobs
 
     private sealed record SignedJob(string Payload, string Mac);
     private sealed record Reply(SignedJob? Job);
-    private sealed record Result(string Nonce, string Outcome, string? Code, object? Data);
+    private sealed record Result(string Nonce, string Outcome, string? Code, object? Data,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        int? WindowsError = null);
 
     internal static Job Verify(string payload, string mac, string token, Guid device, string nonce, long now)
     {
@@ -80,7 +82,17 @@ static class NativeJobs
     {
         // IDs and operation fields from unverified envelopes must never enter the log.
         var operation = job is not null && NativeOperations.IsKnownOperation(job.Operation) ? job.Operation : "-";
-        log($"Native job id={job?.Id.ToString() ?? "-"} operation={operation} stage={stage} type={error?.GetType().Name ?? "-"} code={code}");
+        log($"Native job id={job?.Id.ToString() ?? "-"} operation={operation} stage={stage} type={error?.GetType().Name ?? "-"} code={code} windows={NativeError(error)?.ToString() ?? "-"}");
+    }
+
+    private static int? NativeError(Exception? error)
+    {
+        for (var cause = error; cause is not null; cause = cause.InnerException)
+        {
+            if (cause is NativeFailure { WindowsError: { } known }) return known;
+            if (cause is System.ComponentModel.Win32Exception win32) return win32.NativeErrorCode;
+        }
+        return null;
     }
 
     private static async Task<object> InstallAsync(HttpClient client, Uri root, Guid device, string token,
@@ -218,17 +230,25 @@ static class NativeJobs
         catch (NativeFailure failure)
         {
             Diagnostic(log, job, "execute", failure, failure.Code);
-            result = new(nonce, "failed", failure.Code, null);
+            result = new(nonce, "failed", failure.Code, null, failure.WindowsError);
         }
         catch (UnauthorizedAccessException error)
         {
             Diagnostic(log, job, "execute", error, "windows_permission");
-            result = new(nonce, "failed", "windows_permission", null);
+            result = new(nonce, "failed", "windows_permission", null, 5);
         }
-        catch (System.ComponentModel.Win32Exception error) when (error.NativeErrorCode == 5)
+        catch (Exception error) when (NativeError(error) is > 0 and <= int.MaxValue)
         {
-            Diagnostic(log, job, "execute", error, "windows_permission");
-            result = new(nonce, "failed", "windows_permission", null);
+            var windowsError = NativeError(error);
+            var code = windowsError switch
+            {
+                5 or 1314 => "windows_permission",
+                1058 => "service_disabled",
+                1060 or 1072 => "not_found",
+                _ => "operation_failed",
+            };
+            Diagnostic(log, job, "execute", error, code);
+            result = new(nonce, "failed", code, null, windowsError);
         }
         catch (OperationCanceledException error) when (!stop.IsCancellationRequested &&
             job.Operation is "file_list" or "file_change" or "file_transfer")

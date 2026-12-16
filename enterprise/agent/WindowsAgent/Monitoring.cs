@@ -1,14 +1,17 @@
 using Microsoft.Win32;
+using System.Diagnostics;
 using System.Globalization;
+using System.Text;
 using System.Management;
 using System.Net.NetworkInformation;
 using System.Security;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 internal static class Monitoring
 {
     internal static object Collect(Guid machineGuid, long ramBytes, string manufacturer,
-        object usageEvents, bool scanPrograms, JsonSerializerOptions json, bool nativeMetrics, bool programSizes)
+        object usageEvents, bool scanPrograms, JsonSerializerOptions json, bool nativeMetrics, bool programSizes, bool expandedPrograms)
     {
         var uptimeSeconds = Environment.TickCount64 / 1000;
         var os = Read(() => Wmi("SELECT FreePhysicalMemory,LastBootUpTime FROM Win32_OperatingSystem",
@@ -20,7 +23,9 @@ internal static class Monitoring
             ?? DateTimeOffset.UtcNow.AddSeconds(-uptimeSeconds);
         var cpu = Read(() => Wmi("SELECT PercentProcessorTime FROM Win32_PerfFormattedData_PerfOS_Processor WHERE Name='_Total'",
             "PercentProcessorTime").FirstOrDefault()?[0]);
-        var programs = scanPrograms ? Read(() => InstalledPrograms(programSizes)) : null;
+        var programs = scanPrograms ? Read(() => InstalledPrograms(programSizes, expandedPrograms)) : null;
+        var additionalPrograms = scanPrograms && expandedPrograms
+            ? Read(AdditionalPrograms) : null;
         return new
         {
             MachineGuid = machineGuid,
@@ -64,14 +69,18 @@ internal static class Monitoring
             SoftwareIdentityVersion = programs is not null ? (int?)1 : null,
             Programs = BoundedPrograms(programs, json, out var truncated),
             ProgramsTruncated = truncated,
+            AdditionalPrograms = BoundedPrograms(additionalPrograms, json, out var additionalTruncated),
+            AdditionalProgramsTruncated = additionalTruncated,
             UsageEvents = usageEvents,
         };
     }
 
-    private sealed record ProgramEntry(string Name, string? Version, string? Publisher,
-        string? InstalledOn, string RegistryView, Guid? ProductCode,
+    internal sealed record ProgramEntry(string Name, string? Version, string? Publisher,
+        string? InstalledOn, string? RegistryView, Guid? ProductCode,
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-        long? EstimatedBytes);
+        long? EstimatedBytes,
+        string? InstallerType = null, string? UserSid = null, string? PackageName = null,
+        [property: System.Text.Json.Serialization.JsonIgnore] string? RegistrationIdentity = null);
 
     private static ProgramEntry[]? BoundedPrograms(ProgramEntry[]? programs, JsonSerializerOptions json,
         out bool truncated)
@@ -93,40 +102,176 @@ internal static class Monitoring
         return result.ToArray();
     }
 
-    private static ProgramEntry[] InstalledPrograms(bool programSizes)
+    private const string UninstallTree = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+
+    private static ProgramEntry[] InstalledPrograms(bool programSizes, bool expandedPrograms)
     {
-        const string uninstall = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
         var entries = new List<ProgramEntry>();
         foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
         {
             using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
-            using var root = machine.OpenSubKey(uninstall);
-            if (root is null) continue;
-            foreach (var key in root.GetSubKeyNames())
+            ReadProgramKey(machine, UninstallTree, view, null, entries, programSizes, expandedPrograms);
+        }
+        // Keep the existing machine-inventory identity rules for deployment confirmation.
+        return entries.DistinctBy(entry => (entry.ProductCode, entry.RegistrationIdentity,
+                entry.Name.ToUpperInvariant(), entry.Version, entry.Publisher))
+            .OrderBy(entry => entry.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    private static void ReadProgramKey(RegistryKey hive, string path, RegistryView view, string? sid,
+        List<ProgramEntry> entries, bool programSizes, bool expandedPrograms)
+    {
+        using var root = Read(() => hive.OpenSubKey(path));
+        if (root is null) return;
+        foreach (var key in Read(root.GetSubKeyNames) ?? [])
+        {
+            var entry = Read(() =>
             {
-                var entry = Read(() =>
-                {
-                    using var program = root.OpenSubKey(key);
-                    if (program is null || program.GetValue("SystemComponent") is 1) return null;
-                    var name = Text(program.GetValue("DisplayName") as string);
-                    if (name is null) return null;
-                    var date = program.GetValue("InstallDate") as string;
-                    return new ProgramEntry(name, Text(program.GetValue("DisplayVersion") as string),
-                        Text(program.GetValue("Publisher") as string),
-                        DateOnly.TryParseExact(date, "yyyyMMdd", CultureInfo.InvariantCulture,
-                            DateTimeStyles.None, out var installed)
-                            ? installed.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : null,
-                        view == RegistryView.Registry64 ? "64" : "32",
-                        Guid.TryParse(key, out var productCode) && productCode != Guid.Empty &&
-                        (program.GetValue("WindowsInstaller") is 1 || NativeOperations.IsInstalledMachineMsi(productCode))
-                            ? productCode : null,
-                        programSizes && program.GetValue("EstimatedSize") is int kib && kib >= 0
-                            ? kib * 1024L : null);
-                });
-                if (entry is not null) entries.Add(entry);
+                using var program = root.OpenSubKey(key);
+                if (program is null || program.GetValue("SystemComponent") is 1) return null;
+                var name = Text(program.GetValue("DisplayName") as string);
+                if (name is null) return null;
+                var date = program.GetValue("InstallDate") as string;
+                var msi = Guid.TryParse(key, out var productCode) && productCode != Guid.Empty &&
+                    (program.GetValue("WindowsInstaller") is 1 ||
+                     sid is null && NativeOperations.IsInstalledMachineMsi(productCode));
+                var command = program.GetValue("QuietUninstallString", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string
+                    ?? program.GetValue("UninstallString", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+                var registration = msi ? null : key.ToUpperInvariant() + ":" +
+                    (command is null ? view.ToString() : Convert.ToHexString(SHA256.HashData(Encoding.Unicode.GetBytes(command))));
+                return new ProgramEntry(name, Text(program.GetValue("DisplayVersion") as string),
+                    Text(program.GetValue("Publisher") as string),
+                    DateOnly.TryParseExact(date, "yyyyMMdd", CultureInfo.InvariantCulture,
+                        DateTimeStyles.None, out var installed)
+                        ? installed.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : null,
+                    view == RegistryView.Registry64 ? "64" : "32",
+                    msi ? productCode : null,
+                    programSizes && program.GetValue("EstimatedSize") is int kib && kib >= 0
+                        ? kib * 1024L : null,
+                    expandedPrograms ? msi ? "msi" : command is not null ? "exe" : null : null, sid,
+                    RegistrationIdentity: registration);
+            });
+            if (entry is not null) entries.Add(entry);
+        }
+    }
+
+    private static ProgramEntry[] AdditionalPrograms()
+    {
+        var entries = new List<ProgramEntry>();
+        foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+        {
+            using var users = RegistryKey.OpenBaseKey(RegistryHive.Users, view);
+            foreach (var account in (Read(users.GetSubKeyNames) ?? []).Where(ValidProfileSid))
+            {
+                ReadProgramKey(users, account + @"\" + UninstallTree, view, account, entries, true, true);
+                if (view == RegistryView.Registry64)
+                    ReadProgramKey(users, account + @"\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+                        RegistryView.Registry32, account, entries, true, true);
             }
         }
-        return entries.Distinct().OrderBy(entry => entry.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+        entries.AddRange(Read(() => ReadPackagedApplications(checkProvisioning: false)) ?? []);
+        // Per-user registrations are often mirrored in both views. Keep separate owners and versions.
+        return entries.DistinctBy(entry => (entry.UserSid, entry.PackageName, entry.ProductCode,
+                entry.Name.ToUpperInvariant(), entry.Version, entry.Publisher, entry.InstallerType, entry.RegistrationIdentity))
+            .OrderBy(entry => entry.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    private static bool ValidProfileSid(string? value)
+    {
+        if (value is not { Length: > 0 and <= 184 } ||
+            !(value.StartsWith("S-1-5-21-", StringComparison.Ordinal) ||
+              value.StartsWith("S-1-12-1-", StringComparison.Ordinal))) return false;
+        return value[2..].All(ch => char.IsAsciiDigit(ch) || ch == '-') &&
+            !value.Contains("--", StringComparison.Ordinal) && char.IsAsciiDigit(value[^1]);
+    }
+
+    internal static ProgramEntry[] RemovableStorePackages()
+    {
+        // Device-wide MDM assignment cannot safely be inferred from user package state.
+        return Read(() =>
+        {
+            using var mdm = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Provisioning\OMADM\Accounts");
+            return mdm is not null && mdm.SubKeyCount != 0
+                ? [] : ReadPackagedApplications(checkProvisioning: true);
+        }) ?? [];
+    }
+
+    private static ProgramEntry[] ReadPackagedApplications(bool checkProvisioning)
+    {
+        // A fixed inbox cmdlet returns identities only. No package content or
+        // uninstall command is evaluated, and the query is bounded by time and rows.
+        const string script = """
+            $ErrorActionPreference = 'Stop'
+            [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+            Import-Module (Join-Path $PSHOME 'Modules/Appx/Appx.psd1')
+            if ($checkProvisioning) {
+              Import-Module (Join-Path $PSHOME 'Modules/Dism/Dism.psd1')
+              $provisioned = @(Dism\Get-AppxProvisionedPackage -Online | ForEach-Object DisplayName)
+            }
+            $packages = @(Appx\Get-AppxPackage -AllUsers -PackageTypeFilter Main |
+              ForEach-Object {
+                $package = $_
+                if ($checkProvisioning -and
+                    ($package.NonRemovable -ne $false -or [string]$package.SignatureKind -ne 'Store' -or
+                     $package.IsFramework -or $package.IsResourcePackage -or $package.Name -in $provisioned)) {
+                  return
+                }
+                foreach ($user in $package.PackageUserInformation) {
+                  if ([string]$user.InstallState -eq 'Installed') {
+                    [pscustomobject]@{
+                      name = [string]$package.Name; version = [string]$package.Version
+                      publisher = [string]$package.Publisher; architecture = [string]$package.Architecture
+                      sid = [string]$user.UserSecurityId; package = [string]$package.PackageFullName
+                    }
+                  }
+                }
+              } | Select-Object -First 2048)
+            ConvertTo-Json -InputObject $packages -Compress
+            """;
+        var startInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,
+            "WindowsPowerShell", "v1.0", "powershell.exe"))
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+        };
+        foreach (var argument in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+            Convert.ToBase64String(Encoding.Unicode.GetBytes(
+                (checkProvisioning ? "$checkProvisioning = $true\n" : "$checkProvisioning = $false\n") + script)) })
+            startInfo.ArgumentList.Add(argument);
+        using var child = Process.Start(startInfo);
+        if (child is null) return [];
+        var output = child.StandardOutput.ReadToEndAsync();
+        var errors = child.StandardError.ReadToEndAsync();
+        if (!child.WaitForExit(8_000))
+        {
+            child.Kill();
+            return [];
+        }
+        if (child.ExitCode != 0 || !Task.WaitAll([output, errors], 1000)) return [];
+        var text = output.GetAwaiter().GetResult().TrimStart('\uFEFF');
+        if (text.Length == 0) return [];
+        using var document = JsonDocument.Parse(text);
+        var packages = document.RootElement.ValueKind == JsonValueKind.Array
+            ? document.RootElement.EnumerateArray().ToArray() : [document.RootElement];
+        var entries = new List<ProgramEntry>();
+        foreach (var item in packages)
+        {
+            var name = Text(item.GetProperty("name").GetString());
+            var sid = item.GetProperty("sid").GetString();
+            var package = Text(item.GetProperty("package").GetString());
+            if (name is null || !ValidProfileSid(sid) || package is null) continue;
+            entries.Add(new ProgramEntry(name, Text(item.GetProperty("version").GetString()),
+                Text(item.GetProperty("publisher").GetString()), null,
+                item.GetProperty("architecture").GetString() switch
+                {
+                    "X86" or "Arm" => "32",
+                    "X64" or "Arm64" => "64",
+                    _ => null,
+                },
+                null, null, "appx", sid, package));
+        }
+        return entries.ToArray();
     }
 
     private static IEnumerable<string[]> Wmi(string query, params string[] fields)
@@ -149,6 +294,7 @@ internal static class Monitoring
         try { return read(); }
         catch (Exception error) when (error is ManagementException or IOException or
             UnauthorizedAccessException or SecurityException or ArgumentException or
+            JsonException or System.ComponentModel.Win32Exception or InvalidOperationException or
             System.Runtime.InteropServices.COMException or NetworkInformationException)
         {
             return default;

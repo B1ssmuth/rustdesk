@@ -1,12 +1,11 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:xterm/xterm.dart';
 
 import '../../models/model.dart';
 import '../../models/terminal_model.dart';
 import '../enterprise/windows_admin.dart';
+import 'corporate_terminal_view.dart';
 
 class CorporateTerminal extends StatefulWidget {
   const CorporateTerminal({
@@ -137,6 +136,7 @@ class _CorporateTerminalState extends State<CorporateTerminal> {
                       _TerminalPane(
                         key: ValueKey(_tabs[index].model.terminalId),
                         model: _tabs[index].model,
+                        translate: t,
                         active: index == _selected,
                       ),
                   ],
@@ -150,83 +150,36 @@ class _CorporateTerminalState extends State<CorporateTerminal> {
   }
 }
 
-class _TerminalPane extends StatefulWidget {
-  const _TerminalPane({super.key, required this.model, required this.active});
+class _TerminalPane extends StatelessWidget {
+  const _TerminalPane({
+    super.key,
+    required this.model,
+    required this.active,
+    required this.translate,
+  });
 
   final TerminalModel model;
   final bool active;
+  final String Function(String) translate;
 
   @override
-  State<_TerminalPane> createState() => _TerminalPaneState();
-}
-
-class _TerminalPaneState extends State<_TerminalPane> {
-  final _focus = FocusNode();
-
-  @override
-  void didUpdateWidget(covariant _TerminalPane oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.active && !oldWidget.active) _focus.requestFocus();
-  }
-
-  @override
-  void dispose() {
-    _focus.dispose();
-    super.dispose();
-  }
-
-  void _copy() {
-    final model = widget.model;
-    if (model.terminalController.selection case final selection?) {
-      unawaited(Clipboard.setData(
-        ClipboardData(text: model.terminal.buffer.getText(selection)),
-      ));
-    }
-  }
-
-  Future<void> _paste() async {
-    if (!widget.model.terminalOpened) return;
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    if (mounted && widget.active && data?.text != null) {
-      widget.model.terminal.paste(data!.text!);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final model = widget.model;
-    return AnimatedBuilder(
-      animation: model,
-      builder: (_, __) => Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (model.terminalStatus case final String status)
-            Padding(padding: const EdgeInsets.all(8), child: Text(status)),
-          Expanded(
-            child: CallbackShortcuts(
-              bindings: {
-                const SingleActivator(LogicalKeyboardKey.keyC,
-                    control: true, shift: true): _copy,
-                const SingleActivator(LogicalKeyboardKey.keyV,
-                    control: true, shift: true): _paste,
-              },
-              child: TerminalView(
-                model.terminal,
+  Widget build(BuildContext context) => AnimatedBuilder(
+        animation: model,
+        builder: (_, __) => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (model.terminalStatus case final String status)
+              Padding(padding: const EdgeInsets.all(8), child: Text(status)),
+            Expanded(
+              child: CorporateTerminalView(
+                terminal: model.terminal,
                 controller: model.terminalController,
-                focusNode: _focus,
-                autofocus: widget.active,
-                onSecondaryTapDown: (_, __) {
-                  if (model.terminalController.selection != null) {
-                    _copy();
-                  } else {
-                    unawaited(_paste());
-                  }
-                },
+                ready: model.terminalOpened,
+                active: active,
+                translate: translate,
               ),
             ),
-          ),
-        ],
-      ),
-    );
-  }
+          ],
+        ),
+      );
 }

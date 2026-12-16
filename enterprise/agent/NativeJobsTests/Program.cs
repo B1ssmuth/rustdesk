@@ -105,11 +105,19 @@ if (!NativeOperations.IsQuietUninstallArgument("/VERYSILENT") ||
     NativeOperations.QuoteInstallerArgument("a b") != "\"a b\"")
     throw new Exception("Registered uninstall argument handling failed.");
 Console.WriteLine("VLC recipe identity checks passed.");
+if (NativeOperations.ServiceRegistryPath("Example") != @"SYSTEM\CurrentControlSet\Services\Example")
+    throw new Exception("Service operations must address the exact component in the SCM registry tree.");
+if (!NativeOperations.ValidAppxFullName("Example.App_1.2.3.4_x64__8wekyb3d8bbwe") ||
+    NativeOperations.ValidAppxFullName("Example.App_1.2.3.4_x64__8wekyb3d8bbwe'") ||
+    NativeOperations.ValidAppxFullName(@"Example\App_1.2.3.4_x64__8wekyb3d8bbwe"))
+    throw new Exception("The packaged application identity must be canonical.");
+Console.WriteLine("SCM target and packaged application identity checks passed.");
 foreach (var protectedName in new[] { "Windows", "AppData", ".SSH", ".env.production", "private.PFX", "NTUSER.DAT.LOG1" })
     if (!NativeOperations.ProtectedManagedFileComponent(protectedName))
         throw new Exception("Protected entry accepted by the file policy.");
-if (NativeOperations.ProtectedManagedFileComponent(".project-notes.txt"))
-    throw new Exception("An ordinary hidden file was blocked.");
+foreach (var ordinary in new[] { ".project-notes.txt", "Program Files", "Program Files (x86)", "ProgramData" })
+    if (NativeOperations.ProtectedManagedFileComponent(ordinary))
+        throw new Exception("An ordinary file or traversable container was blocked.");
 try
 {
     await NativeOperations.ExecuteOperatorFile(new Uri("https://unused.invalid/"), token,

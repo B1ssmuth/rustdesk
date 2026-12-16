@@ -19,21 +19,28 @@ class WorkstationFiles extends StatefulWidget {
     required this.text,
     required this.active,
     this.session,
+    this.workstationName,
   });
 
   final WindowsAdmin admin;
   final String Function(String, String) text;
   final bool active;
   final CorporateSession? session;
+  final String? workstationName;
 
   @override
   State<WorkstationFiles> createState() => _WorkstationFilesState();
 }
 
 typedef _Folder = ({String drive, List<String> path});
+typedef _LocalSource = ({String path, bool directory});
+typedef _RemoteSource = ({String name, bool directory});
 
 class _WorkstationFilesState extends State<WorkstationFiles> {
   bool _split = false;
+  bool _bothRemote = false;
+  final _remote = GlobalKey<_FilePaneState>();
+  final _local = GlobalKey<_LocalFilePaneState>();
   final _folders = <int, ValueNotifier<_Folder?>>{
     0: ValueNotifier(null),
     1: ValueNotifier(null),
@@ -48,44 +55,220 @@ class _WorkstationFilesState extends State<WorkstationFiles> {
   }
 
   Widget _pane(int side) => _FilePane(
-        key: ValueKey(side),
+        key: side == 0 ? _remote : const ValueKey(1),
         admin: widget.admin,
         text: widget.text,
         active: widget.active,
         folder: _folders[side]!,
         session: widget.session,
-        destination: _split ? _folders[1 - side] : null,
+        destination: _split && _bothRemote ? _folders[1 - side] : null,
+        localPeer: _split && !_bothRemote && widget.session != null,
+        workstationName: widget.workstationName,
       );
 
   @override
   Widget build(BuildContext context) {
     final t = widget.text;
     return Column(children: [
-      Align(
-        alignment: AlignmentDirectional.centerEnd,
-        child: TextButton.icon(
-          onPressed: !widget.active
-              ? null
-              : () => setState(() {
-                    _split = !_split;
-                    if (!_split) _folders[1]!.value = null;
-                  }),
-          icon: const Icon(Icons.view_column_outlined),
-          label: Text(_split
-              ? t('One pane', 'Одна панель')
-              : t('Two panes', 'Две панели')),
-        ),
+      Wrap(
+        alignment: WrapAlignment.end,
+        spacing: 8,
+        children: [
+          if (_split)
+            TextButton(
+              onPressed: !widget.active
+                  ? null
+                  : () => setState(() {
+                        _bothRemote = !_bothRemote;
+                        _folders[1]!.value = null;
+                      }),
+              child: Text(_bothRemote
+                  ? t('Show operator computer', 'Показать компьютер оператора')
+                  : t('Show second remote pane',
+                      'Показать вторую удалённую панель')),
+            ),
+          TextButton.icon(
+            onPressed: !widget.active
+                ? null
+                : () => setState(() {
+                      _split = !_split;
+                      if (!_split) _folders[1]!.value = null;
+                    }),
+            icon: const Icon(Icons.view_column_outlined),
+            label: Text(_split
+                ? t('One pane', 'Одна панель')
+                : t('Two panes', 'Две панели')),
+          ),
+        ],
       ),
       Expanded(
         child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          if (_split && !_bothRemote) ...[
+            Expanded(
+              child: _LocalFilePane(
+                key: _local,
+                text: t,
+                active: widget.active,
+                onDownload: (entry, folder) async {
+                  await _remote.currentState?._downloadToLocal(entry, folder);
+                  await _local.currentState?._refresh();
+                },
+                onUpload: (entry) async =>
+                    await _remote.currentState?._upload([entry.path]),
+              ),
+            ),
+            const VerticalDivider(width: 1),
+          ],
           Expanded(child: _pane(0)),
-          if (_split) ...[
+          if (_split && _bothRemote) ...[
             const VerticalDivider(width: 1),
             Expanded(child: _pane(1)),
           ],
         ]),
       ),
     ]);
+  }
+}
+
+class _LocalFilePane extends StatefulWidget {
+  const _LocalFilePane({
+    super.key,
+    required this.text,
+    required this.active,
+    required this.onDownload,
+    required this.onUpload,
+  });
+
+  final String Function(String, String) text;
+  final bool active;
+  final Future<void> Function(_RemoteSource, String) onDownload;
+  final Future<void> Function(_LocalSource) onUpload;
+
+  @override
+  State<_LocalFilePane> createState() => _LocalFilePaneState();
+}
+
+class _LocalFilePaneState extends State<_LocalFilePane> {
+  String? _folder;
+  List<_LocalSource> _entries = [];
+  bool _loading = false;
+  bool _denied = false;
+
+  Future<void> _refresh([String? next]) async {
+    final path = next ?? _folder;
+    if (path == null || !mounted || !widget.active || _loading) return;
+    setState(() {
+      _loading = true;
+      _denied = false;
+      _folder = path;
+      _entries = [];
+    });
+    try {
+      final entries = await Directory(path)
+          .list(followLinks: false)
+          .where((entry) => entry is File || entry is Directory)
+          .map((entry) => (path: entry.path, directory: entry is Directory))
+          .toList();
+      entries.sort((a, b) => a.directory == b.directory
+          ? p
+              .basename(a.path)
+              .toLowerCase()
+              .compareTo(p.basename(b.path).toLowerCase())
+          : a.directory
+              ? -1
+              : 1);
+      if (mounted) setState(() => _entries = entries);
+    } on FileSystemException {
+      if (mounted) setState(() => _denied = true);
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _pickFolder() async {
+    final path = await FilePicker.platform.getDirectoryPath();
+    if (path != null && mounted) await _refresh(path);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = widget.text;
+    final folder = _folder;
+    final enabled = widget.active && !_loading;
+    return DragTarget<_RemoteSource>(
+      onWillAcceptWithDetails: (_) => enabled && folder != null && !_denied,
+      onAcceptWithDetails: (details) =>
+          unawaited(widget.onDownload(details.data, folder!)),
+      builder: (context, candidates, _) => ColoredBox(
+        color: candidates.isEmpty
+            ? Colors.transparent
+            : Theme.of(context).colorScheme.primary.withOpacity(0.08),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Text(t('Operator computer', 'Компьютер оператора')),
+            Wrap(
+              children: [
+                TextButton(
+                  onPressed: enabled ? _pickFolder : null,
+                  child:
+                      Text(t('Choose local folder', 'Выбрать локальную папку')),
+                ),
+                if (folder != null && p.dirname(folder) != folder)
+                  IconButton(
+                    tooltip: t('Up one folder', 'На уровень выше'),
+                    onPressed:
+                        enabled ? () => _refresh(p.dirname(folder)) : null,
+                    icon: const Icon(Icons.arrow_upward),
+                  ),
+                if (folder != null)
+                  IconButton(
+                    tooltip: t('Refresh', 'Обновить'),
+                    onPressed: enabled ? _refresh : null,
+                    icon: const Icon(Icons.refresh),
+                  ),
+              ],
+            ),
+            if (folder != null) SelectableText(folder),
+            if (_loading) const LinearProgressIndicator(),
+            if (_denied)
+              Text(t('Cannot open this local folder.',
+                  'Не удалось открыть локальную папку.')),
+            Expanded(
+              child: ListView.builder(
+                itemCount: _entries.length,
+                itemBuilder: (_, index) {
+                  final item = _entries[index];
+                  final name = p.basename(item.path);
+                  return Draggable<_LocalSource>(
+                    data: item,
+                    maxSimultaneousDrags: enabled ? 1 : 0,
+                    feedback: Material(child: Chip(label: Text(name))),
+                    child: ListTile(
+                      dense: true,
+                      leading: Icon(item.directory
+                          ? Icons.folder_outlined
+                          : Icons.insert_drive_file_outlined),
+                      title: Text(name),
+                      onTap: enabled && item.directory
+                          ? () => _refresh(item.path)
+                          : null,
+                      trailing: IconButton(
+                        tooltip: t('Send to workstation',
+                            'Отправить на рабочую станцию'),
+                        onPressed: enabled ? () => widget.onUpload(item) : null,
+                        icon: const Icon(Icons.upload_file_outlined),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ]),
+        ),
+      ),
+    );
   }
 }
 
@@ -97,6 +280,8 @@ class _FilePane extends StatefulWidget {
     required this.active,
     required this.folder,
     required this.destination,
+    required this.localPeer,
+    required this.workstationName,
     this.session,
   });
 
@@ -106,6 +291,8 @@ class _FilePane extends StatefulWidget {
   final CorporateSession? session;
   final ValueNotifier<_Folder?> folder;
   final ValueNotifier<_Folder?>? destination;
+  final bool localPeer;
+  final String? workstationName;
 
   @override
   State<_FilePane> createState() => _FilePaneState();
@@ -430,21 +617,59 @@ class _FilePaneState extends State<_FilePane> {
       return;
     if (!mounted || _busy || !widget.active) return;
     await _transfer((drive, parent, session, cancel, progress) async {
-      for (final source in localPaths) {
-        if (_cancelled || !mounted || !widget.active) return;
+      var remaining = 1024;
+      bool active() => mounted && widget.active && !_cancelled;
+
+      Future<void> send(String source, List<String> folder, int depth) async {
+        if (!active()) return;
+        if (--remaining < 0 || depth > 32)
+          throw const WindowsAdminFailure('file_tree_limit');
         final name = p.basename(source);
-        final existing = _entries.any((row) =>
-            row['name'] is String &&
-            (row['name'] as String).toLowerCase() == name.toLowerCase());
-        if (existing &&
-            !await _confirm(
-                t('Replace file', 'Заменить файл'),
-                t('Replace $name in this folder?',
-                    'Заменить $name в этой папке?'))) continue;
-        if (_cancelled || !mounted || !widget.active) return;
-        await _uploadFile(
-            File(source), name, drive, parent, session, cancel, progress,
-            overwrite: existing);
+        final type = await FileSystemEntity.type(source, followLinks: false);
+        if (!active()) return;
+        if (type == FileSystemEntityType.directory) {
+          await widget.admin.read('file_change', '', active, {
+            'drive': drive,
+            'components': folder,
+            'action': 'mkdir',
+            'name': name,
+          });
+          await for (final child
+              in Directory(source).list(followLinks: false)) {
+            if (!active()) return;
+            await send(child.path, [...folder, name], depth + 1);
+          }
+          return;
+        }
+        if (type != FileSystemEntityType.file) {
+          throw const WindowsAdminFailure('file_scope');
+        }
+        final existing = depth == 0 &&
+            _entries.any((row) =>
+                (row['name'] as String).toLowerCase() == name.toLowerCase());
+        Future<bool> confirmOverwrite() => _confirm(
+            t('Replace file', 'Заменить файл'),
+            t('Replace $name in this folder?', 'Заменить $name в этой папке?'));
+        if (existing && !await confirmOverwrite()) return;
+        if (!active()) return;
+        try {
+          await _uploadFile(
+              File(source), name, drive, folder, session, cancel, progress,
+              overwrite: existing);
+        } on WindowsAdminFailure catch (error) {
+          if (existing || error.code != 'file_conflict' || !active()) rethrow;
+          // The matching file may be on a page the operator has not loaded.
+          if (await confirmOverwrite() && active()) {
+            await _uploadFile(
+                File(source), name, drive, folder, session, cancel, progress,
+                overwrite: true);
+          }
+        }
+      }
+
+      for (final source in localPaths) {
+        if (!active()) return;
+        await send(source, parent, 0);
       }
     });
   }
@@ -481,6 +706,128 @@ class _FilePaneState extends State<_FilePane> {
                   progress(fraction, (fraction * size).round()));
         });
   }
+
+  Future<void> _downloadToLocal(_RemoteSource source, String folder) async {
+    if (!mounted ||
+        !widget.active ||
+        _busy ||
+        _drive == null ||
+        widget.session == null) return;
+    if (!await _confirm(
+        t('Download to operator computer', 'Скачать на компьютер оператора'),
+        t('Download ${source.name} to the selected local folder?',
+            'Скачать ${source.name} в выбранную локальную папку?'))) return;
+    if (!mounted || !widget.active) return;
+
+    await _transfer((drive, parent, session, cancel, progress) async {
+      bool active() => mounted && widget.active && !_cancelled;
+      var remaining = 1024;
+
+      Future<void> receive(
+          _RemoteSource entry, List<String> from, String to, int depth) async {
+        if (!active()) return;
+        if (--remaining < 0 || depth > 32)
+          throw const WindowsAdminFailure('file_tree_limit');
+        if (!_safeLocalName(entry.name))
+          throw const WindowsAdminFailure('file_scope');
+        final destination = p.join(to, entry.name);
+        final existing =
+            await FileSystemEntity.type(destination, followLinks: false);
+        if (!active()) return;
+        if (entry.directory) {
+          if (existing != FileSystemEntityType.notFound) {
+            throw const WindowsAdminFailure('file_conflict');
+          }
+          final stage = await Directory(to).createTemp('.yesdesk-');
+          try {
+            final directory =
+                await Directory(p.join(stage.path, 'folder')).create();
+            final path = [...from, entry.name];
+            int? offset;
+            do {
+              if (!active()) return;
+              final page = await widget.admin.read('file_list', '', active, {
+                'drive': drive,
+                'components': path,
+                if (offset != null) 'offset': offset,
+              });
+              for (final item in (page['entries'] as List).cast<Map>()) {
+                if (!active()) return;
+                final childDirectory = item['directory'] == true;
+                if (childDirectory
+                    ? item['browse'] == false
+                    : !_canRead(item)) {
+                  throw const WindowsAdminFailure('file_scope');
+                }
+                await receive(
+                    (name: item['name'] as String, directory: childDirectory),
+                    path,
+                    directory.path,
+                    depth + 1);
+              }
+              final next = page['next_offset'] as int?;
+              if (next != null && next <= (offset ?? 0) ||
+                  next == null && page['truncated'] == true) {
+                throw const WindowsAdminFailure('invalid_response');
+              }
+              offset = next;
+            } while (offset != null);
+            if (!active()) return;
+            if (await FileSystemEntity.type(destination, followLinks: false) !=
+                FileSystemEntityType.notFound) {
+              throw const WindowsAdminFailure('file_conflict');
+            }
+            await directory.rename(destination);
+          } finally {
+            await stage.delete(recursive: true);
+          }
+          return;
+        }
+
+        if (existing == FileSystemEntityType.file &&
+            !await _confirm(
+                t('Replace file', 'Заменить файл'),
+                t('Replace ${entry.name} on this computer?',
+                    'Заменить ${entry.name} на этом компьютере?'))) return;
+        if (existing != FileSystemEntityType.file &&
+            existing != FileSystemEntityType.notFound) {
+          throw const WindowsAdminFailure('file_conflict');
+        }
+        if (!active()) return;
+        setState(() => _transferLabel = entry.name);
+        final route = await widget.admin.transferPath({
+          'drive': drive,
+          'components': from,
+          'direction': 'download',
+          'name': entry.name,
+        }, active: active, cancelled: cancel);
+        if (active()) {
+          await session.downloadWorkstationFile(route, File(destination),
+              cancelled: cancel,
+              maxBytes: _fileLimit,
+              onProgress: progress,
+              replace: existing == FileSystemEntityType.file);
+        }
+      }
+
+      await receive(source, parent, folder, 0);
+    });
+  }
+
+  bool _safeLocalName(String name) =>
+      name.isNotEmpty &&
+      name != '.' &&
+      name != '..' &&
+      name == name.trim() &&
+      !name.endsWith('.') &&
+      !RegExp(r'[\x00-\x1f\\/:<>|"?*]').hasMatch(name) &&
+      !RegExp(r'^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])$',
+              caseSensitive: false)
+          .hasMatch(name.split('.').first.trimRight());
+
+  bool _canRead(Map item) =>
+      item['readable'] == true ||
+      item['readable'] == null && item['operable'] != false;
 
   Future<void> _download(String name, {bool edit = false}) async {
     if (_drive == null || _busy || !widget.active || widget.session == null)
@@ -646,7 +993,7 @@ class _FilePaneState extends State<_FilePane> {
   Widget build(BuildContext context) {
     final drive = _drive;
     final enabled = !_busy && widget.active;
-    return DropTarget(
+    final pane = DropTarget(
       onDragDone: (detail) {
         if (enabled &&
             _writableScope &&
@@ -660,6 +1007,12 @@ class _FilePaneState extends State<_FilePane> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            Text([
+              t('Remote workstation', 'Удалённая рабочая станция'),
+              if (widget.workstationName case final String name
+                  when name.isNotEmpty)
+                name,
+            ].join(' · ')),
             Wrap(
                 spacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
@@ -769,83 +1122,127 @@ class _FilePaneState extends State<_FilePane> {
                                   'Эта папка пуста.'))),
                         for (final item in _entries.where(
                             (item) => _showHidden || item['hidden'] != true))
-                          ListTile(
-                            dense: true,
-                            leading: Icon(item['directory'] == true
-                                ? Icons.folder_outlined
-                                : Icons.insert_drive_file_outlined),
-                            title: Text(item['name'] as String),
-                            subtitle: Text(item['operable'] == false
-                                ? t('Restricted by file safety policy',
-                                    'Ограничено политикой безопасности файлов')
-                                : formatYesDeskTime(item['modified'])),
-                            trailing:
-                                Row(mainAxisSize: MainAxisSize.min, children: [
-                              if (item['size'] case final num size)
-                                Text(_size(size)),
-                              Checkbox(
-                                value: _selected.contains(item['name']),
-                                onChanged: !enabled || item['operable'] == false
-                                    ? null
-                                    : (checked) => setState(() {
+                          _remoteEntry(
+                              item,
+                              enabled,
+                              ListTile(
+                                dense: true,
+                                leading: Icon(item['directory'] == true
+                                    ? Icons.folder_outlined
+                                    : Icons.insert_drive_file_outlined),
+                                title: Text(item['name'] as String),
+                                subtitle: Text(item['operable'] == false
+                                    ? t('Restricted by file safety policy',
+                                        'Ограничено политикой безопасности файлов')
+                                    : formatYesDeskTime(item['modified'])),
+                                trailing: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (item['size'] case final num size)
+                                        Text(_size(size)),
+                                      Checkbox(
+                                        value: _selected.contains(item['name']),
+                                        onChanged: !enabled ||
+                                                item['operable'] == false
+                                            ? null
+                                            : (checked) => setState(() {
+                                                  final name =
+                                                      item['name'] as String;
+                                                  if (checked == true &&
+                                                      _selected.length < 16) {
+                                                    _selected.add(name);
+                                                  } else {
+                                                    _selected.remove(name);
+                                                  }
+                                                }),
+                                      ),
+                                      PopupMenuButton<String>(
+                                        enabled: enabled &&
+                                            (item['operable'] != false ||
+                                                _canRead(item)),
+                                        onSelected: (action) {
                                           final name = item['name'] as String;
-                                          if (checked == true &&
-                                              _selected.length < 16) {
-                                            _selected.add(name);
+                                          if (action == 'download' ||
+                                              action == 'edit') {
+                                            _download(name,
+                                                edit: action == 'edit');
                                           } else {
-                                            _selected.remove(name);
+                                            _change(action, [name]);
                                           }
-                                        }),
-                              ),
-                              PopupMenuButton<String>(
-                                enabled: enabled && item['operable'] != false,
-                                onSelected: (action) {
-                                  final name = item['name'] as String;
-                                  if (action == 'download' ||
-                                      action == 'edit') {
-                                    _download(name, edit: action == 'edit');
-                                  } else {
-                                    _change(action, [name]);
-                                  }
-                                },
-                                itemBuilder: (_) => [
-                                  if (widget.session != null &&
-                                      item['directory'] != true) ...[
-                                    PopupMenuItem(
-                                        value: 'download',
-                                        child: Text(t('Download', 'Скачать'))),
-                                    if (item['size'] is num &&
-                                        (item['size'] as num) <= _textLimit)
-                                      PopupMenuItem(
-                                          value: 'edit',
-                                          child: Text(t('Edit UTF-8 text',
-                                              'Редактировать текст UTF-8'))),
-                                  ],
-                                  for (final action in [
-                                    'rename',
-                                    'move',
-                                    'copy',
-                                    'delete'
-                                  ])
-                                    PopupMenuItem(
-                                        value: action,
-                                        child: Text(_actionLabel(action))),
-                                ],
-                              ),
-                            ]),
-                            onTap: enabled &&
-                                    item['directory'] == true &&
-                                    item['browse'] != false
-                                ? () => _browse(
-                                    drive, [..._path, item['name'] as String])
-                                : null,
-                          ),
+                                        },
+                                        itemBuilder: (_) => [
+                                          if (widget.session != null &&
+                                              item['directory'] != true &&
+                                              _canRead(item)) ...[
+                                            PopupMenuItem(
+                                                value: 'download',
+                                                child: Text(
+                                                    t('Download', 'Скачать'))),
+                                            if (item['operable'] != false &&
+                                                item['size'] is num &&
+                                                (item['size'] as num) <=
+                                                    _textLimit)
+                                              PopupMenuItem(
+                                                  value: 'edit',
+                                                  child: Text(t(
+                                                      'Edit UTF-8 text',
+                                                      'Редактировать текст UTF-8'))),
+                                          ],
+                                          if (item['operable'] != false)
+                                            for (final action in [
+                                              'rename',
+                                              'move',
+                                              'copy',
+                                              'delete'
+                                            ])
+                                              PopupMenuItem(
+                                                  value: action,
+                                                  child: Text(
+                                                      _actionLabel(action))),
+                                        ],
+                                      ),
+                                    ]),
+                                onTap: enabled &&
+                                        item['directory'] == true &&
+                                        item['browse'] != false
+                                    ? () => _browse(drive,
+                                        [..._path, item['name'] as String])
+                                    : null,
+                              )),
                       ],
                     ),
             ),
           ],
         ),
       ),
+    );
+    return DragTarget<_LocalSource>(
+      onWillAcceptWithDetails: (_) =>
+          enabled && _writableScope && drive != null && widget.session != null,
+      onAcceptWithDetails: (details) => unawaited(_upload([details.data.path])),
+      builder: (context, candidates, _) => ColoredBox(
+        color: candidates.isEmpty
+            ? Colors.transparent
+            : Theme.of(context).colorScheme.primary.withOpacity(0.08),
+        child: pane,
+      ),
+    );
+  }
+
+  Widget _remoteEntry(Map item, bool enabled, Widget row) {
+    final directory = item['directory'] == true;
+    if (!widget.localPeer ||
+        !enabled ||
+        (directory
+            ? item['browse'] == false || item['operable'] == false
+            : !_canRead(item))) {
+      return row;
+    }
+    final name = item['name'] as String;
+    return Draggable<_RemoteSource>(
+      data: (name: name, directory: directory),
+      feedback: Material(child: Chip(label: Text(name))),
+      child: row,
     );
   }
 }

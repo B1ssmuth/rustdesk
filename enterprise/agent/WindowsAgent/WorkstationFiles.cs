@@ -17,12 +17,14 @@ static partial class NativeOperations
     private const FileAttributes BlockedAttributes = FileAttributes.ReparsePoint | FileAttributes.System | FileAttributes.Device;
     private static readonly HashSet<string> ProtectedFileNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        "Windows", "WinNT", "Windows.old", "Program Files", "Program Files (x86)", "ProgramData", "WindowsApps",
+        "Windows", "WinNT", "Windows.old", "WindowsApps", "YESDesk", "YES Desk", "YESDeskAgent", "YES Desk Agent", "RustDesk",
+        "YesDesk.exe", "YesDeskAgent.exe", "RustDesk.exe",
         "System Volume Information", "Recovery", "Boot", "EFI", "$Recycle.Bin", "Config.Msi",
         "Documents and Settings", "AppData", "Application Data", "Local Settings",
         ".ssh", ".aws", ".azure", ".gnupg", ".kube", ".git", ".config", ".docker", ".terraform",
         ".npmrc", ".netrc", ".pypirc", ".git-credentials", ".env", "NTUSER.DAT", "UsrClass.dat",
         "pagefile.sys", "swapfile.sys", "hiberfil.sys", "bootmgr", "bootnxt", "BCD", "SAM", "SECURITY",
+        "RustDesk.toml", "RustDesk2.toml", "id_ed25519", "id_rsa", "id_ecdsa",
     };
     private static readonly Regex FileDeviceName = new(
         @"\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])\z",
@@ -36,16 +38,16 @@ static partial class NativeOperations
             "<>:\"/\\|?*".Contains(ch)) &&
         !FileDeviceName.IsMatch(value.Split('.', 2)[0].TrimEnd(' '));
 
-    private static readonly string[] ProtectedWindowsFolders =
-    [
-        .. new[] { Environment.SpecialFolder.Windows, Environment.SpecialFolder.ProgramFiles,
-            Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.CommonApplicationData }
-            .Select(folder => Path.GetFileName(Environment.GetFolderPath(folder)))
-            .Where(name => !string.IsNullOrEmpty(name)),
-    ];
+    private static readonly HashSet<string> ProtectedVolumeContainers = new(
+        new[] { "Users", "Program Files", "Program Files (x86)", "ProgramData" }
+            .Concat(new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86,
+                Environment.SpecialFolder.CommonApplicationData }
+                .Select(folder => Path.GetFileName(Environment.GetFolderPath(folder)))
+                .Where(name => !string.IsNullOrEmpty(name))),
+        StringComparer.OrdinalIgnoreCase);
 
     internal static bool ProtectedManagedFileComponent(string name) =>
-        ProtectedFileNames.Contains(name) || ProtectedWindowsFolders.Contains(name, StringComparer.OrdinalIgnoreCase) ||
+        ProtectedFileNames.Contains(name) ||
         name.StartsWith(".env.", StringComparison.OrdinalIgnoreCase) ||
         name.StartsWith("NTUSER.DAT.", StringComparison.OrdinalIgnoreCase) ||
         name.StartsWith("UsrClass.dat.", StringComparison.OrdinalIgnoreCase) ||
@@ -115,8 +117,9 @@ static partial class NativeOperations
     private sealed record FileEntry(string Name, FileAttributes Attributes, long Size, long Modified)
     {
         public bool Directory => (Attributes & FileAttributes.Directory) != 0;
-        public bool Allowed => ValidManagedFileComponent(Name) && !ProtectedManagedFileComponent(Name) &&
-            (Attributes & BlockedAttributes) == 0;
+        public bool Readable => ValidManagedFileComponent(Name) && !ProtectedManagedFileComponent(Name) &&
+            (Attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) == 0;
+        public bool Allowed => Readable && (Attributes & FileAttributes.System) == 0;
     }
 
     private static object ListManagedFiles(JsonElement args, long expires)
@@ -165,7 +168,9 @@ static partial class NativeOperations
                 modified = Stamp(DateTime.FromFileTimeUtc(entry.Modified)),
                 browse = entry.Directory && ValidManagedFileComponent(entry.Name) &&
                     (entry.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) == 0,
-                operable = !restricted && entry.Allowed,
+                operable = !restricted && entry.Allowed &&
+                    (components.GetArrayLength() != 0 || !ProtectedVolumeContainers.Contains(entry.Name)),
+                readable = !restricted && !entry.Directory && entry.Readable,
                 hidden = (entry.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0,
             });
         }
@@ -208,7 +213,7 @@ static partial class NativeOperations
             {
                 EnsureJobCurrent(expires);
                 pins.Add(OpenFileRelative(pins[^1], segments[i]!, ReadAttributes |
-                    (i == segments.Length - 1 ? access : 0), directory: true, share: 3, allowSystem: browsing));
+                    (i == segments.Length - 1 ? access : 0), directory: true, share: 3, allowSystem: true));
             }
             return new(pins);
         }
@@ -244,10 +249,15 @@ static partial class NativeOperations
             throw new InvalidDataException();
         RequireFileName(name);
         if (destination is not null) RequireFileName(destination);
+        var components = args.GetProperty("components");
+        if ((components.GetArrayLength() == 0 && ProtectedVolumeContainers.Contains(name)) ||
+            (destination is not null && (hasDestination ? targetFolder : components).GetArrayLength() == 0 &&
+             ProtectedVolumeContainers.Contains(destination)))
+            throw new NativeFailure("file_scope");
         var drive = Text(args, "drive", 1);
         var otherDrive = args.TryGetProperty("destination_drive", out var letter) ? letter.GetString() : drive;
-        using var parent = PinManagedDirectory(drive, args.GetProperty("components"),
-            action is "mkdir" or "rename" ? WriteData | AddDirectory : 0, job.Expires);
+        using var parent = PinManagedDirectory(drive, components,
+            action == "mkdir" ? AddDirectory : action == "rename" ? WriteData | AddDirectory : 0, job.Expires);
         if (action == "mkdir")
         {
             await AuthorizeFileCommit(root, token, job, "change-commit", stop);
@@ -257,16 +267,13 @@ static partial class NativeOperations
         }
 
         using var other = hasDestination ? PinManagedDirectory(otherDrive, targetFolder, WriteData | AddDirectory, job.Expires) : null;
-        using var entry = OpenFileRelative(parent.Handle, name, ReadAttributes | ReadData |
+        var read = action is "copy" or "move" || recursive ? ReadData : 0;
+        using var entry = OpenFileRelative(parent.Handle, name, ReadAttributes | read |
             (action == "copy" ? 0 : DeleteAccess));
         var info = InspectManagedFile(entry);
         var crossVolume = other is not null &&
             (otherDrive != drive || InspectManagedFile(other.Handle, allowSystem: true).Volume != info.Volume);
         if (other is not null && other.Contains(info)) throw new NativeFailure("file_conflict");
-        if (args.GetProperty("components").GetArrayLength() == 0 &&
-            name.Equals("Users", StringComparison.OrdinalIgnoreCase))
-            throw new NativeFailure("file_scope");
-
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
         deadline.CancelAfter(TimeSpan.FromSeconds(45));
         var budget = new FileTreeBudget(Number(args, "limit", 1, 4L * 1024 * 1024 * 1024) ??
@@ -397,7 +404,7 @@ static partial class NativeOperations
         EnsureJobCurrent(job.Expires);
         if (direction == "download")
         {
-            using var handle = OpenFileRelative(parent.Handle, name, ReadAttributes | ReadData, directory: false);
+            using var handle = OpenFileRelative(parent.Handle, name, ReadAttributes | ReadData, directory: false, allowSystem: true);
             using var source = FileContent(handle, FileAccess.Read);
             if (source.Length > limit) throw new NativeFailure("file_too_large");
             using var request = Request(HttpMethod.Post, "download");
@@ -874,14 +881,16 @@ static partial class NativeOperations
 
     private static void ThrowManagedWin32(int? error = null)
     {
-        throw new NativeFailure((error ?? Marshal.GetLastWin32Error()) switch
+        var windowsError = error ?? Marshal.GetLastWin32Error();
+        throw new NativeFailure(windowsError switch
         {
             2 or 3 => "not_found",
-            5 or 32 => "windows_permission",
+            5 => "windows_permission",
+            32 or 33 => "file_in_use",
             80 or 183 => "file_conflict",
             145 => "file_not_empty",
             _ => "operation_failed",
-        });
+        }, windowsError > 0 ? windowsError : null);
     }
 
     [StructLayout(LayoutKind.Sequential)]

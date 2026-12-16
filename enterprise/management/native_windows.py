@@ -43,7 +43,7 @@ TARGET = r"^[0-9a-f]{64}$"
 DNS = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
 POWER = {"power_restart", "power_shutdown"}
 MAX_RESULT = 768 * 1024
-FAILURES = {"protected", "process_changed", "not_found", "windows_permission", "timeout",
+FAILURES = {"file_in_use", "service_disabled", "protected", "process_changed", "not_found", "windows_permission", "timeout",
             "service_state", "service_dependents", "operation_failed", "result_too_large", "restart_unsupported", "restart_context", "restart_launch_failed", "network_scope",
             "target_changed", "result_unconfirmed", "software_policy", "installer_busy", "installer_integrity",
             "installer_download", "installer_architecture", "installer_authorization", "installer_already_current", "file_scope",
@@ -190,6 +190,7 @@ class FileListEntry(Payload):
     modified: str = Field(max_length=32)
     browse: bool | None = None
     operable: bool | None = None
+    readable: bool | None = None
     hidden: bool = False
 
 
@@ -209,7 +210,8 @@ class RemovalProduct(HashedTarget):
     name: str = Field(min_length=1, max_length=256)
     version: str = Field(max_length=128)
     publisher: str = Field(max_length=256)
-    kind: Literal["msi", "exe"]
+    kind: Literal["msi", "exe", "appx"]
+    package_name: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9.\-]*_[0-9]+(?:\.[0-9]+){3}_(?:x86|x64|arm|arm64|neutral)_[A-Za-z0-9.\-]*_[a-z0-9]{13}$", max_length=256)
     product_code: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
     scope: Literal["operator"] | None = None
 
@@ -316,6 +318,7 @@ class Poll(Payload):
 
 
 class Result(Poll):
+    windows_error: int | None = Field(default=None, strict=True, ge=1, le=2**31 - 1)
     outcome: Literal["completed", "failed"]
     code: str | None = Field(default=None, max_length=40)
     data: dict | None = None
@@ -402,7 +405,7 @@ def known_gpsi(db, device_id, product):
     ).fetchone())
 
 
-def validate_candidates(db, device_id, data):
+def validate_candidates(db, device_id, data, operator_sid):
     try:
         if set(data) not in ({"rows"}, {"rows", "blocked"}) or not isinstance(data["rows"], list) or len(data["rows"]) > 256:
             raise ValueError("Invalid product list")
@@ -413,8 +416,15 @@ def validate_candidates(db, device_id, data):
         blocked = [RemovalBlock.model_validate(item).model_dump() for item in blocked_data]
         if len({product["target"] for product in rows}) != len(rows):
             raise ValueError("Duplicate product identity")
-        if any(product["scope"] == "operator" and product["kind"] != "msi" for product in rows):
+        if any(product["scope"] == "operator" and product["kind"] not in {"msi", "appx"} for product in rows):
             raise ValueError("Invalid operator product")
+        if any((product["kind"] == "appx") != bool(product["package_name"])
+               or product["kind"] == "appx" and (product["scope"] != "operator" or product["product_code"])
+               for product in rows):
+            raise ValueError("Invalid AppX identity")
+        for product in rows:
+            if product["package_name"] is None:
+                product.pop("package_name")
         if any(product["kind"] == "msi" and product["product_code"] is None for product in rows):
             raise ValueError("Missing MSI identity")
     except ValueError:
@@ -425,6 +435,9 @@ def validate_candidates(db, device_id, data):
             blocked.append({key: product[key] for key in ("name", "version", "publisher", "product_code", "scope")} | {"reason": "windows_policy"})
         else:
             permitted.append(product)
+    for item in [*permitted, *blocked]:
+        if item.get("scope") == "operator":
+            item["user_sid"] = operator_sid
     return {"rows": permitted, **({"blocked": blocked} if "blocked" in data or blocked else {})}
 
 
@@ -559,6 +572,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
             payload.arguments = {"target": product["target"], "operator_context": True}
             if product.get("scope") == "operator":
                 payload.arguments["operator_product"] = True
+                if product["kind"] == "appx":
+                    payload.arguments["appx_product"] = True
         if payload.operation == "software_install":
             product = agent_software.ticket(agent_software.lookup(db, UUID(payload.arguments["package"])))
             if known_gpsi(db, device_id, product):
@@ -958,9 +973,9 @@ def install_routes(app, Db, Cred, windows_agent_device):
             if result.code not in FAILURES or result.data is not None:
                 raise HTTPException(422, "Invalid job result")
             transition(db, row, "unconfirmed" if result.code == "result_unconfirmed" else "failed",
-                       {"code": result.code})
+                       {"code": result.code, **({"windows_error": result.windows_error} if result.windows_error else {})})
         else:
-            if result.code is not None or result.data is None:
+            if result.code is not None or result.data is None or result.windows_error is not None:
                 raise HTTPException(422, "Invalid job result")
             if row["operation"] == "file_transfer" and (
                     result.data.keys() != {"transferred"} or result.data["transferred"] is not True
@@ -978,7 +993,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
                     if "drive" in row["arguments"]:
                         listing = FileListResult.model_validate(result.data)
                         if any((entry.name in {".", ".."} or any(ch in entry.name for ch in "\\/:\0")
-                                or not valid_file_component(entry.name) and (entry.browse is not False or entry.operable is not False)
+                                or not valid_file_component(entry.name) and (entry.browse is not False or entry.operable is not False or entry.readable is True)
                                 or (entry.size is None) != entry.directory) for entry in listing.entries):
                             raise ValueError("Invalid file entry")
                     else:
@@ -996,7 +1011,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
                 raise HTTPException(422, "Invalid process restart result")
             if row["operation"] == "software_candidates":
                 try:
-                    result.data = validate_candidates(db, device_id, result.data)
+                    result.data = validate_candidates(db, device_id, result.data, row["operator_sid"])
                 except HTTPException as error:
                     if error.status_code != 503:
                         raise

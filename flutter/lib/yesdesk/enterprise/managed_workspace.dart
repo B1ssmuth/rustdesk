@@ -584,6 +584,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                   visible: widget.visible,
                   builder: (active) => WorkstationFiles(
                     admin: windows,
+                    workstationName: _value(row['hostname']),
                     session: _session,
                     text: t,
                     active: active,

@@ -18,7 +18,7 @@ static partial class NativeOperations
 
     private sealed record RemovalProduct(string Target, string Name, string Version, string Publisher,
         string Kind, Guid? ProductCode, RegistryView View, string Key, string? Executable,
-        string[] Arguments, string? Sha256, string? Scope = null);
+        string[] Arguments, string? Sha256, string? Scope = null, string? PackageName = null);
 
     private static RegistryKey? ProductKey(RegistryView view, string key)
     {
@@ -332,15 +332,15 @@ static partial class NativeOperations
         reason = "no_verified_uninstaller";
         var standard = ReadRegisteredCommand(entry, "UninstallString");
         var quiet = ReadRegisteredCommand(entry, "QuietUninstallString");
-        if (quiet is null && (standard is null || !standard.Value.Arguments.Any(IsQuietUninstallArgument)))
-            return null;
-        var selected = (quiet ?? standard)!.Value;
-        if (standard is not null && quiet is not null &&
-            !string.Equals(standard.Value.Executable, selected.Executable, StringComparison.OrdinalIgnoreCase))
+        if (quiet is null && entry.GetValue("QuietUninstallString", null,
+                RegistryValueOptions.DoNotExpandEnvironmentNames) is string { Length: > 0 })
         {
             reason = "unverified_uninstaller_file";
             return null;
         }
+        if (quiet is null && (standard is null || !standard.Value.Arguments.Any(IsQuietUninstallArgument)))
+            return null;
+        var selected = (quiet ?? standard)!.Value;
         if (!AllowedUninstallerPath(selected.Executable))
         {
             reason = "unverified_uninstaller_file";
@@ -360,8 +360,10 @@ static partial class NativeOperations
 
     private static (string Executable, string[] Arguments)? ReadRegisteredCommand(RegistryKey key, string property)
     {
-        if (key.GetValue(property, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is not string { Length: > 0 and <= 4096 } command ||
-            command.Any(char.IsControl) || command != command.Trim()) return null;
+        if (key.GetValue(property, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is not string { Length: > 0 and <= 4096 } value ||
+            value.Any(char.IsControl)) return null;
+        var command = value.Trim();
+        if (command.Length == 0) return null;
         if (command[0] != '"')
         {
             // An unquoted Program Files path in the registry is common. Pick
@@ -386,9 +388,25 @@ static partial class NativeOperations
                 if (argument is null || argument.Any(char.IsControl)) return null;
                 arguments[index - 1] = argument;
             }
-            return (executable, arguments);
+            return (ExpandMachineUninstallerPath(executable), arguments);
         }
         finally { LocalFree(vector); }
+    }
+
+    internal static string ExpandMachineUninstallerPath(string executable)
+    {
+        foreach (var (variable, folder) in new[]
+        {
+            ("%ProgramFiles%", Environment.SpecialFolder.ProgramFiles),
+            ("%ProgramW6432%", Environment.SpecialFolder.ProgramFiles),
+            ("%ProgramFiles(x86)%", Environment.SpecialFolder.ProgramFilesX86),
+        })
+        {
+            if (!executable.StartsWith(variable + @"\", StringComparison.OrdinalIgnoreCase)) continue;
+            var root = Environment.GetFolderPath(folder);
+            return root.Length == 0 ? executable : root + executable[variable.Length..];
+        }
+        return executable;
     }
 
     internal static string QuoteInstallerArgument(string value) =>
@@ -470,10 +488,15 @@ static partial class NativeOperations
         var fileReasons = args.TryGetProperty("file_reasons", out _);
         List<RemovalBlock>? blocked = args.TryGetProperty("explain", out _) ? [] : null;
         var machine = ReadRemovalPolicy(blocked: blocked);
-        var personal = operatorSid is null ? [] : ReadOperatorMsi(operatorSid, blocked);
+        var personal = operatorSid is null ? [] : ReadOperatorMsi(operatorSid, blocked)
+            .Concat(ReadOperatorAppx(operatorSid));
         var rows = personal.Concat(machine).Take(256).Select(product => product.Scope is null
             ? (object)new { product.Target, product.Name, product.Version, product.Publisher, product.Kind, product.ProductCode }
-            : new { product.Target, product.Name, product.Version, product.Publisher, product.Kind, product.ProductCode, product.Scope })
+            : product.PackageName is null
+                ? new { product.Target, product.Name, product.Version, product.Publisher, product.Kind,
+                    product.ProductCode, product.Scope }
+                : (object)new { product.Target, product.Name, product.Version, product.Publisher, product.Kind,
+                    product.ProductCode, product.Scope, product.PackageName })
             .ToArray();
         return blocked is null ? new { rows } : (object)new
         {
@@ -542,16 +565,71 @@ static partial class NativeOperations
         }
     }
 
+    internal static bool ValidAppxFullName(string? name) =>
+        name is { Length: > 0 and <= 256 } && System.Text.RegularExpressions.Regex.IsMatch(name,
+            @"\A[A-Za-z0-9][A-Za-z0-9.\-]*_[0-9]+(?:\.[0-9]+){3}_(?:x86|x64|arm|arm64|neutral)_[A-Za-z0-9.\-]*_[a-z0-9]{13}\z",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    private static IEnumerable<RemovalProduct> ReadOperatorAppx(string sid)
+    {
+        // Only inventory is read with the service identity. The removal below
+        // runs in the operator's token and resolves the exact package again.
+        var packages = WindowsIdentity.RunImpersonated(SafeAccessTokenHandle.InvalidHandle,
+            Monitoring.RemovableStorePackages);
+        foreach (var package in packages)
+        {
+            if (package.UserSid != sid || !ValidAppxFullName(package.PackageName) ||
+                ProtectedSoftware(package.Name, package.Publisher ?? "") ||
+                ExternallyManaged(package.PackageName!, null, package.Name)) continue;
+            var target = Fingerprint(["appx-user", sid, package.PackageName!]);
+            yield return new(target, package.Name, package.Version ?? "", package.Publisher ?? "",
+                "appx", null, RegistryView.Default, package.PackageName!, null, [], null, "operator", package.PackageName);
+        }
+    }
+
+    private static object RemoveOperatorAppx(WindowsIdentity owner, RemovalProduct product, long expires)
+    {
+        var name = product.PackageName;
+        if (!ValidAppxFullName(name)) throw new NativeFailure("software_policy");
+        // The entire command is fixed except for a strictly validated package identity.
+        var script = $$"""
+            $ErrorActionPreference = 'Stop'
+            Import-Module (Join-Path $PSHOME 'Modules/Appx/Appx.psd1')
+            $fullName = '{{name}}'
+            $name = $fullName.Split('_')[0]
+            $installed = @(Appx\Get-AppxPackage -Name $name |
+              Where-Object PackageFullName -eq $fullName)
+            if ($installed.Count -ne 1 -or $installed[0].NonRemovable -ne $false -or
+                [string]$installed[0].SignatureKind -ne 'Store' -or
+                $installed[0].IsFramework -or $installed[0].IsResourcePackage) { exit 1603 }
+            Appx\Remove-AppxPackage -Package $fullName
+            if (Appx\Get-AppxPackage -Name $name | Where-Object PackageFullName -eq $fullName) { exit 1603 }
+            exit 0
+            """;
+        var executable = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+        using var execution = OpenInstallerForOperator(executable, 0x21, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+        if (execution.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        EnsureJobCurrent(expires);
+        var code = StartOperatorUninstaller(owner, executable,
+            ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+             Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script))], execution);
+        return new { removed = code == 0, exit_code = code, timed_out = code is null, reboot_required = false };
+    }
+
     internal static Task<object> ExecuteOperatorRemoval(NativeJobs.Job job) =>
         RunAsOperator(job, "operator_identity", owner =>
         {
-            var args = Arguments(job.Arguments, "target", "operator_context", "operator_product");
+            var args = Arguments(job.Arguments, "target", "operator_context", "operator_product", "appx_product");
             var target = Target(args);
             RequireInstallerIdle();
             var personal = args.TryGetProperty("operator_product", out var scope) && scope.GetBoolean();
-            var product = (personal ? ReadOperatorMsi(job.OperatorSid) : ReadRemovalPolicy(target))
+            var appx = args.TryGetProperty("appx_product", out var format) && format.GetBoolean();
+            if (appx && !personal) throw new InvalidDataException();
+            var product = (appx ? ReadOperatorAppx(job.OperatorSid)
+                : personal ? ReadOperatorMsi(job.OperatorSid) : ReadRemovalPolicy(target))
                 .SingleOrDefault(item => item.Target == target)
                 ?? throw new NativeFailure("software_policy");
+            if (appx) return Task.FromResult(RemoveOperatorAppx(owner, product, job.Expires));
             var executable = product.Executable ?? Path.Combine(Environment.SystemDirectory, "msiexec.exe");
             using var execution = OpenInstallerForOperator(executable, 0x21, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
             if (execution.IsInvalid) throw new NativeFailure("windows_permission");

@@ -416,7 +416,8 @@ class CorporateSession extends ChangeNotifier {
   Future<void> downloadWorkstationFile(String path, File destination,
       {required Future<void> cancelled,
       required int maxBytes,
-      required void Function(double, int) onProgress}) async {
+      required void Function(double, int) onProgress,
+      bool replace = true}) async {
     final generation = _generation;
     if (_refreshToken != null && _needsRenewal) await _renew();
     final token = _validAccess;
@@ -473,6 +474,12 @@ class CorporateSession extends ChangeNotifier {
       }
       if (aborted || generation != _generation)
         throw StateError('Transfer cancelled');
+      final current =
+          await FileSystemEntity.type(destination.path, followLinks: false);
+      if (current != FileSystemEntityType.notFound &&
+          (!replace || current != FileSystemEntityType.file)) {
+        throw const FileSystemException('Destination is already in use');
+      }
       await temporary.rename(destination.path);
     } finally {
       client.close(force: true);

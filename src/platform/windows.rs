@@ -3019,6 +3019,25 @@ pub fn corporate_terminal_token(user: &str, password: &str, sid: &str) -> Result
         unsafe { CloseHandle(token) };
         bail!("Windows SID or administrator rights did not match");
     }
+    let mut elevation: TOKEN_ELEVATION = unsafe { mem::zeroed() };
+    let mut length = 0;
+    let available = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            mem::size_of::<TOKEN_ELEVATION>() as DWORD,
+            &mut length,
+        )
+    };
+    let stage = if available == FALSE {
+        "windows_token_elevation_unknown"
+    } else if elevation.TokenIsElevated != 0 {
+        "windows_token_elevated"
+    } else {
+        "windows_token_standard"
+    };
+    crate::server::terminal_helper::terminal_diagnostic(stage, 0);
     Ok(CorporateTerminalToken(handle))
 }
 
@@ -3066,6 +3085,7 @@ pub fn ensure_primary_token(user_token: HANDLE) -> ResultType<HANDLE> {
     }
 }
 
+// Group presence is an identity check. A deny-only SID grants no administrator rights.
 pub fn is_user_token_admin(user_token: HANDLE) -> ResultType<bool> {
     if user_token.is_null() || user_token == INVALID_HANDLE_VALUE {
         bail!("Invalid user token provided");

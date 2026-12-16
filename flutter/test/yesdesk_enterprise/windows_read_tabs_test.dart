@@ -11,7 +11,33 @@ import 'package:flutter_test/flutter_test.dart';
 String _english(String en, String _) => en;
 
 void main() {
-  testWidgets('file pages retain existing entries and separate display from access',
+  testWidgets('file pane switches between local and remote sources',
+      (tester) async {
+    final admin = WindowsAdmin('fixture', (path,
+        {query, String method = 'GET', body}) async {
+      fail('Switching sources must not start a remote administrative job.');
+    }, deviceId: 'target', native: true);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: WorkstationFiles(admin: admin, text: _english, active: true),
+      ),
+    ));
+    expect(find.text('Remote workstation'), findsOneWidget);
+    expect(find.text('Operator computer'), findsNothing);
+    await tester.tap(find.text('Two panes'));
+    await tester.pumpAndSettle();
+    expect(find.text('Choose local folder'), findsOneWidget);
+    await tester.tap(find.text('Show second remote pane'));
+    await tester.pumpAndSettle();
+    expect(find.text('Operator computer'), findsNothing);
+    expect(find.text('Remote workstation'), findsNWidgets(2));
+    await tester.tap(find.text('Show operator computer'));
+    await tester.pumpAndSettle();
+    expect(find.text('Operator computer'), findsOneWidget);
+  });
+
+  testWidgets(
+      'file pages retain existing entries and separate display from access',
       (tester) async {
     Map arguments = {};
     final admin = WindowsAdmin('fixture', (path,
@@ -63,7 +89,10 @@ void main() {
     expect(find.text('Load more entries'), findsNothing);
     await tester.tap(find.text('Temp'));
     await tester.pumpAndSettle();
-    expect(arguments, {'drive': 'C', 'components': ['Temp']});
+    expect(arguments, {
+      'drive': 'C',
+      'components': ['Temp']
+    });
   });
 
   testWidgets('file browsing uses typed relative paths and clears revoked data',

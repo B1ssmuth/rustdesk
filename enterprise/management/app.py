@@ -82,7 +82,10 @@ class InstalledProgram(Payload):
     version: str | None = Field(default=None, max_length=256)
     publisher: str | None = Field(default=None, max_length=256)
     installed_on: date | None = None
-    registry_view: Literal["32", "64"]
+    installer_type: Literal["msi", "exe", "appx"] | None = None
+    user_sid: str | None = Field(default=None, pattern=r"^S-1-[0-9]+(-[0-9]+){1,15}$", max_length=184)
+    package_name: str | None = Field(default=None, max_length=256)
+    registry_view: Literal["32", "64"] | None
     estimated_bytes: int | None = Field(default=None, ge=0, le=2**31 * 1024)
 
 
@@ -130,6 +133,8 @@ class WindowsMonitoring(Payload):
     disks: list[MonitoringDisk] = Field(max_length=32)
     programs: list[InstalledProgram] | None = Field(default=None, max_length=2048)
     programs_truncated: bool = False
+    additional_programs: list[InstalledProgram] | None = Field(default=None, max_length=2048)
+    additional_programs_truncated: bool = False
     software_scanned: bool = False
     software_identity_version: Literal[1] | None = None
     installer_events: list[InstallerEvent] = Field(default_factory=list, max_length=96)
@@ -514,6 +519,8 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
         excluded = {"machine_guid", "usage_events", "software_scanned", "installer_events"}
         if not payload.software_scanned:
             excluded.update({"programs", "programs_truncated", "client_version", "software_identity_version"})
+        if payload.additional_programs is None:
+            excluded.update({"additional_programs", "additional_programs_truncated"})
         metrics = payload.model_dump(mode="json", exclude=excluded)
         if payload.software_scanned:
             metrics["software_received_at"] = datetime.now(timezone.utc).isoformat()
@@ -609,7 +616,8 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
             "AND requested_at > clock_timestamp()-interval '15 minutes'", (device_id,),
         ).fetchone()
         return {"status": "ok", "software_identity_version": 1, "software_refresh_requested": bool(refresh),
-                "software_installer_events": True, "native_windows_version": 1, "software_program_sizes": True}
+                "software_installer_events": True, "native_windows_version": 1, "software_program_sizes": True,
+                "software_expanded_inventory": True}
 
     @app.post("/v1/agents/heartbeat")
     def heartbeat(payload: Hardware, db: Db, device: Annotated[UUID, Depends(agent)]):

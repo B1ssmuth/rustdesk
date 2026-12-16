@@ -389,6 +389,14 @@ class ManagedAccessTests(unittest.TestCase):
                              ["example"])
             service = enqueue("service_mode", confirmed=True, arguments={"service": "Example", "mode": "DelayedAuto"})
             self.assertEqual(cli.delete(route + "/jobs/" + service, headers=auth).json()["state"], "cancelled")
+            service = enqueue("service_start", confirmed=True, arguments={"service": "Example"})
+            self.assertIsNotNone(poll())
+            response = cli.post(agent_route + f"/jobs/{service}/result", headers=agent, json={
+                "nonce": nonce, "outcome": "failed", "code": "service_disabled", "windows_error": 1058,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(cli.get(route + f"/jobs/{service}", headers=auth).json()["result"],
+                             {"code": "service_disabled", "windows_error": 1058})
         restart = enqueue("process_restart", confirmed=True,
                           arguments={"pid": 42, "started": "20260101000000000000"})
         restart_args = json.loads(base64.b64decode(poll()["payload"]))["arguments"]
@@ -668,6 +676,29 @@ class ManagedAccessTests(unittest.TestCase):
             final = cli.get(route + f"/jobs/{removal}", headers=auth).json()
             self.assertEqual(final["state"], "completed")
             self.assertTrue(final["result"]["inventory_confirmed"])
+
+            candidate = enqueue("software_candidates")
+            self.assertIsNotNone(poll())
+            appx = {**personal, "target": "e" * 64, "kind": "appx", "product_code": None,
+                    "package_name": "Example.App_1.2.3.4_x64__8wekyb3d8bbwe"}
+            report = agent_route + f"/jobs/{candidate}/result"
+            self.assertEqual(cli.post(report, headers=agent, json={
+                "nonce": nonce, "outcome": "completed", "data": {"rows": [appx | {"scope": None}]},
+            }).status_code, 422)
+            self.assertEqual(cli.post(report, headers=agent, json={
+                "nonce": nonce, "outcome": "completed", "data": {"rows": [appx]},
+            }).status_code, 200)
+            result = cli.get(route + f"/jobs/{candidate}", headers=auth).json()["result"]
+            self.assertEqual(result["rows"][0]["user_sid"], OPERATOR_SID)
+            removal = enqueue("software_remove", confirmed=True,
+                              arguments={"candidate_job": candidate, "target": appx["target"]})
+            signed = json.loads(base64.b64decode(poll()["payload"]))["arguments"]
+            self.assertEqual(signed, {"target": appx["target"], "operator_context": True,
+                                      "operator_product": True, "appx_product": True})
+            self.assertEqual(cli.post(agent_route + f"/jobs/{removal}/result", headers=agent, json={
+                "nonce": nonce, "outcome": "completed",
+                "data": {"removed": True, "exit_code": 0, "timed_out": False, "reboot_required": False},
+            }).status_code, 200)
         finally:
             member.return_value = user_msi_roles
             agent = previous_agent
@@ -909,6 +940,9 @@ class ManagedAccessTests(unittest.TestCase):
                           booted_at=logon.isoformat(), gpus=[], mac_addresses=["02:00:00:00:00:01"],
                           disks=[{"name": "C:", "bytes": 1000, "free_bytes": 100}],
                           software_scanned=True, programs=[{"name": "Тест", "registry_view": "64"}],
+                          additional_programs=[{"name": "Example App", "registry_view": "64",
+                                                "installer_type": "appx", "user_sid": OPERATOR_SID,
+                                                "package_name": "Example.App_1.2.3.4_x64__8wekyb3d8bbwe"}],
                           usage_events=events)
             submission = "/v2/agents/monitoring"
             self.assertEqual(cli.post(submission, headers=agent,
@@ -922,6 +956,9 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertTrue(result["fresh"])
             self.assertEqual(result["metrics"]["cpu_percent"], 60)
             self.assertNotIn("programs", result["metrics"])
+            self.assertNotIn("additional_programs", result["metrics"])
+            software = cli.get(monitoring + "?programs=true", headers=auth).json()["metrics"]
+            self.assertEqual(software["additional_programs"][0]["user_sid"], OPERATOR_SID)
             self.assertEqual(cli.get(monitoring, headers=auth, params={"programs": True})
                              .json()["metrics"]["programs"][0]["name"], "Тест")
             result = cli.get(path + "/history", headers=auth, params={

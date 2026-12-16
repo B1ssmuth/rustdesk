@@ -154,6 +154,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         'publisher': t('Publisher', 'Издатель'),
         'installed_on': t('Installation date', 'Дата установки'),
         'installer': t('Installer', 'Установщик'),
+        'install_scope': t('Installation scope', 'Область установки'),
         'catalog': t('Catalog', 'Каталог'),
         'catalog_update': t('Available update', 'Доступное обновление'),
         'gpsi': t('Deployment', 'Развёртывание'),
@@ -240,6 +241,14 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           (row[key]?.toString() ?? '').trim().toLowerCase());
 
   Map? _removalOption(Map row) {
+    if (row['package_name'] case final String package) {
+      final matches = _candidates.where((candidate) =>
+          candidate['kind'] == 'appx' &&
+          candidate['user_sid'] == row['user_sid'] &&
+          candidate['package_name'] == package);
+      return matches.length == 1 ? matches.first : null;
+    }
+    if (row['user_sid'] != null && row['scope'] != 'operator') return null;
     final code = _productCode(row);
     final matches = _candidates.where((candidate) =>
         candidate['scope'] == row['scope'] &&
@@ -250,6 +259,18 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
   }
 
   String _removalReason(Map row) {
+    if (row['installer_type'] == 'appx') {
+      return _candidateJob == null
+          ? t('Removal availability has not been verified',
+              'Доступность удаления не проверена')
+          : t('Windows did not confirm a removable Store package for this operator. System, provisioned and managed packages are protected.',
+              'Windows не подтвердила удаляемый пакет Store для этого оператора. Системные, предустановленные и управляемые пакеты защищены.');
+    }
+    if (row['user_sid'] != null && row['scope'] != 'operator') {
+      return t(
+          'This registration needs its owning Windows user and a verified uninstaller.',
+          'Для этой установки нужны её пользователь Windows и проверенный деинсталлятор.');
+    }
     final code = _productCode(row);
     final block = _blocked
         .where((item) =>
@@ -385,32 +406,52 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
 
   Widget _programs(Map metrics) {
     final programs = metrics['programs'] as List?;
+    final additional = metrics['additional_programs'] as List?;
     final personal = [
       for (final item in [..._candidates, ..._blocked])
         if (item['scope'] == 'operator') item,
     ];
-    if (programs == null && personal.isEmpty) {
+    if (programs == null && additional == null && personal.isEmpty) {
       return Center(
           child: Text(
               t('No software inventory.', 'Нет данных об установленном ПО.')));
     }
-    final rows = [...?programs, ...personal]
+    final rows = [
+      ...?programs,
+      for (final item in (additional ?? const []).whereType<Map>())
+        if (!personal.any((own) =>
+            own['user_sid'] == item['user_sid'] &&
+            (_productCode(item).isNotEmpty &&
+                    _productCode(own) == _productCode(item) ||
+                item['package_name'] != null &&
+                    item['package_name'] == own['package_name'])))
+          item,
+      ...personal,
+    ]
         .whereType<Map>()
         .map((entry) => {
               ...entry,
-              'catalog': entry['scope'] == 'operator'
-                  ? t('Personal installation', 'Пользовательская установка')
-                  : entry['in_catalog'] == true
-                      ? t('In catalog', 'В каталоге')
-                      : null,
+              'install_scope':
+                  entry['scope'] == 'operator' || entry['user_sid'] != null
+                      ? [t('Per user', 'Для пользователя'), entry['user_sid']]
+                          .whereType<String>()
+                          .join(' · ')
+                      : t('All users', 'Для всех пользователей'),
+              'catalog': entry['in_catalog'] == true
+                  ? t('In catalog', 'В каталоге')
+                  : null,
               'gpsi': entry['gpsi_history'] == true
                   ? t('GPSI history', 'История GPSI')
                   : null,
-              'installer': entry['product_code'] != null
-                  ? 'MSI'
-                  : _removalOption(entry)?['kind'] == 'exe'
-                      ? 'EXE'
-                      : '—',
+              'installer':
+                  (entry['installer_type'] == 'appx' || entry['kind'] == 'appx')
+                      ? 'MSIX / AppX'
+                      : entry['product_code'] != null
+                          ? 'MSI'
+                          : entry['installer_type'] == 'exe' ||
+                                  _removalOption(entry)?['kind'] == 'exe'
+                              ? 'EXE'
+                              : '—',
             })
         .where((entry) {
       if (_installer != 'all' && entry['installer'] != _installer) return false;
@@ -426,8 +467,6 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         return _ascending ? comparison : -comparison;
       });
     return Column(children: [
-      Text(t('Programs registered for all users in Windows',
-          'Программы, зарегистрированные в Windows для всех пользователей')),
       if (widget.softwareAdmin case final WindowsAdmin admin)
         Wrap(spacing: 8, children: [
           TextButton(
@@ -436,7 +475,8 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                 Text(t('Software operation history', 'История операций с ПО')),
           ),
         ]),
-      if (metrics['programs_truncated'] == true)
+      if (metrics['programs_truncated'] == true ||
+          metrics['additional_programs_truncated'] == true)
         Text(t('The agent returned a partial inventory.',
             'Агент передал неполный список программ.')),
       TextField(
@@ -454,6 +494,8 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                 child: Text(t('All installers', 'Все установщики'))),
             const DropdownMenuItem(value: 'MSI', child: Text('MSI')),
             const DropdownMenuItem(value: 'EXE', child: Text('EXE')),
+            const DropdownMenuItem(
+                value: 'MSIX / AppX', child: Text('MSIX / AppX')),
             DropdownMenuItem(
                 value: '—',
                 child: Text(t('Unknown installer', 'Тип неизвестен'))),

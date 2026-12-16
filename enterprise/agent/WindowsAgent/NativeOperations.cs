@@ -13,9 +13,10 @@ using System.Text.RegularExpressions;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
-sealed class NativeFailure(string code) : Exception
+sealed class NativeFailure(string code, int? windowsError = null) : Exception
 {
     internal string Code { get; } = code;
+    internal int? WindowsError { get; } = windowsError;
 }
 
 static partial class NativeOperations
@@ -543,7 +544,7 @@ static partial class NativeOperations
     private static object Services(JsonElement _)
     {
         var rows = new List<object>();
-        using var configuration = ProcessField(() => Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services"));
+        using var configuration = ProcessField(() => Registry.LocalMachine.OpenSubKey(ServiceRegistryRoot));
         var services = ServiceController.GetServices();
         var metadata = new Dictionary<string, (string? Description, uint? Pid)>(StringComparer.OrdinalIgnoreCase);
         try
@@ -597,12 +598,16 @@ static partial class NativeOperations
         return new { rows, truncated = false };
     }
 
+    internal const string ServiceRegistryRoot = @"SYSTEM\CurrentControlSet\Services";
+
+    internal static string ServiceRegistryPath(string name) => ServiceRegistryRoot + @"\" + name;
+
     private static bool IsProtectedService(string name, string? image, ServiceController controller)
     {
         if (ProtectedServices.Contains(name) || YesDeskBinary.IsMatch(name) || SecurityService.IsMatch(name) ||
             (controller.ServiceType & (ServiceType.Win32OwnProcess | ServiceType.Win32ShareProcess)) == 0)
             return true;
-        using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + name);
+        using var key = Registry.LocalMachine.OpenSubKey(ServiceRegistryPath(name));
         if (key is null || key.GetValue("LaunchProtected") is int launchProtected && launchProtected != 0)
             return true;
         var executable = Executable.Match(Environment.ExpandEnvironmentVariables(image ?? ""));
@@ -630,7 +635,7 @@ static partial class NativeOperations
         finally { foreach (var dependent in dependents) dependent.Dispose(); }
     }
 
-    private static string? ServiceDecision(ServiceController controller, string name, string action, string? mode)
+    private static string? ServiceDecision(ServiceController controller, string name, string action, string? mode, bool executing = false)
     {
         try
         {
@@ -646,15 +651,26 @@ static partial class NativeOperations
                 "mode" => 0x02,
                 _ => 0,
             };
+            if (action is "start" or "restart" && mode == "Disabled")
+            {
+                if (executing) throw new NativeFailure("service_disabled", 1058);
+                return "service_disabled";
+            }
             if (access == 0) return "service_state";
             if ((action is "stop" or "restart") && HasRunningDependents(controller))
                 return "service_dependents";
             using var manager = OpenSCManager(null, null, 1);
-            if (manager.IsInvalid) return "windows_permission";
+            if (manager.IsInvalid)
+            {
+                if (executing) throw new Win32Exception(Marshal.GetLastWin32Error());
+                return "windows_permission";
+            }
             using var handle = OpenService(manager, name, access);
-            return handle.IsInvalid ? "windows_permission" : null;
+            if (!handle.IsInvalid) return null;
+            if (executing) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return "windows_permission";
         }
-        catch (Exception error) when (MissingProcessData(error)) { return "windows_permission"; }
+        catch (Exception error) when (!executing && MissingProcessData(error)) { return "windows_permission"; }
     }
 
     private sealed class ScmHandle() : SafeHandleZeroOrMinusOneIsInvalid(true)
@@ -675,12 +691,12 @@ static partial class NativeOperations
     {
         var name = Text(args, "service", 256);
         if (!ServiceName.IsMatch(name)) throw new InvalidDataException();
-        using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services" + name)
-            ?? throw new NativeFailure("not_found");
-        using var controller = new ServiceController(name);
+        using var key = Registry.LocalMachine.OpenSubKey(ServiceRegistryPath(name))
+            ?? throw new NativeFailure("not_found", 1060);
+        using var controller = new ServiceController { ServiceName = name };
         var path = key.GetValue("ImagePath", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
         if (IsProtectedService(name, path, controller)) throw new NativeFailure("protected");
-        var reason = ServiceDecision(controller, name, operation["service_".Length..], ReadServiceMode(key));
+        var reason = ServiceDecision(controller, name, operation["service_".Length..], ReadServiceMode(key), executing: true);
         if (reason is not null) throw new NativeFailure(reason);
         if (operation == "service_pause")
         {
