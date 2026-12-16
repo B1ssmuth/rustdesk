@@ -48,12 +48,15 @@ class WindowsAdmin {
 
   Future<Map<String, dynamic>> _runNative(
       String operation, Map<String, dynamic> arguments, bool Function()? active,
-      {Future<void> Function(String)? prepare, Future<void>? cancelled}) async {
+      {Future<void> Function(String)? prepare,
+      Future<void>? cancelled,
+      bool maintenance = false}) async {
     if (deviceId == null) throw const WindowsAdminFailure('agent_unsupported');
     if (active?.call() == false) throw const WindowsAdminFailure('cancelled');
     final queued = await request('$_nativePath/jobs', method: 'POST', body: {
       'operation': operation,
       'arguments': arguments,
+      if (maintenance) 'maintenance': true,
       if (const {'file_list', 'file_change', 'file_transfer'}
           .contains(operation))
         'operator_paths': true,
@@ -185,6 +188,12 @@ class WindowsAdmin {
     return native
         ? _runNative(operation, arguments, active)
         : run(operation, asset, arguments);
+  }
+
+  Future<Map<String, dynamic>> runMaintenance(
+      String operation, Map<String, dynamic> arguments) {
+    if (!native) throw const WindowsAdminFailure('agent_unsupported');
+    return _runNative(operation, arguments, null, maintenance: true);
   }
 
   Future<Map<String, dynamic>> run(String operation, String asset,
@@ -507,6 +516,15 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
       'file_scope' => text(
           'YES Desk protects this object or cannot verify its path safely.',
           'Объект защищён политикой YES Desk или его путь нельзя безопасно проверить.'),
+      'maintenance_authorization' => text(
+          'Management could not authorize this maintenance action.',
+          'Не удалось подтвердить разрешение на действие обслуживания.'),
+      'maintenance_unavailable' => text(
+          'The maintenance executor is unavailable.',
+          'Исполнитель обслуживания недоступен.'),
+      'maintenance_replay' => text(
+          'This maintenance job has already been received.',
+          'Это задание обслуживания уже получено.'),
       'windows_permission' => text('Windows denied the operation.',
           'Windows запретила операцию. Проверьте права на целевой машине.'),
       'restart_unsupported' => text(

@@ -938,7 +938,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         row = db.execute(
             """SELECT d.metadata, d.last_heartbeat, m.received_at,
                       CASE WHEN %s THEN m.metrics ELSE m.metrics
-                           - 'programs' - 'additional_programs' - 'additional_programs_truncated'
+                           - 'programs' - 'additional_programs' - 'additional_programs_truncated' - 'additional_programs_status'
                       END AS metrics,
                       COALESCE(d.agent_hash IS NOT NULL
                                AND d.last_heartbeat > now()-interval '2 minutes'

@@ -19,6 +19,7 @@ class _WindowsServicesState extends State<WindowsServices> {
   static const _asset = 'yesdesk-windows-services.ps1';
   List<Map> _rows = [];
   Set<String> _allowed = {};
+  Map _maintenance = {};
   String _query = '';
   String? _state;
   bool _onlyManaged = false;
@@ -54,7 +55,8 @@ class _WindowsServicesState extends State<WindowsServices> {
     }
   }
 
-  Future<void> _run(String operation, [Map<String, dynamic>? args]) async {
+  Future<void> _run(String operation,
+      [Map<String, dynamic>? args, bool maintenance = false]) async {
     if (_busy || !_active) return;
     setState(() {
       _busy = true;
@@ -62,7 +64,9 @@ class _WindowsServicesState extends State<WindowsServices> {
     });
     try {
       if (args != null) {
-        final response = await widget.admin.run(operation, _asset, args);
+        final response = maintenance
+            ? await widget.admin.runMaintenance(operation, args)
+            : await widget.admin.run(operation, _asset, args);
         if (response['changed'] != true) {
           throw StateError(t('Windows did not confirm the change.',
               'Windows не подтвердила изменение.'));
@@ -83,6 +87,7 @@ class _WindowsServicesState extends State<WindowsServices> {
         _truncated = response['truncated'] == true;
         final allowed = response['allowed'];
         _allowed = allowed is List ? allowed.whereType<String>().toSet() : {};
+        _maintenance = response['maintenance'] as Map? ?? {};
         _lastUpdated = DateTime.now();
       });
     } catch (error) {
@@ -105,31 +110,53 @@ class _WindowsServicesState extends State<WindowsServices> {
         'Disabled': t('Disable startup', 'Отключить запуск'),
       };
 
+  bool _isMode(String action) =>
+      ['Automatic', 'DelayedAuto', 'Manual', 'Disabled'].contains(action);
+
+  String _operation(String action) =>
+      _isMode(action) ? 'service_mode' : 'service_$action';
+
+  bool _canMaintain(Map row, String action) =>
+      (_maintenance[row['name'].toString().toLowerCase()] as List?)
+          ?.contains(_operation(action)) ==
+      true;
+
   Future<void> _confirm(Map row, String action) async {
-    final confirmed = await showDialog<bool>(
+    final personal = _canAct(row, action);
+    final maintenance = _canMaintain(row, action);
+    final choice = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(_actions[action]!),
         content: Text('${row['display']} (${row['name']})'),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => Navigator.pop(context),
             child: Text(t('Cancel', 'Отмена')),
           ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(t('Confirm', 'Подтвердить')),
-          ),
+          if (personal)
+            FilledButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(maintenance
+                  ? t('Personal access', 'Личный доступ')
+                  : t('Confirm', 'Подтвердить')),
+            ),
+          if (maintenance)
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(t('Device maintenance', 'Обслуживание устройства')),
+            ),
         ],
       ),
     );
-    if (!_active || confirmed != true) return;
-    final mode =
-        ['Automatic', 'DelayedAuto', 'Manual', 'Disabled'].contains(action);
-    await _run(mode ? 'service_mode' : 'service_$action', {
-      'service': row['name'],
-      if (mode) 'mode': action,
-    });
+    if (!_active || choice == null) return;
+    await _run(
+        _operation(action),
+        {
+          'service': row['name'],
+          if (_isMode(action)) 'mode': action,
+        },
+        choice);
   }
 
   String _stateLabel(Object? state) => switch (state) {
@@ -195,7 +222,8 @@ class _WindowsServicesState extends State<WindowsServices> {
     final rows = _rows
         .where((row) =>
             (!_onlyManaged ||
-                _actions.keys.any((action) => _canAct(row, action))) &&
+                _actions.keys.any((action) =>
+                    (_canAct(row, action) || _canMaintain(row, action)))) &&
             (switch (_state) {
               null => true,
               'Auto' => ['Auto', 'DelayedAuto'].contains(row['mode']),
@@ -338,7 +366,9 @@ class _WindowsServicesState extends State<WindowsServices> {
                     value: 'properties',
                     child: Text(t('Properties', 'Свойства'))),
                 for (final action in actions.entries)
-                  if (_error == null && _canAct(row, action.key))
+                  if (_error == null &&
+                      (_canAct(row, action.key) ||
+                          _canMaintain(row, action.key)))
                     PopupMenuItem(value: action.key, child: Text(action.value)),
               ],
             );

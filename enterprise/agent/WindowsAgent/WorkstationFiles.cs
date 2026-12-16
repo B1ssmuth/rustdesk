@@ -14,7 +14,7 @@ static partial class NativeOperations
     private const uint ReadData = 1, WriteData = 2, AddDirectory = 4, ReadAttributes = 0x80, DeleteAccess = 0x10000;
     private const uint ShareRead = 1;
     private const FileAttributes DirectoryAttributes = FileAttributes.Directory | FileAttributes.ReparsePoint;
-    private const FileAttributes BlockedAttributes = FileAttributes.ReparsePoint | FileAttributes.System | FileAttributes.Device;
+    private const FileAttributes BlockedAttributes = FileAttributes.ReparsePoint | FileAttributes.Device;
     private static readonly HashSet<string> ProtectedFileNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "Windows", "WinNT", "Windows.old", "WindowsApps", "YESDesk", "YES Desk", "YESDeskAgent", "YES Desk Agent", "RustDesk",
@@ -119,7 +119,6 @@ static partial class NativeOperations
         public bool Directory => (Attributes & FileAttributes.Directory) != 0;
         public bool Readable => ValidManagedFileComponent(Name) && !ProtectedManagedFileComponent(Name) &&
             (Attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) == 0;
-        public bool Allowed => Readable && (Attributes & FileAttributes.System) == 0;
     }
 
     private static object ListManagedFiles(JsonElement args, long expires)
@@ -168,7 +167,7 @@ static partial class NativeOperations
                 modified = Stamp(DateTime.FromFileTimeUtc(entry.Modified)),
                 browse = entry.Directory && ValidManagedFileComponent(entry.Name) &&
                     (entry.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) == 0,
-                operable = !restricted && entry.Allowed &&
+                operable = !restricted && entry.Readable &&
                     (components.GetArrayLength() != 0 || !ProtectedVolumeContainers.Contains(entry.Name)),
                 readable = !restricted && !entry.Directory && entry.Readable,
                 hidden = (entry.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0,
@@ -183,7 +182,7 @@ static partial class NativeOperations
         public SafeFileHandle Handle => pins[^1];
         public bool Contains(ManagedFileInfo file) => pins.Any(pin =>
         {
-            var info = InspectManagedFile(pin, allowSystem: true);
+            var info = InspectManagedFile(pin);
             return info.Volume == file.Volume && info.IndexHigh == file.IndexHigh && info.IndexLow == file.IndexLow;
         });
         public void Dispose()
@@ -213,7 +212,7 @@ static partial class NativeOperations
             {
                 EnsureJobCurrent(expires);
                 pins.Add(OpenFileRelative(pins[^1], segments[i]!, ReadAttributes |
-                    (i == segments.Length - 1 ? access : 0), directory: true, share: 3, allowSystem: true));
+                    (i == segments.Length - 1 ? access : 0), directory: true, share: 3));
             }
             return new(pins);
         }
@@ -231,6 +230,12 @@ static partial class NativeOperations
             "rename" or "copy" or "move" => ValidManagedFileComponent(destination),
             _ => false,
         };
+
+    internal static uint ManagedSourceAccess(string action, bool directory, bool recursive, bool crossVolume) =>
+        ReadAttributes |
+        (action == "copy" || action == "move" && crossVolume ||
+         directory && (recursive || action is "rename" or "move") ? ReadData : 0) |
+        (action == "copy" ? 0 : DeleteAccess);
 
     private static async Task<object> ChangeManagedFile(Uri root, string token, NativeJobs.Job job, CancellationToken stop)
     {
@@ -257,7 +262,7 @@ static partial class NativeOperations
         var drive = Text(args, "drive", 1);
         var otherDrive = args.TryGetProperty("destination_drive", out var letter) ? letter.GetString() : drive;
         using var parent = PinManagedDirectory(drive, components,
-            action == "mkdir" ? AddDirectory : action == "rename" ? WriteData | AddDirectory : 0, job.Expires);
+            action == "mkdir" ? AddDirectory : 0, job.Expires);
         if (action == "mkdir")
         {
             await AuthorizeFileCommit(root, token, job, "change-commit", stop);
@@ -266,13 +271,22 @@ static partial class NativeOperations
             return new { changed = true };
         }
 
-        using var other = hasDestination ? PinManagedDirectory(otherDrive, targetFolder, WriteData | AddDirectory, job.Expires) : null;
-        var read = action is "copy" or "move" || recursive ? ReadData : 0;
-        using var entry = OpenFileRelative(parent.Handle, name, ReadAttributes | read |
-            (action == "copy" ? 0 : DeleteAccess));
+        // Open the source metadata before asking for operation-specific rights.
+        // Keep it pinned and compare identity after opening the operation handle.
+        using var metadata = OpenFileRelative(parent.Handle, name, ReadAttributes, share: 7);
+        var observed = InspectManagedFile(metadata);
+        var isDirectory = ((FileAttributes)observed.Attributes & FileAttributes.Directory) != 0;
+        var destinationAccess = isDirectory ? AddDirectory : WriteData;
+        using var other = action == "rename"
+            ? PinManagedDirectory(drive, components, destinationAccess, job.Expires)
+            : hasDestination ? PinManagedDirectory(otherDrive, targetFolder, destinationAccess, job.Expires) : null;
+        var crossVolume = hasDestination && InspectManagedFile(other!.Handle).Volume != observed.Volume;
+        using var entry = OpenFileRelative(parent.Handle, name,
+            ManagedSourceAccess(action, isDirectory, recursive, crossVolume));
         var info = InspectManagedFile(entry);
-        var crossVolume = other is not null &&
-            (otherDrive != drive || InspectManagedFile(other.Handle, allowSystem: true).Volume != info.Volume);
+        if (info.Volume != observed.Volume || info.IndexHigh != observed.IndexHigh || info.IndexLow != observed.IndexLow)
+            throw new NativeFailure("file_changed");
+        metadata.Dispose();
         if (other is not null && other.Contains(info)) throw new NativeFailure("file_conflict");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
         deadline.CancelAfter(TimeSpan.FromSeconds(45));
@@ -284,10 +298,9 @@ static partial class NativeOperations
             scanned.ReleaseChildren();
             await AuthorizeFileCommit(root, token, job, "change-commit", deadline.Token);
             budget.Check();
-            RenameManagedFile(entry, other?.Handle ?? parent.Handle, destination!);
+            RenameManagedFile(entry, other!.Handle, destination!);
             return new { changed = true };
         }
-        var isDirectory = ((FileAttributes)info.Attributes & FileAttributes.Directory) != 0;
         if (isDirectory && !recursive)
         {
             if (action != "delete") throw new NativeFailure("file_unsupported");
@@ -404,7 +417,7 @@ static partial class NativeOperations
         EnsureJobCurrent(job.Expires);
         if (direction == "download")
         {
-            using var handle = OpenFileRelative(parent.Handle, name, ReadAttributes | ReadData, directory: false, allowSystem: true);
+            using var handle = OpenFileRelative(parent.Handle, name, ReadAttributes | ReadData, directory: false);
             using var source = FileContent(handle, FileAccess.Read);
             if (source.Length > limit) throw new NativeFailure("file_too_large");
             using var request = Request(HttpMethod.Post, "download");
@@ -572,9 +585,9 @@ static partial class NativeOperations
                 foreach (var entry in EnumerateManagedDirectory(handle))
                 {
                     budget.Check();
-                    if (!entry.Allowed) throw new NativeFailure("file_scope");
-                    var child = OpenFileRelative(handle, entry.Name, ReadAttributes | ReadData |
-                        (delete ? DeleteAccess : 0));
+                    if (!entry.Readable) throw new NativeFailure("file_scope");
+                    var child = OpenFileRelative(handle, entry.Name, ReadAttributes |
+                        (entry.Directory || copy ? ReadData : 0) | (delete ? DeleteAccess : 0));
                     try
                     {
                         node.Children.Add(ReadManagedTree(child, entry.Name, delete, copy, budget, depth + 1));
@@ -817,7 +830,7 @@ static partial class NativeOperations
     }
 
     private static SafeFileHandle OpenFileRelative(SafeFileHandle? parent, string name, uint access,
-        bool? directory = null, bool create = false, uint share = ShareRead, bool allowSystem = false)
+        bool? directory = null, bool create = false, uint share = ShareRead)
     {
         var text = Marshal.StringToHGlobalUni(name);
         var ptr = Marshal.AllocHGlobal(Marshal.SizeOf<ManagedUnicodeString>());
@@ -844,7 +857,7 @@ static partial class NativeOperations
             try
             {
                 CheckManagedStatus(status);
-                InspectManagedFile(file, allowSystem: allowSystem || parent is null);
+                InspectManagedFile(file);
                 return file;
             }
             catch
@@ -861,11 +874,10 @@ static partial class NativeOperations
         }
     }
 
-    private static ManagedFileInfo InspectManagedFile(SafeFileHandle file, bool allowSystem = false)
+    private static ManagedFileInfo InspectManagedFile(SafeFileHandle file)
     {
-        var blocked = allowSystem ? BlockedAttributes & ~FileAttributes.System : BlockedAttributes;
         if (file.IsInvalid || !ReadManagedFileInfo(file, out var info) ||
-            ((FileAttributes)info.Attributes & blocked) != 0 ||
+            ((FileAttributes)info.Attributes & BlockedAttributes) != 0 ||
             ((FileAttributes)info.Attributes & FileAttributes.Directory) == 0 && info.Links != 1)
             throw new NativeFailure("file_scope");
         return info;

@@ -250,7 +250,7 @@ static partial class NativeOperations
                             if (ProcessField<bool?>(() => Restartable(path, approvedRestarts)) == true)
                             {
                                 var command = ProcessField(() => entry["CommandLine"] as string);
-                                restartReason = BareCommand(command, path!) && HasRestartContext(handle, actualSession)
+                                restartReason = RestartArguments(command, path!) is not null && HasRestartContext(handle, actualSession)
                                     ? null : "restart_context";
                             }
                         }
@@ -348,6 +348,30 @@ static partial class NativeOperations
             executable.Equals(Path.GetFileName(path), StringComparison.OrdinalIgnoreCase);
     }
 
+    private static string[]? RestartArguments(string? command, string path)
+    {
+        if (BareCommand(command, path)) return [];
+        if (command is not { Length: > 0 and <= 4096 } || command.Any(char.IsControl)) return null;
+        var vector = CommandLineToArgv(command, out var length);
+        if (vector == IntPtr.Zero) return null;
+        try
+        {
+            if (length is < 2 or > 32) return null;
+            var image = Marshal.PtrToStringUni(Marshal.ReadIntPtr(vector));
+            if (!string.Equals(path, image, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(Path.GetFileName(path), image, StringComparison.OrdinalIgnoreCase)) return null;
+            var args = new string[length - 1];
+            for (var index = 1; index < length; index++)
+            {
+                var value = Marshal.PtrToStringUni(Marshal.ReadIntPtr(vector, index * IntPtr.Size));
+                if (value is null || value.Any(char.IsControl)) return null;
+                args[index - 1] = value;
+            }
+            return args;
+        }
+        finally { LocalFree(vector); }
+    }
+
     private static object Stop(JsonElement args, bool restart)
     {
         var pid = (uint)(Number(args, "pid", 5, int.MaxValue) ?? throw new InvalidDataException());
@@ -362,8 +386,9 @@ static partial class NativeOperations
             using var query = Query($"SELECT CommandLine FROM Win32_Process WHERE ProcessId={pid}");
             using var rows = query.Get();
             using var row = rows.Cast<ManagementObject>().SingleOrDefault();
-            if (!BareCommand(row?["CommandLine"] as string, path!)) throw new NativeFailure("restart_context");
-            return Restart(handle, session, path!);
+            var launchArguments = RestartArguments(row?["CommandLine"] as string, path!)
+                ?? throw new NativeFailure("restart_context");
+            return Restart(handle, session, path!, launchArguments);
         }
         Terminate(handle);
         return new { stopped = true };
@@ -431,7 +456,7 @@ static partial class NativeOperations
                 group.IsWellKnown(WellKnownSidType.RemoteLogonIdSid)) == true;
     }
 
-    private static object Restart(SafeProcessHandle process, uint session, string path)
+    private static object Restart(SafeProcessHandle process, uint session, string path, string[] arguments)
     {
         if (!OpenProcessToken(process, 0xA, out var token))
             throw new NativeFailure("restart_context");
@@ -457,7 +482,8 @@ static partial class NativeOperations
                             Size = Marshal.SizeOf<StartupInfo>(),
                             Desktop = @"winsta0\default",
                         };
-                        if (!CreateProcessAsUser(primary, path, new StringBuilder(QuoteInstallerArgument(path)),
+                        var command = new StringBuilder(string.Join(' ', new[] { path }.Concat(arguments).Select(QuoteInstallerArgument)));
+                        if (!CreateProcessAsUser(primary, path, command,
                             IntPtr.Zero, IntPtr.Zero, false, 0x404, environment,
                             Path.GetDirectoryName(path), ref startup, out var child))
                             throw new NativeFailure("restart_launch_failed");
@@ -686,6 +712,26 @@ static partial class NativeOperations
 
     [DllImport("advapi32.dll")]
     private static extern bool CloseServiceHandle(IntPtr handle);
+
+    internal static object ExecuteMaintenanceService(string operation, JsonElement arguments)
+    {
+        if (operation is not ("service_start" or "service_stop" or "service_restart" or "service_mode"))
+            throw new InvalidDataException();
+        var args = Arguments(arguments, "service", "mode");
+        if (args.TryGetProperty("mode", out _) != (operation == "service_mode"))
+            throw new InvalidDataException();
+        using var executor = WindowsIdentity.GetCurrent();
+        if (!executor.IsSystem) throw new NativeFailure("maintenance_authorization");
+        var name = Text(args, "service", 256);
+        if (!ServiceName.IsMatch(name)) throw new InvalidDataException();
+        using var configuration = Registry.LocalMachine.OpenSubKey(ServiceRegistryPath(name))
+            ?? throw new NativeFailure("not_found", 1060);
+        using var parameters = configuration.OpenSubKey("Parameters");
+        if (!TrustedRegistryEntry(configuration) || parameters is not null && !TrustedRegistryEntry(parameters))
+            throw new NativeFailure("maintenance_authorization");
+        return new { changed = true, service_result = ChangeService(operation, args),
+            executor_sid = executor.User!.Value, executor_context = "maintenance" };
+    }
 
     private static object ChangeService(string operation, JsonElement args)
     {

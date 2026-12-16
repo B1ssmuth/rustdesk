@@ -17,13 +17,13 @@ if (args is ["--version"])
     Console.WriteLine($"YES Desk Windows Agent {AgentService.Version}");
     return;
 }
-ServiceBase.Run(new AgentService());
+ServiceBase.Run(args is ["--maintenance-service"] ? MaintenanceService.Create(AgentService.Root, AgentService.EnsureStateDirectory) : new AgentService());
 
 sealed class AgentService : ServiceBase
 {
     internal const string Version = "4.5.8";
     private const string CorporateSessionKey = @"SOFTWARE\YES Apart\YES Desk\CorporateSession";
-    private static readonly string Root = Path.Combine(
+    internal static readonly string Root = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "YESDeskAgent");
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
@@ -195,9 +195,11 @@ sealed class AgentService : ServiceBase
                         && sizes.ValueKind == JsonValueKind.True;
                     var expandedPrograms = body.RootElement.TryGetProperty("software_expanded_inventory", out var expanded)
                         && expanded.ValueKind == JsonValueKind.True;
+                    var additionalStatus = body.RootElement.TryGetProperty("software_additional_status", out var inventoryStatus)
+                        && inventoryStatus.ValueKind == JsonValueKind.True;
                     nextMonitoring = Environment.TickCount64 + await ReportMonitoringAsync(
                         client, config, guid, token, long.Parse(machine[2]), machine[4], softwareIdentity,
-                        installerEvents, nativeMetrics, programSizes, expandedPrograms, stop.Token);
+                        installerEvents, nativeMetrics, programSizes, expandedPrograms, additionalStatus, stop.Token);
                 }
                 if (verifiedIdentity is not null)
                     native = (Endpoint(config, $"{guid}/native-windows/"), guid, token);
@@ -259,7 +261,7 @@ sealed class AgentService : ServiceBase
 
     private async Task<int> ReportMonitoringAsync(HttpClient client, Config config, Guid guid,
         string token, long ramBytes, string manufacturer, bool softwareIdentity, bool installerEvents, bool nativeMetrics,
-        bool programSizes, bool expandedPrograms, CancellationToken cancel)
+        bool programSizes, bool expandedPrograms, bool additionalStatus, CancellationToken cancel)
     {
         try
         {
@@ -271,6 +273,8 @@ sealed class AgentService : ServiceBase
             var report = Monitoring.Collect(guid, ramBytes, manufacturer, batch, scanPrograms, Json, nativeMetrics, programSizes, expandedPrograms);
             var payload = JsonSerializer.SerializeToNode(report, Json)!.AsObject();
             if (!nativeMetrics) payload.Remove("network_interfaces");
+            if (!additionalStatus) payload.Remove("additional_programs_status");
+            var additionalFailed = payload["additional_programs_status"]?.GetValue<string>() == "failed";
             if (!expandedPrograms)
             {
                 payload.Remove("additional_programs");
@@ -301,7 +305,7 @@ sealed class AgentService : ServiceBase
             if (response.IsSuccessStatusCode)
             {
                 installerCursor = lastInstallerEvent;
-                if (scanPrograms) nextProgramScan = Environment.TickCount64 + 600000;
+                if (scanPrograms) nextProgramScan = Environment.TickCount64 + (additionalFailed ? 60_000 : 600_000);
                 var acknowledged = batch.ToHashSet();
                 lock (sessionLock)
                     while (usageEvents.TryPeek(out var entry) && acknowledged.Contains(entry))
@@ -356,7 +360,7 @@ sealed class AgentService : ServiceBase
     private static readonly SecurityIdentifier SystemSid = new("S-1-5-18");
     private static readonly SecurityIdentifier AdminSid = new("S-1-5-32-544");
 
-    private static void EnsureStateDirectory()
+    internal static void EnsureStateDirectory()
     {
         var directory = new DirectoryInfo(Root);
         if (!directory.Exists)

@@ -16,6 +16,12 @@
           <File Id="AgentExe" Source="$(var.AgentOutput)\YesDeskAgent.exe" KeyPath="yes" />
           <ServiceInstall Id="InstallAgent" Name="YESDeskAgent" DisplayName="YES Desk Inventory Agent"
                           Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" />
+          <ServiceInstall Id="InstallMaintenance" Name="YESDeskMaintenance" DisplayName="YES Desk Maintenance Executor"
+                          Type="ownProcess" Start="demand" ErrorControl="normal" Account="LocalSystem"
+                          Arguments="--maintenance-service" />
+          <ServiceControl Id="ControlMaintenance" Name="YESDeskMaintenance" Stop="both" Remove="uninstall" Wait="yes" />
+          <RegistryValue Root="HKLM" Key="SOFTWARE\YES Apart\YES Desk\Maintenance"
+                         Name="PublicKey" Type="string" Value="$(var.MaintenancePublicKey)" />
           <ServiceControl Id="ControlAgent" Name="YESDeskAgent" Start="install" Stop="both"
                           Remove="uninstall" Wait="yes" />
         </Component>

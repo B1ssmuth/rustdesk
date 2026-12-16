@@ -7,6 +7,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../WindowsAgent/NativeJobs.cs" Link="NativeJobs.cs" />
+    <Compile Include="../WindowsAgent/MaintenanceService.cs" Link="MaintenanceService.cs" />
     <Compile Include="../WindowsAgent/Monitoring.cs" Link="Monitoring.cs" />
     <Compile Include="../WindowsAgent/NativeOperations.cs" Link="NativeOperations.cs" />
     <Compile Include="../WindowsAgent/Wts.cs" Link="Wts.cs" />

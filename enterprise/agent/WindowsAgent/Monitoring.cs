@@ -71,6 +71,8 @@ internal static class Monitoring
             ProgramsTruncated = truncated,
             AdditionalPrograms = BoundedPrograms(additionalPrograms, json, out var additionalTruncated),
             AdditionalProgramsTruncated = additionalTruncated,
+            AdditionalProgramsStatus = scanPrograms && expandedPrograms
+                ? additionalPrograms is null ? "failed" : "complete" : null,
             UsageEvents = usageEvents,
         };
     }
@@ -169,7 +171,7 @@ internal static class Monitoring
                         RegistryView.Registry32, account, entries, true, true);
             }
         }
-        entries.AddRange(Read(() => ReadPackagedApplications(checkProvisioning: false)) ?? []);
+        entries.AddRange(ReadPackagedApplications(checkProvisioning: false));
         // Per-user registrations are often mirrored in both views. Keep separate owners and versions.
         return entries.DistinctBy(entry => (entry.UserSid, entry.PackageName, entry.ProductCode,
                 entry.Name.ToUpperInvariant(), entry.Version, entry.Publisher, entry.InstallerType, entry.RegistrationIdentity))
@@ -181,8 +183,24 @@ internal static class Monitoring
         if (value is not { Length: > 0 and <= 184 } ||
             !(value.StartsWith("S-1-5-21-", StringComparison.Ordinal) ||
               value.StartsWith("S-1-12-1-", StringComparison.Ordinal))) return false;
-        return value[2..].All(ch => char.IsAsciiDigit(ch) || ch == '-') &&
-            !value.Contains("--", StringComparison.Ordinal) && char.IsAsciiDigit(value[^1]);
+        var fields = value.Split('-');
+        return fields.Length == 8 && fields.Skip(4).All(field =>
+            uint.TryParse(field, NumberStyles.None, CultureInfo.InvariantCulture, out _));
+    }
+
+    internal static string? PackageOwnerSid(string? value)
+    {
+        if (value is null || value.Length > 512) return null;
+        // The AppX provider can append the account display label after the SID.
+        // Match only the SID in the first field and validate the entire suffix.
+        var decorated = value.IndexOf(" [", StringComparison.Ordinal);
+        if (decorated >= 0)
+        {
+            if (!value.EndsWith(']') || value.AsSpan(decorated + 2, value.Length - decorated - 3)
+                .IndexOfAny("[]\r\n") >= 0) return null;
+            value = value[..decorated];
+        }
+        return ValidProfileSid(value) ? value : null;
     }
 
     internal static ProgramEntry[] RemovableStorePackages()
@@ -211,21 +229,26 @@ internal static class Monitoring
             $packages = @(Appx\Get-AppxPackage -AllUsers -PackageTypeFilter Main |
               ForEach-Object {
                 $package = $_
+                if ($package.IsFramework -or $package.IsResourcePackage -or $package.IsBundle) { return }
                 if ($checkProvisioning -and
                     ($package.NonRemovable -ne $false -or [string]$package.SignatureKind -ne 'Store' -or
-                     $package.IsFramework -or $package.IsResourcePackage -or $package.Name -in $provisioned)) {
+                     $package.Name -in $provisioned)) {
                   return
                 }
                 foreach ($user in $package.PackageUserInformation) {
                   if ([string]$user.InstallState -eq 'Installed') {
+                    $owner = $user.UserSecurityId
+                    if ($owner -is [System.Security.Principal.SecurityIdentifier]) {
+                      $owner = $owner.Value
+                    }
                     [pscustomobject]@{
                       name = [string]$package.Name; version = [string]$package.Version
                       publisher = [string]$package.Publisher; architecture = [string]$package.Architecture
-                      sid = [string]$user.UserSecurityId; package = [string]$package.PackageFullName
+                      sid = [string]$owner; package = [string]$package.PackageFullName
                     }
                   }
                 }
-              } | Select-Object -First 2048)
+              } | Select-Object -First 2049)
             ConvertTo-Json -InputObject $packages -Compress
             """;
         var startInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,
@@ -240,30 +263,47 @@ internal static class Monitoring
                 (checkProvisioning ? "$checkProvisioning = $true\n" : "$checkProvisioning = $false\n") + script)) })
             startInfo.ArgumentList.Add(argument);
         using var child = Process.Start(startInfo);
-        if (child is null) return [];
+        if (child is null) throw new InvalidOperationException("AppX collector did not start.");
         var output = child.StandardOutput.ReadToEndAsync();
         var errors = child.StandardError.ReadToEndAsync();
         if (!child.WaitForExit(8_000))
         {
             child.Kill();
-            return [];
+            throw new InvalidOperationException("AppX collection timed out.");
         }
-        if (child.ExitCode != 0 || !Task.WaitAll([output, errors], 1000)) return [];
-        var text = output.GetAwaiter().GetResult().TrimStart('\uFEFF');
-        if (text.Length == 0) return [];
+        if (child.ExitCode != 0 || !Task.WaitAll([output, errors], 1000))
+            throw new InvalidOperationException("AppX collection failed.");
+        return ParsePackagedApplications(output.GetAwaiter().GetResult().TrimStart('\uFEFF'));
+    }
+
+    internal static ProgramEntry[] ParsePackagedApplications(string text)
+    {
         using var document = JsonDocument.Parse(text);
-        var packages = document.RootElement.ValueKind == JsonValueKind.Array
-            ? document.RootElement.EnumerateArray().ToArray() : [document.RootElement];
+        if (document.RootElement.ValueKind != JsonValueKind.Array || document.RootElement.GetArrayLength() > 2048)
+            throw new JsonException("Expected an AppX result array.");
         var entries = new List<ProgramEntry>();
-        foreach (var item in packages)
+        var unknownOwner = false;
+        foreach (var item in document.RootElement.EnumerateArray())
         {
-            var name = Text(item.GetProperty("name").GetString());
-            var sid = item.GetProperty("sid").GetString();
-            var package = Text(item.GetProperty("package").GetString());
-            if (name is null || !ValidProfileSid(sid) || package is null) continue;
-            entries.Add(new ProgramEntry(name, Text(item.GetProperty("version").GetString()),
-                Text(item.GetProperty("publisher").GetString()), null,
-                item.GetProperty("architecture").GetString() switch
+            if (item.ValueKind != JsonValueKind.Object)
+                throw new JsonException("Invalid AppX registration.");
+            var name = Text(AppxString(item, "name"));
+            var rawSid = AppxString(item, "sid");
+            var sid = PackageOwnerSid(rawSid);
+            var package = Text(AppxString(item, "package"));
+            if (sid is null)
+            {
+                // AppX also reports service/system registrations outside user inventory.
+                // An unrecognized user-shaped identity must not erase the last snapshot.
+                unknownOwner |= rawSid is null || !rawSid.StartsWith("S-1-", StringComparison.Ordinal) ||
+                    rawSid.StartsWith("S-1-5-21-", StringComparison.Ordinal) ||
+                    rawSid.StartsWith("S-1-12-1-", StringComparison.Ordinal);
+                continue;
+            }
+            if (name is null || package is null) throw new JsonException("Incomplete AppX registration.");
+            entries.Add(new ProgramEntry(name, Text(AppxString(item, "version")),
+                Text(AppxString(item, "publisher")), null,
+                AppxString(item, "architecture") switch
                 {
                     "X86" or "Arm" => "32",
                     "X64" or "Arm64" => "64",
@@ -271,8 +311,13 @@ internal static class Monitoring
                 },
                 null, null, "appx", sid, package));
         }
-        return entries.ToArray();
+        if (unknownOwner) throw new JsonException("AppX returned an invalid user registration.");
+        return entries.DistinctBy(entry => (entry.UserSid, entry.PackageName)).ToArray();
     }
+
+    private static string? AppxString(JsonElement item, string name) =>
+        item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString() : null;
 
     private static IEnumerable<string[]> Wmi(string query, params string[] fields)
     {

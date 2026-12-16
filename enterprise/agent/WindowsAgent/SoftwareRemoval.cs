@@ -35,12 +35,12 @@ static partial class NativeOperations
         using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
         using var rules = machine.OpenSubKey(RemovalPolicy);
         var products = new List<RemovalProduct>();
-        if (rules is null) return products;
+        if (rules is null || !TrustedRegistryEntry(rules)) return products;
         foreach (var id in rules.GetSubKeyNames().Take(128))
         {
             if (!Guid.TryParseExact(id, "D", out _)) continue;
             using var rule = rules.OpenSubKey(id);
-            if (rule is null || rule.GetValue("ConfirmedNonGpsi") is not 1) continue;
+            if (rule is null || !TrustedRegistryEntry(rule) || rule.GetValue("ConfirmedNonGpsi") is not 1) continue;
             var view = rule.GetValue("RegistryView") switch
             {
                 32 => RegistryView.Registry32,
@@ -131,9 +131,10 @@ static partial class NativeOperations
     }
 
     private sealed record RemovalBlock(string Name, string Version, string Publisher, string Reason,
-        Guid? ProductCode, string? Scope = null);
+        Guid? ProductCode, string? Scope = null, string? ApprovalTarget = null);
 
-    private static IList<RemovalProduct> ReadRemovalPolicy(string? target = null, List<RemovalBlock>? blocked = null)
+    private static IList<RemovalProduct> ReadRemovalPolicy(string? target = null, List<RemovalBlock>? blocked = null,
+        bool explainApproval = false, string? approvedTarget = null)
     {
         var products = new Dictionary<(RegistryView, string), RemovalProduct>();
         var blockedProducts = new HashSet<Guid>();
@@ -176,7 +177,9 @@ static partial class NativeOperations
                     }
                     // MSI executes the machine registration by ProductCode. No command or path
                     // from the uninstall tree is used. EXE removals still require the trusted root.
-                    if (!TrustedRegistryEntry(entry, protectsChildren: false) || !msi && !trustedRoot)
+                    var trustedRegistration = TrustedRegistryEntry(entry, protectsChildren: false) &&
+                        (msi || trustedRoot);
+                    if (!trustedRegistration && (msi || !explainApproval && approvedTarget is null))
                     {
                         if (product.HasValue) blockedProducts.Add(guid);
                         blocked?.Add(new(name, version, publisher, "untrusted_registration", product));
@@ -190,6 +193,29 @@ static partial class NativeOperations
                     }
                     if (name.Length > 256 || version.Length > 128 || publisher.Length > 256) continue;
                     var blockReason = msi ? "msi_identity" : "no_verified_uninstaller";
+                    if (!trustedRegistration)
+                    {
+                        // A writable registration can identify a candidate, but cannot authorize it.
+                        // Only the exact fingerprint independently approved for this device is usable.
+                        var command = RegisteredQuietUninstaller(entry, out blockReason);
+                        if (command is null)
+                        {
+                            blocked?.Add(new(name, version, publisher, blockReason, null));
+                            continue;
+                        }
+                        using var image = new FileStream(command.Value.Executable, FileMode.Open, FileAccess.Read, FileShare.Read);
+                        if (image.Length > 256L * 1024 * 1024) continue;
+                        var hash = Convert.ToHexString(SHA256.HashData(image));
+                        var fingerprint = Fingerprint(["approved-registered-exe-v1", view.ToString(), key,
+                            name, version, publisher, command.Value.Executable, hash, .. command.Value.Arguments]);
+                        if (fingerprint == approvedTarget)
+                            products[(view, key.ToUpperInvariant())] = new(fingerprint, name, version, publisher,
+                                "exe", null, view, key, command.Value.Executable, command.Value.Arguments, hash);
+                        else if (explainApproval)
+                            blocked?.Add(new(name, version, publisher, "removal_approval_required", null,
+                                ApprovalTarget: fingerprint));
+                        continue;
+                    }
                     if (installedMsi)
                     {
                         var id = Fingerprint(["msi-machine", guid.ToString("D"), msiVersion ?? version]);
@@ -468,10 +494,10 @@ static partial class NativeOperations
         return false;
     }
 
-    private static bool TrustedWriter(SecurityIdentifier? sid) =>
-        sid is not null && (sid.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
-            sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid) ||
-            sid.Value == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
+    private static bool TrustedWriter(SecurityIdentifier? sid) => TrustedWriterSid(sid?.Value);
+
+    internal static bool TrustedWriterSid(string? sid) => sid is
+        "S-1-5-18" or "S-1-5-32-544" or "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
     [DllImport("shell32.dll", EntryPoint = "CommandLineToArgvW", CharSet = CharSet.Unicode)]
     private static extern IntPtr CommandLineToArgv(string command, out int argc);
@@ -487,7 +513,8 @@ static partial class NativeOperations
             throw new InvalidDataException();
         var fileReasons = args.TryGetProperty("file_reasons", out _);
         List<RemovalBlock>? blocked = args.TryGetProperty("explain", out _) ? [] : null;
-        var machine = ReadRemovalPolicy(blocked: blocked);
+        var machine = ReadRemovalPolicy(blocked: blocked,
+            explainApproval: args.TryGetProperty("explain_approval", out var approval) && approval.GetBoolean());
         var personal = operatorSid is null ? [] : ReadOperatorMsi(operatorSid, blocked)
             .Concat(ReadOperatorAppx(operatorSid));
         var rows = personal.Concat(machine).Take(256).Select(product => product.Scope is null
@@ -504,6 +531,8 @@ static partial class NativeOperations
             blocked = blocked.Distinct().Take(256).Select(item =>
             {
                 var reason = !fileReasons && item.Reason == "unverified_uninstaller_file" ? "no_verified_uninstaller" : item.Reason;
+                if (item.ApprovalTarget is not null)
+                    return (object)new { item.Name, item.Version, item.Publisher, item.ProductCode, reason, item.ApprovalTarget };
                 return item.Scope is null
                     ? (object)new { item.Name, item.Version, item.Publisher, item.ProductCode, reason }
                     : new { item.Name, item.Version, item.Publisher, item.ProductCode, reason, item.Scope };
@@ -513,7 +542,7 @@ static partial class NativeOperations
 
     internal static Task<object> ListRemovalForOperator(NativeJobs.Job job) =>
         RunAsOperator(job, "operator_identity", _ => Task.FromResult(
-            RemovalCandidates(Arguments(job.Arguments, "explain", "file_reasons", "operator_inventory", "operator_context"),
+            RemovalCandidates(Arguments(job.Arguments, "explain", "file_reasons", "operator_inventory", "operator_context", "explain_approval"),
                 job.OperatorSid)));
 
     private static IEnumerable<RemovalProduct> ReadOperatorMsi(string sid, List<RemovalBlock>? blocked = null)
@@ -619,14 +648,15 @@ static partial class NativeOperations
     internal static Task<object> ExecuteOperatorRemoval(NativeJobs.Job job) =>
         RunAsOperator(job, "operator_identity", owner =>
         {
-            var args = Arguments(job.Arguments, "target", "operator_context", "operator_product", "appx_product");
+            var args = Arguments(job.Arguments, "target", "operator_context", "operator_product", "appx_product", "approved_exe");
             var target = Target(args);
             RequireInstallerIdle();
             var personal = args.TryGetProperty("operator_product", out var scope) && scope.GetBoolean();
             var appx = args.TryGetProperty("appx_product", out var format) && format.GetBoolean();
-            if (appx && !personal) throw new InvalidDataException();
+            var approved = args.TryGetProperty("approved_exe", out var permission) && permission.GetBoolean();
+            if (appx && !personal || approved && personal) throw new InvalidDataException();
             var product = (appx ? ReadOperatorAppx(job.OperatorSid)
-                : personal ? ReadOperatorMsi(job.OperatorSid) : ReadRemovalPolicy(target))
+                : personal ? ReadOperatorMsi(job.OperatorSid) : ReadRemovalPolicy(target, approvedTarget: approved ? target : null))
                 .SingleOrDefault(item => item.Target == target)
                 ?? throw new NativeFailure("software_policy");
             if (appx) return Task.FromResult(RemoveOperatorAppx(owner, product, job.Expires));

@@ -12,6 +12,8 @@ from unittest.mock import Mock, PropertyMock, patch
 from uuid import uuid4
 
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -397,6 +399,43 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(cli.get(route + f"/jobs/{service}", headers=auth).json()["result"],
                              {"code": "service_disabled", "windows_error": 1058})
+        previous_agent = agent
+        agent = {**agent, "X-Yesdesk-Maintenance": "1"}
+        self.assertIsNone(poll())
+        with TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            key = ec.generate_private_key(ec.SECP256R1())
+            key_file = directory / "maintenance.pem"
+            key_file.write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                                                    serialization.PrivateFormat.PKCS8,
+                                                    serialization.NoEncryption()))
+            policy_file = directory / "maintenance.json"
+            policy_file.write_text(json.dumps({device_id: {"example": ["service_start"]}}))
+            with patch.dict(os.environ, {"YESDESK_MAINTENANCE_SIGNING_KEY_FILE": str(key_file),
+                                         "YESDESK_MAINTENANCE_POLICY_FILE": str(policy_file),
+                                         "YESDESK_WINDOWS_SERVICE_NAMES": ""}):
+                self.assertEqual(queue("service_stop", maintenance=True, confirmed=True,
+                                       arguments={"service": "Example"}).status_code, 403)
+                service = enqueue("service_start", maintenance=True, confirmed=True,
+                                  arguments={"service": "Example"})
+                envelope = json.loads(base64.b64decode(poll()["payload"]))
+                signed = envelope["arguments"]["maintenance_ticket"]
+                raw = base64.b64decode(signed["payload"])
+                key.public_key().verify(base64.b64decode(signed["signature"]), raw, ec.ECDSA(hashes.SHA256()))
+                task = json.loads(raw)
+                self.assertEqual(task["id"], service)
+                self.assertEqual(task["operator_sid"], OPERATOR_SID)
+                self.assertEqual(task["arguments"], {"service": "Example"})
+                result = {"nonce": nonce, "outcome": "completed", "data": {"changed": True,
+                          "service_result": {"changed": True}, "executor_sid": "S-1-5-18", "executor_context": "maintenance"}}
+                self.assertEqual(cli.post(agent_route + f"/jobs/{service}/result", headers=agent, json=result).status_code, 200)
+                revoked = enqueue("service_start", maintenance=True, confirmed=True, arguments={"service": "Example"})
+                policy_file.write_text("{}")
+                self.assertIsNone(poll())
+                self.assertEqual(cli.get(route + f"/jobs/{revoked}", headers=auth).json()["state"], "cancelled")
+        agent = previous_agent
+        self.assertIsNone(poll())
+
         restart = enqueue("process_restart", confirmed=True,
                           arguments={"pid": 42, "started": "20260101000000000000"})
         restart_args = json.loads(base64.b64decode(poll()["payload"]))["arguments"]
@@ -699,6 +738,38 @@ class ManagedAccessTests(unittest.TestCase):
                 "nonce": nonce, "outcome": "completed",
                 "data": {"removed": True, "exit_code": 0, "timed_out": False, "reboot_required": False},
             }).status_code, 200)
+            with TemporaryDirectory() as temporary:
+                approval_file = Path(temporary) / "approved.json"
+                approval_file.write_text("{}")
+                agent = {**agent, "X-Yesdesk-Approved-Removal": "1"}
+                fingerprint = "c" * 64
+                reviewed = {"name": "CPU-Z", "version": "1.0", "publisher": "Fixture",
+                            "reason": "removal_approval_required", "approval_target": fingerprint}
+                with patch.dict(os.environ, {"YESDESK_APPROVED_UNINSTALLERS_FILE": str(approval_file)}):
+                    pending = enqueue("software_candidates")
+                    self.assertTrue(json.loads(base64.b64decode(poll()["payload"]))["arguments"]["explain_approval"])
+                    body = {"nonce": nonce, "outcome": "completed", "data": {"rows": [], "blocked": [reviewed]}}
+                    self.assertEqual(cli.post(agent_route + f"/jobs/{pending}/result", headers=agent, json=body).status_code, 200)
+                    self.assertEqual(queue("software_remove", confirmed=True, arguments={
+                        "candidate_job": pending, "target": fingerprint,
+                    }).status_code, 409)
+                    approval_file.write_text(json.dumps({device_id: [fingerprint]}))
+                    approved = enqueue("software_candidates")
+                    self.assertIsNotNone(poll())
+                    self.assertEqual(cli.post(agent_route + f"/jobs/{approved}/result", headers=agent, json=body).status_code, 200)
+                    result = cli.get(route + f"/jobs/{approved}", headers=auth).json()["result"]
+                    self.assertTrue(result["rows"][0]["approved_exe"])
+                    removal = enqueue("software_remove", confirmed=True,
+                                      arguments={"candidate_job": approved, "target": fingerprint})
+                    issued = json.loads(base64.b64decode(poll()["payload"]))["arguments"]
+                    self.assertEqual(issued, {"target": fingerprint, "operator_context": True, "approved_exe": True})
+                    self.assertEqual(cli.post(agent_route + f"/jobs/{removal}/result", headers=agent, json={
+                        "nonce": nonce, "outcome": "failed", "code": "windows_permission", "windows_error": 5,
+                    }).status_code, 200)
+                    approval_file.write_text("{}")
+                    self.assertEqual(queue("software_remove", confirmed=True, arguments={
+                        "candidate_job": approved, "target": fingerprint,
+                    }).status_code, 409)
         finally:
             member.return_value = user_msi_roles
             agent = previous_agent
@@ -959,6 +1030,16 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertNotIn("additional_programs", result["metrics"])
             software = cli.get(monitoring + "?programs=true", headers=auth).json()["metrics"]
             self.assertEqual(software["additional_programs"][0]["user_sid"], OPERATOR_SID)
+            failed_read = {**report, "additional_programs_status": "failed", "additional_programs": [], "usage_events": []}
+            self.assertEqual(cli.post(submission, headers=agent, json=failed_read).status_code, 200)
+            software = cli.get(monitoring + "?programs=true", headers=auth).json()["metrics"]
+            self.assertEqual(software["additional_programs_status"], "failed")
+            self.assertEqual(software["additional_programs"][0]["user_sid"], OPERATOR_SID)
+            self.assertEqual(cli.post(submission, headers=agent, json=failed_read | {
+                "additional_programs_status": "complete",
+            }).status_code, 200)
+            software = cli.get(monitoring + "?programs=true", headers=auth).json()["metrics"]
+            self.assertEqual(software["additional_programs"], [])
             self.assertEqual(cli.get(monitoring, headers=auth, params={"programs": True})
                              .json()["metrics"]["programs"][0]["name"], "Тест")
             result = cli.get(path + "/history", headers=auth, params={

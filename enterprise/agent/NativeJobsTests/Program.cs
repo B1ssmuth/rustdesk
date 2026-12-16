@@ -104,7 +104,9 @@ if (!NativeOperations.IsQuietUninstallArgument("/VERYSILENT") ||
     NativeOperations.IsQuietUninstallArgument("/interactive") ||
     NativeOperations.QuoteInstallerArgument("a b") != "\"a b\"")
     throw new Exception("Registered uninstall argument handling failed.");
-Console.WriteLine("VLC recipe identity checks passed.");
+if (NativeOperations.TrustedWriterSid("S-1-5-13") || !NativeOperations.TrustedWriterSid("S-1-5-18"))
+    throw new Exception("The pilot Terminal Server Users ACE must not become a trusted registration writer.");
+Console.WriteLine("VLC recipe and registration writer checks passed.");
 if (NativeOperations.ServiceRegistryPath("Example") != @"SYSTEM\CurrentControlSet\Services\Example")
     throw new Exception("Service operations must address the exact component in the SCM registry tree.");
 if (!NativeOperations.ValidAppxFullName("Example.App_1.2.3.4_x64__8wekyb3d8bbwe") ||
@@ -151,3 +153,57 @@ if (NativeOperations.ProcessField<uint?>(() => throw new Win32Exception(5)) != n
     NativeOperations.ProcessField<uint?>(() => 42) != 42)
     throw new Exception("Inaccessible fields must not affect other process data");
 Console.WriteLine("Partial process fields passed.");
+
+var decorated = """
+    [
+      {"name":"Fixture","version":"1","publisher":"Vendor","architecture":"X64","sid":"S-1-5-21-12-34-56-1001 [CORP\\pilot]","package":"Fixture_1.2.3.4_x64__8wekyb3d8bbwe"},
+      {"name":"Fixture","version":"1","publisher":"Vendor","architecture":"X64","sid":"S-1-5-21-12-34-56-1001","package":"Fixture_1.2.3.4_x64__8wekyb3d8bbwe"}
+    ]
+    """;
+var inventory = Monitoring.ParsePackagedApplications(decorated);
+if (inventory.Length != 1 || inventory[0].UserSid != "S-1-5-21-12-34-56-1001" ||
+    Monitoring.PackageOwnerSid("prefix S-1-5-21-12-34-56-1001") is not null ||
+    Monitoring.ParsePackagedApplications("[]").Length != 0)
+    throw new Exception("AppX registration identities or empty result were not preserved.");
+try
+{
+    Monitoring.ParsePackagedApplications(decorated.Replace("1001", "100X"));
+    throw new Exception("A malformed AppX user registration was accepted as an empty inventory.");
+}
+catch (JsonException) { }
+if (NativeOperations.ManagedSourceAccess("delete", false, true, false) != 0x10080 ||
+    NativeOperations.ManagedSourceAccess("copy", false, false, false) != 0x81 ||
+    NativeOperations.ManagedSourceAccess("move", false, true, false) != 0x10080 ||
+    NativeOperations.ManagedSourceAccess("move", false, true, true) != 0x10081)
+    throw new Exception("File operations requested excess or insufficient access.");
+using var maintenanceKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+var maintenanceDevice = Guid.NewGuid();
+var maintenanceTime = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+MaintenanceService.Ticket SignMaintenance(string operation, long expires, Guid deviceId)
+{
+    var json = JsonSerializer.SerializeToUtf8Bytes(new
+    {
+        id = Guid.NewGuid(), device_id = deviceId, operator_sid = "S-1-5-21-12-34-56-1001",
+        operation, arguments = new { service = "Fixture" }, expires,
+    });
+    return new(Convert.ToBase64String(json), Convert.ToBase64String(
+        maintenanceKey.SignData(json, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence)));
+}
+var maintenanceTicket = SignMaintenance("service_start", maintenanceTime + 8, maintenanceDevice);
+_ = MaintenanceService.Verify(maintenanceTicket, maintenanceKey, maintenanceDevice, maintenanceTime);
+foreach (var invalid in new[]
+{
+    SignMaintenance("arbitrary", maintenanceTime + 8, maintenanceDevice),
+    SignMaintenance("service_start", maintenanceTime, maintenanceDevice),
+    SignMaintenance("service_start", maintenanceTime + 8, Guid.NewGuid()),
+    maintenanceTicket with { Payload = Convert.ToBase64String("{}"u8) },
+})
+{
+    try
+    {
+        MaintenanceService.Verify(invalid, maintenanceKey, maintenanceDevice, maintenanceTime);
+        throw new Exception("An unapproved maintenance ticket passed.");
+    }
+    catch (InvalidDataException) { }
+}
+Console.WriteLine("AppX ownership, least file rights and maintenance ticket regressions passed.");

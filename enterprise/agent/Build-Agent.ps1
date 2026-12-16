@@ -1,5 +1,5 @@
 #Requires -Version 7.2
-param([string] $Root, [switch] $Cleanup)
+param([string] $Root, [switch] $Cleanup, [ValidatePattern('^[A-Za-z0-9+/=]{100,256}$')][string] $MaintenancePublicKey)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -30,8 +30,10 @@ try {
     $exe = Join-Path $agent 'YesDeskAgent.exe'
     Assert-X64Executable $exe
     Invoke-BuildCommand $exe @('--version')
-    Invoke-BuildCommand $dotnet @('build', (Join-Path $wixProject 'Agent.wixproj'),
+    $wixArgs = @('build', (Join-Path $wixProject 'Agent.wixproj'),
         '-c', 'Release', '-o', $packages, "-p:AgentOutput=$agent", "-p:RestoreSources=$source")
+    if ($MaintenancePublicKey) { $wixArgs += "-p:MaintenancePublicKey=$MaintenancePublicKey" }
+    Invoke-BuildCommand $dotnet $wixArgs
     $msi = Get-Item -LiteralPath (Join-Path $packages 'YESDesk-Agent-x64.msi')
     Assert-YesDeskAgentMsi $msi.FullName
     # Administrative extraction uses the MSI's embedded cabinet without installing the service.

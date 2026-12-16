@@ -100,9 +100,13 @@ function Assert-YesDeskAgentMsi([string] $Path, [string] $Version = "4.5.8") {
             $services = @(Get-MsiStrings $database 'SELECT `Name` FROM `ServiceInstall`')
             $controls = @(Get-MsiStrings $database 'SELECT `Name` FROM `ServiceControl`')
             if ($files.Count -ne 1 -or $files[0] -ne 'YesDeskAgent.exe' -or
-                $services.Count -ne 1 -or $services[0] -ne 'YESDeskAgent' -or
-                $controls.Count -ne 1 -or $controls[0] -ne 'YESDeskAgent') {
-                throw 'The agent MSI must own only YESDeskAgent and contain only its executable.'
+                $services.Count -ne 2 -or 'YESDeskAgent' -notin $services -or 'YESDeskMaintenance' -notin $services -or
+                $controls.Count -ne 2 -or 'YESDeskAgent' -notin $controls -or 'YESDeskMaintenance' -notin $controls) {
+                throw 'The Agent MSI must own the agent and its maintenance service with a single executable.'
+            }
+            $maintenanceArguments = Get-MsiStrings $database 'SELECT `Arguments` FROM `ServiceInstall` WHERE `Name` = ''YESDeskMaintenance'''
+            if ($maintenanceArguments -ne '--maintenance-service') {
+                throw 'The maintenance service must start the restricted entry point.'
             }
             $upgradeFlags = Get-MsiStrings $database 'SELECT `Attributes` FROM `Upgrade` WHERE `ActionProperty` = ''WIX_UPGRADE_DETECTED'''
             # msidbUpgradeAttributesVersionMaxInclusive includes the installed version.

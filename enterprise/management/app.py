@@ -135,6 +135,7 @@ class WindowsMonitoring(Payload):
     programs_truncated: bool = False
     additional_programs: list[InstalledProgram] | None = Field(default=None, max_length=2048)
     additional_programs_truncated: bool = False
+    additional_programs_status: Literal["complete", "failed"] | None = None
     software_scanned: bool = False
     software_identity_version: Literal[1] | None = None
     installer_events: list[InstallerEvent] = Field(default_factory=list, max_length=96)
@@ -519,8 +520,10 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
         excluded = {"machine_guid", "usage_events", "software_scanned", "installer_events"}
         if not payload.software_scanned:
             excluded.update({"programs", "programs_truncated", "client_version", "software_identity_version"})
-        if payload.additional_programs is None:
+        if payload.additional_programs is None or payload.additional_programs_status == "failed":
             excluded.update({"additional_programs", "additional_programs_truncated"})
+        if payload.additional_programs_status is None:
+            excluded.add("additional_programs_status")
         metrics = payload.model_dump(mode="json", exclude=excluded)
         if payload.software_scanned:
             metrics["software_received_at"] = datetime.now(timezone.utc).isoformat()
@@ -617,7 +620,7 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
         ).fetchone()
         return {"status": "ok", "software_identity_version": 1, "software_refresh_requested": bool(refresh),
                 "software_installer_events": True, "native_windows_version": 1, "software_program_sizes": True,
-                "software_expanded_inventory": True}
+                "software_expanded_inventory": True, "software_additional_status": True}
 
     @app.post("/v1/agents/heartbeat")
     def heartbeat(payload: Hardware, db: Db, device: Annotated[UUID, Depends(agent)]):

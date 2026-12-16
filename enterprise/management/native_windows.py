@@ -16,6 +16,9 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.concurrency import run_in_threadpool
 
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
 import agent_software
 import managed_ad
 import workstation_transfer
@@ -42,13 +45,15 @@ EXTENDED = SOFTWARE | NETWORK | SESSION | {"print_cancel"}
 TARGET = r"^[0-9a-f]{64}$"
 DNS = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
 POWER = {"power_restart", "power_shutdown"}
+MAINTENANCE = {"service_start", "service_stop", "service_restart", "service_mode"}
 MAX_RESULT = 768 * 1024
 FAILURES = {"file_in_use", "service_disabled", "protected", "process_changed", "not_found", "windows_permission", "timeout",
             "service_state", "service_dependents", "operation_failed", "result_too_large", "restart_unsupported", "restart_context", "restart_launch_failed", "network_scope",
             "target_changed", "result_unconfirmed", "software_policy", "installer_busy", "installer_integrity",
             "installer_download", "installer_architecture", "installer_authorization", "installer_already_current", "file_scope",
             "file_conflict", "file_not_empty", "file_unsupported", "file_transfer", "file_too_large", "file_changed",
-            "file_identity", "operator_identity", "file_tree_limit", "file_integrity", "file_move_incomplete", "file_delete_incomplete"}
+            "file_identity", "operator_identity", "file_tree_limit", "file_integrity", "file_move_incomplete", "file_delete_incomplete",
+            "maintenance_authorization", "maintenance_replay", "maintenance_unavailable"}
 
 
 class Payload(BaseModel):
@@ -222,7 +227,8 @@ class RemovalBlock(Payload):
     publisher: str = Field(max_length=256)
     product_code: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
     scope: Literal["operator"] | None = None
-    reason: Literal["protected", "untrusted_registration", "windows_policy", "msi_identity", "no_verified_uninstaller", "unverified_uninstaller_file"]
+    reason: Literal["protected", "untrusted_registration", "windows_policy", "msi_identity", "no_verified_uninstaller", "unverified_uninstaller_file", "removal_approval_required"]
+    approval_target: str | None = Field(default=None, pattern=TARGET)
 
 
 class RemovalResult(Payload):
@@ -267,9 +273,12 @@ class JobRequest(Payload):
     arguments: dict = Field(default_factory=dict, max_length=8)
     confirmed: bool = False
     operator_paths: bool = False
+    maintenance: bool = False
 
     @model_validator(mode="after")
     def check_arguments(self):
+        if self.maintenance and self.operation not in MAINTENANCE:
+            raise ValueError("Unsupported maintenance operation")
         if self.operation in MUTATIONS and not self.confirmed:
             raise ValueError("Confirmation required")
         if self.operation in ("process_stop", "process_restart"):
@@ -405,6 +414,54 @@ def known_gpsi(db, device_id, product):
     ).fetchone())
 
 
+def workstation_policy_slice(variable, device_id, default):
+    path = os.getenv(variable, "")
+    if not path:
+        return default
+    try:
+        with open(path, "rb") as source:
+            raw = source.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            return default
+        return json.loads(raw).get(str(device_id), default)
+    except (OSError, ValueError, AttributeError):
+        return default
+
+
+def approved_exe_removals(device_id):
+    values = workstation_policy_slice("YESDESK_APPROVED_UNINSTALLERS_FILE", device_id, [])
+    if not isinstance(values, list) or len(values) > 256:
+        return set()
+    return {value for value in values if isinstance(value, str) and re.fullmatch(TARGET, value)}
+
+
+def maintenance_services(device_id):
+    if not os.getenv("YESDESK_MAINTENANCE_SIGNING_KEY_FILE"):
+        return {}
+    values = workstation_policy_slice("YESDESK_MAINTENANCE_POLICY_FILE", device_id, {})
+    if not isinstance(values, dict) or len(values) > 128:
+        return {}
+    policy = service_policy()
+    return {name.lower(): sorted(set(operations)) for name, operations in values.items()
+            if isinstance(name, str) and 1 <= len(name) <= 256
+            and isinstance(operations, list) and 0 < len(operations) <= len(MAINTENANCE)
+            and all(isinstance(op, str) and op in MAINTENANCE for op in operations)
+            and (policy is None or name.lower() in policy)}
+
+
+def maintenance_signature(command):
+    try:
+        with open(os.environ["YESDESK_MAINTENANCE_SIGNING_KEY_FILE"], "rb") as key_file:
+            key = serialization.load_pem_private_key(key_file.read(8192), password=None)
+        if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
+            raise ValueError("Expected P-256 key")
+        raw = json.dumps(command, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode()
+        return {"payload": base64.b64encode(raw).decode(),
+                "signature": base64.b64encode(key.sign(raw, ec.ECDSA(hashes.SHA256()))).decode()}
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
+
+
 def validate_candidates(db, device_id, data, operator_sid):
     try:
         if set(data) not in ({"rows"}, {"rows", "blocked"}) or not isinstance(data["rows"], list) or len(data["rows"]) > 256:
@@ -435,6 +492,19 @@ def validate_candidates(db, device_id, data, operator_sid):
             blocked.append({key: product[key] for key in ("name", "version", "publisher", "product_code", "scope")} | {"reason": "windows_policy"})
         else:
             permitted.append(product)
+    reviewed = approved_exe_removals(device_id)
+    # A rejected entry only becomes a candidate with a centrally approved exact fingerprint.
+    for item in blocked[:]:
+        fingerprint = item.get("approval_target")
+        if (item["reason"] == "removal_approval_required" and fingerprint in reviewed
+                and item["product_code"] is None and item["scope"] is None
+                and all(candidate["target"] != fingerprint for candidate in permitted)
+                and len(permitted) < 256):
+            product = {key: item[key] for key in ("name", "version", "publisher", "product_code", "scope")}
+            permitted.append(product | {"kind": "exe", "target": fingerprint, "approved_exe": True})
+            blocked.remove(item)
+        elif fingerprint is None:
+            item.pop("approval_target", None)
     for item in [*permitted, *blocked]:
         if item.get("scope") == "operator":
             item["user_sid"] = operator_sid
@@ -448,7 +518,8 @@ def choose_removal_product(db, device_id, agent_hash, username, session_hash, ar
            AND expires_at>clock_timestamp()""", (args["candidate_job"], device_id, agent_hash, username, session_hash),
     ).fetchone()
     product = next((item for item in candidate["result"]["rows"] if item["target"] == args["target"]), None) if candidate else None
-    if product is None or known_gpsi(db, device_id, product):
+    if (product is None or known_gpsi(db, device_id, product)
+            or product.get("approved_exe") and product["target"] not in approved_exe_removals(device_id)):
         raise HTTPException(409, "Software removal policy or inventory changed")
     return product
 
@@ -463,6 +534,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
             operation += "_" + row["arguments"]["action"]
         if operation == "file_transfer":
             operation += "_" + row["arguments"]["direction"]
+        if row["arguments"].get("maintenance") is True:
+            operation += "_maintenance"
         write_audit(db, row["username"], f"windows_{operation}", row["device_id"],
                     f"{state}:job={row['id']}")
 
@@ -544,6 +617,14 @@ def install_routes(app, Db, Cred, windows_agent_device):
                 raise HTTPException(409, "Agent update required for personal Windows authorization")
             if device["protocol"] >= 7:
                 payload.arguments["operator_context"] = True
+        if payload.maintenance:
+            service = payload.arguments["service"].lower()
+            if (device["protocol"] < 8 or
+                    payload.operation not in maintenance_services(device_id).get(service, [])):
+                write_audit(db, user["username"], f"windows_{payload.operation}_maintenance", device_id, "denied")
+                db.commit()
+                raise HTTPException(403, "Maintenance authorization denied")
+            payload.arguments["maintenance"] = True
         if payload.operation in FILES:
             if device["protocol"] < 6 or not payload.operator_paths:
                 raise HTTPException(409, "Client and Agent must support operator drive paths")
@@ -570,6 +651,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
             if device["protocol"] < 7:
                 raise HTTPException(409, "Agent update required for personal software removal")
             payload.arguments = {"target": product["target"], "operator_context": True}
+            if product.get("approved_exe"):
+                payload.arguments["approved_exe"] = True
             if product.get("scope") == "operator":
                 payload.arguments["operator_product"] = True
                 if product["kind"] == "appx":
@@ -662,6 +745,12 @@ def install_routes(app, Db, Cred, windows_agent_device):
                     and item.get("manageable") is True and isinstance(item.get("name"), str)
                 } if isinstance(rows, list) else set()
             row["result"]["allowed"] = sorted(policy)
+            capability = db.execute(
+                "SELECT protocol FROM native_windows_agents WHERE device_id=%s AND agent_hash=%s",
+                (device_id, row["agent_hash"]),
+            ).fetchone()
+            if capability and capability["protocol"] >= 8:
+                row["result"]["maintenance"] = maintenance_services(device_id)
         if row["operation"] == "software_install":
             return summary(row) | {"received": row["installer_progress"], "size": row["software_product"]["size_bytes"],
                                    "installer_started": row["installer_started_at"] is not None}
@@ -713,6 +802,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
             protocol = {"1": 4, "2": 5, "3": 6, "4": 7}.get(request.headers.get("X-Yesdesk-Agent-Files"), 3)
         if protocol == 7 and request.headers.get("X-Yesdesk-Operator-Admin") != "1":
             protocol = 6
+        if protocol == 7 and request.headers.get("X-Yesdesk-Maintenance") == "1":
+            protocol = 8
         if protocol >= 4 and os.getenv("YESDESK_AD_WINDOWS_FILES_GROUP", "").strip():
             workstation_transfer.cleanup(db)
         db.execute(
@@ -744,6 +835,10 @@ def install_routes(app, Db, Cred, windows_agent_device):
             permit = (operation not in EXTENDED or protocol >= 2) and allowed(roles, operation, arguments)
             if operation in OPERATOR_ADMIN and (operation in MUTATIONS or protocol >= 7):
                 permit = permit and protocol >= 7 and arguments.get("operator_context") is True
+            maintenance = arguments.get("maintenance") is True
+            if maintenance:
+                permit = (permit and protocol >= 8
+                          and operation in maintenance_services(device_id).get(arguments["service"].lower(), []))
             if operation in FILES:
                 permit = permit and protocol >= 6 and arguments.get("operator_context") is True
             if permit and operation in NETWORK:
@@ -751,6 +846,9 @@ def install_routes(app, Db, Cred, windows_agent_device):
             if permit and operation == "software_remove":
                 if arguments.get("operator_context") is not True or protocol < 7:
                     permit = False
+                if arguments.get("approved_exe"):
+                    permit = (permit and request.headers.get("X-Yesdesk-Approved-Removal") == "1"
+                              and arguments["target"] in approved_exe_removals(device_id))
                 try:
                     permit = permit and not known_gpsi(db, device_id, row["software_product"])
                 except HTTPException:
@@ -771,6 +869,19 @@ def install_routes(app, Db, Cred, windows_agent_device):
                      165 if operation == "software_remove" else 120 if operation == "file_transfer" else 60, row["id"]),
                 ).fetchone()
                 if issued:
+                    outbound = arguments
+                    if maintenance:
+                        ticket = maintenance_signature({
+                            "id": str(row["id"]), "device_id": str(device_id),
+                            "operator_sid": row["operator_sid"], "operation": operation,
+                            "arguments": {key: arguments[key] for key in ("service", "mode") if key in arguments},
+                            "expires": issued["issued_at"] + 8,
+                        })
+                        if ticket is None:
+                            transition(db, row, "failed", {"code": "maintenance_authorization"})
+                            return {"job": None}
+                        outbound = {key: arguments[key] for key in ("service", "mode") if key in arguments}
+                        outbound["maintenance_ticket"] = ticket
                     if row["operation"] in MUTATIONS:
                         audit(db, row, "issued")
                     audit(db, row, "running")
@@ -780,9 +891,10 @@ def install_routes(app, Db, Cred, windows_agent_device):
                         "operator_sid": row["operator_sid"], "operation": row["operation"],
                         "arguments": (row["software_product"] if operation == "software_install" else
                                       ({"explain": True, **({"file_reasons": True} if protocol >= 4 else {}),
-                                        **({"operator_inventory": True, "operator_context": True} if protocol >= 7 else {})})
+                                        **({"operator_inventory": True, "operator_context": True} if protocol >= 7 else {}),
+                                        **({"explain_approval": True} if protocol >= 7 and request.headers.get("X-Yesdesk-Approved-Removal") == "1" else {})})
                                       if operation == "software_candidates" and protocol >= 3 else
-                                      row["arguments"]),
+                                      outbound),
                         "expires": issued["issued_at"] + 8,
                     })}
                 expire(db, device_id)
@@ -1004,6 +1116,14 @@ def install_routes(app, Db, Cred, windows_agent_device):
                             raise ValueError("Invalid drive list")
                 except ValueError:
                     raise HTTPException(422, "Invalid file listing") from None
+            if row["arguments"].get("maintenance") is True:
+                if (set(result.data) != {"changed", "service_result", "executor_sid", "executor_context"}
+                        or result.data["changed"] is not True
+                        or result.data["executor_sid"] != "S-1-5-18"
+                        or result.data["executor_context"] != "maintenance"):
+                    raise HTTPException(422, "Invalid maintenance result")
+                write_audit(db, row["username"], f"windows_{row['operation']}_maintenance",
+                            device_id, f"executed:job={row['id']}:executor=S-1-5-18")
             if row["operation"] == "process_restart" and (
                 result.data.keys() != {"restarted", "pid"} or result.data["restarted"] is not True
                 or type(result.data["pid"]) is not int or not 5 <= result.data["pid"] <= 2**31 - 1

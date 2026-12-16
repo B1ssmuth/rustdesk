@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../date_time.dart';
 import 'management_table.dart';
@@ -258,6 +259,17 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
     return matches.length == 1 ? matches.first : null;
   }
 
+  Map? _removalBlock(Map row) {
+    final code = _productCode(row);
+    return _blocked
+        .where((item) =>
+            item['scope'] == row['scope'] &&
+            (_productCode(item).isNotEmpty
+                ? _productCode(item) == code
+                : _sameLabels(item, row)))
+        .firstOrNull;
+  }
+
   String _removalReason(Map row) {
     if (row['installer_type'] == 'appx') {
       return _candidateJob == null
@@ -271,18 +283,14 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           'This registration needs its owning Windows user and a verified uninstaller.',
           'Для этой установки нужны её пользователь Windows и проверенный деинсталлятор.');
     }
-    final code = _productCode(row);
-    final block = _blocked
-        .where((item) =>
-            item['scope'] == row['scope'] &&
-            (_productCode(item).isNotEmpty
-                ? _productCode(item) == code
-                : _sameLabels(item, row)))
-        .firstOrNull;
+    final block = _removalBlock(row);
     return switch (block?['reason']) {
       'windows_policy' =>
         t('Managed by Windows policy', 'Управляется политикой Windows'),
       'protected' => t('Protected component', 'Защищённый компонент'),
+      'removal_approval_required' => t(
+          'An administrator must approve the exact uninstaller. ID: ${block?['approval_target'] ?? '—'}',
+          'Нужно утвердить проверенный деинсталлятор. ID: ${block?['approval_target'] ?? '—'}'),
       'untrusted_registration' => t('Unsafe registry permissions',
           'Недоверенные права на запись в реестре'),
       'msi_identity' => t(
@@ -404,6 +412,14 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         builder: (_) => WindowsSoftwareHistory(admin: admin, text: t),
       );
 
+  bool _samePersonalRegistration(Map first, Map second) =>
+      first['user_sid'] != null &&
+      first['user_sid'] == second['user_sid'] &&
+      (_productCode(first).isNotEmpty &&
+              _productCode(first) == _productCode(second) ||
+          first['package_name'] != null &&
+              first['package_name'] == second['package_name']);
+
   Widget _programs(Map metrics) {
     final programs = metrics['programs'] as List?;
     final additional = metrics['additional_programs'] as List?;
@@ -419,14 +435,16 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
     final rows = [
       ...?programs,
       for (final item in (additional ?? const []).whereType<Map>())
-        if (!personal.any((own) =>
-            own['user_sid'] == item['user_sid'] &&
-            (_productCode(item).isNotEmpty &&
-                    _productCode(own) == _productCode(item) ||
-                item['package_name'] != null &&
-                    item['package_name'] == own['package_name'])))
-          item,
-      ...personal,
+        {
+          ...item,
+          if (personal.any((own) => _samePersonalRegistration(own, item)))
+            'scope': 'operator',
+        },
+      for (final own in personal)
+        if (!(additional ?? const [])
+            .whereType<Map>()
+            .any((item) => _samePersonalRegistration(own, item)))
+          own,
     ]
         .whereType<Map>()
         .map((entry) => {
@@ -475,6 +493,9 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                 Text(t('Software operation history', 'История операций с ПО')),
           ),
         ]),
+      if (metrics['additional_programs_status'] == 'failed')
+        Text(t('The AppX and user inventory could not be refreshed.',
+            'Не удалось обновить список AppX и пользовательских установок.')),
       if (metrics['programs_truncated'] == true ||
           metrics['additional_programs_truncated'] == true)
         Text(t('The agent returned a partial inventory.',
@@ -534,6 +555,21 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
               : (index) {
                   final product = _removalOption(rows[index]);
                   if (_removalBusy) return const SizedBox.shrink();
+                  final approval =
+                      _removalBlock(rows[index])?['approval_target'];
+                  if (product == null && approval is String) {
+                    return IconButton(
+                      tooltip: _removalReason(rows[index]),
+                      icon: const Icon(Icons.copy_outlined),
+                      onPressed: () async {
+                        await Clipboard.setData(ClipboardData(text: approval));
+                        if (mounted)
+                          setState(() => _removalNotice = t(
+                              'Approval ID copied to clipboard.',
+                              'Идентификатор для утверждения скопирован.'));
+                      },
+                    );
+                  }
                   return product == null
                       ? Tooltip(
                           message: _removalReason(rows[index]),
