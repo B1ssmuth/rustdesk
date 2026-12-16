@@ -23,7 +23,6 @@ import 'package:flutter_hbb/yesdesk/date_time.dart';
 import 'package:flutter_hbb/yesdesk/identity.dart';
 import 'package:flutter_hbb/yesdesk/theme.dart';
 import 'package:flutter_hbb/yesdesk/widgets.dart';
-import 'package:flutter_hbb/yesdesk/workspace_background.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -374,10 +373,6 @@ class _GeneralState extends State<_General> {
   @override
   Widget build(BuildContext context) {
     if (widget.advanced) return _advancedSettings(context);
-    final ru = bind.mainGetLocalOption(key: 'lang').startsWith('ru') ||
-        (bind.mainGetLocalOption(key: 'lang').isEmpty &&
-            Localizations.localeOf(context).languageCode == 'ru');
-    String text(String en, String russian) => ru ? russian : en;
     return ListView(
       children: [
         theme(),
@@ -404,11 +399,6 @@ class _GeneralState extends State<_General> {
                 ]),
               ]);
             },
-          ),
-        if (!isWeb)
-          _Card(
-            title: text('Workspace background', 'Фон рабочей области'),
-            children: [WorkspaceBackgroundSettings(text: text)],
           ),
       ],
     ).marginOnly(bottom: _kListViewBottomMargin);

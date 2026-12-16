@@ -11,6 +11,61 @@ import 'package:flutter_test/flutter_test.dart';
 String _english(String en, String _) => en;
 
 void main() {
+  testWidgets('file pages retain existing entries and separate display from access',
+      (tester) async {
+    Map arguments = {};
+    final admin = WindowsAdmin('fixture', (path,
+        {query, String method = 'GET', body}) async {
+      if (path.endsWith('native-windows')) {
+        return {'status': 'ready', 'file_operator_browser': true};
+      }
+      if (method == 'POST') {
+        arguments = body!['arguments'] as Map? ?? {};
+        return {'id': 'page'};
+      }
+      return {
+        'state': 'completed',
+        'result': arguments['drive'] == null
+            ? {
+                'drives': ['C'],
+              }
+            : {
+                'truncated': arguments['offset'] == null,
+                if (arguments['offset'] == null) 'next_offset': 512,
+                'entries': [
+                  {
+                    'name': arguments['offset'] == null ? 'Windows' : 'Temp',
+                    'directory': true,
+                    'browse': true,
+                    'operable': arguments['offset'] != null,
+                    'hidden': arguments['offset'] == null,
+                  },
+                ],
+              },
+      };
+    }, deviceId: 'target', native: true);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: WorkstationFiles(admin: admin, text: _english, active: true),
+      ),
+    ));
+    await tester.tap(find.text('Local drives'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('C:\\'));
+    await tester.pumpAndSettle();
+    expect(find.text('Windows'), findsOneWidget);
+    expect(find.text('Temp'), findsNothing);
+    await tester.tap(find.text('Load more entries'));
+    await tester.pumpAndSettle();
+    expect(arguments, {'drive': 'C', 'components': [], 'offset': 512});
+    expect(find.text('Windows'), findsOneWidget);
+    expect(find.text('Temp'), findsOneWidget);
+    expect(find.text('Load more entries'), findsNothing);
+    await tester.tap(find.text('Temp'));
+    await tester.pumpAndSettle();
+    expect(arguments, {'drive': 'C', 'components': ['Temp']});
+  });
+
   testWidgets('file browsing uses typed relative paths and clears revoked data',
       (tester) async {
     final requests = <Map>[];
@@ -50,7 +105,7 @@ void main() {
         body: WorkstationFiles(admin: admin, text: _english, active: true),
       ),
     ));
-    await tester.tap(find.text('Managed drives'));
+    await tester.tap(find.text('Local drives'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('C:\\'));
     await tester.pumpAndSettle();
@@ -271,6 +326,11 @@ void main() {
     await tester.tap(find.text('Processes'));
     await tester.pumpAndSettle();
     expect(posts, ['process_list']);
+    expect(find.text('Fixture process'), findsOneWidget);
+    await tester.tap(find.text('All processes'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Manageable').last);
+    await tester.pumpAndSettle();
     expect(find.text('Fixture process'), findsNothing);
     await tester.tap(find.text('Manageable'));
     await tester.pumpAndSettle();

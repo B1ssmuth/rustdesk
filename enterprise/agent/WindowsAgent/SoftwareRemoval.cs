@@ -5,6 +5,8 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+using System.ComponentModel;
 
 static partial class NativeOperations
 {
@@ -16,7 +18,7 @@ static partial class NativeOperations
 
     private sealed record RemovalProduct(string Target, string Name, string Version, string Publisher,
         string Kind, Guid? ProductCode, RegistryView View, string Key, string? Executable,
-        string[] Arguments, string? Sha256);
+        string[] Arguments, string? Sha256, string? Scope = null);
 
     private static RegistryKey? ProductKey(RegistryView view, string key)
     {
@@ -128,7 +130,8 @@ static partial class NativeOperations
         }
     }
 
-    private sealed record RemovalBlock(string Name, string Version, string Publisher, string Reason, Guid? ProductCode);
+    private sealed record RemovalBlock(string Name, string Version, string Publisher, string Reason,
+        Guid? ProductCode, string? Scope = null);
 
     private static IList<RemovalProduct> ReadRemovalPolicy(string? target = null, List<RemovalBlock>? blocked = null)
     {
@@ -142,7 +145,7 @@ static partial class NativeOperations
             using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
             using var root = machine.OpenSubKey(UninstallRoot);
             if (root is null) continue;
-            var trustedRoot = TrustedRegistryEntry(root);
+            var trustedRoot = TrustedRegistryEntry(root, protectsChildren: false);
             foreach (var key in root.GetSubKeyNames())
             {
                 if (!SafeRegistryName(key)) continue;
@@ -185,7 +188,7 @@ static partial class NativeOperations
                         blocked?.Add(new(name, version, publisher, "windows_policy", product));
                         continue;
                     }
-                    if (name.Length > 256 || version.Length is 0 or > 128 || publisher.Length > 256) continue;
+                    if (name.Length > 256 || version.Length > 128 || publisher.Length > 256) continue;
                     var blockReason = msi ? "msi_identity" : "no_verified_uninstaller";
                     if (installedMsi)
                     {
@@ -200,7 +203,8 @@ static partial class NativeOperations
                             var executable = Path.Combine(folder, recipe.Executable);
                             var command = entry.GetValue("UninstallString", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
                             var quiet = entry.GetValue("QuietUninstallString", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
-                            string[] silentArgs = ["/S"];
+                            string[] silentArgs = recipe.Id is "git-for-windows" or "winmerge"
+                                ? ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"] : ["/S"];
                             var registered = !string.IsNullOrEmpty(quiet) && SameQuietCommand(quiet, executable, silentArgs) ||
                                 command is not null && (SameQuietCommand(command, executable, []) ||
                                     SameQuietCommand(command, executable, silentArgs));
@@ -218,6 +222,22 @@ static partial class NativeOperations
                                 new(id, name, version, publisher, "exe", null, view, key, executable, silentArgs, hash));
                         }
                     }
+                    if (!msi && !products.ContainsKey((view, key.ToUpperInvariant())))
+                    {
+                        var registered = RegisteredQuietUninstaller(entry, out blockReason);
+                        if (registered is { } command)
+                        {
+                            using var pinned = new FileStream(command.Executable, FileMode.Open, FileAccess.Read, FileShare.Read);
+                            if (pinned.Length <= 256L * 1024 * 1024)
+                            {
+                                var hash = Convert.ToHexString(SHA256.HashData(pinned));
+                                var id = Fingerprint(["registered-exe", view.ToString(), key, name, version,
+                                    publisher, command.Executable, hash, .. command.Arguments]);
+                                products[(view, key.ToUpperInvariant())] = new(id, name, version, publisher,
+                                    "exe", null, view, key, command.Executable, command.Arguments, hash);
+                            }
+                        }
+                    }
                     if (!products.ContainsKey((view, key.ToUpperInvariant())))
                         blocked?.Add(new(name, version, publisher, blockReason, product));
                 }
@@ -227,7 +247,7 @@ static partial class NativeOperations
                 }
             }
         }
-        blocked?.RemoveAll(item => item.Name.Length > 256 || item.Version.Length is 0 or > 128 ||
+        blocked?.RemoveAll(item => item.Name.Length > 256 || item.Version.Length > 128 ||
             item.Publisher.Length > 256);
         var result = products.Values
             .Where(value => value.Kind != "msi" || !blockedProducts.Contains(value.ProductCode!.Value))
@@ -236,7 +256,7 @@ static partial class NativeOperations
                 : (value.Kind, value.Name, value.Version, value.Publisher))
             .Where(group => group.Select(value => value.Target).Distinct().Count() == 1)
             .Select(group => group.First()).Where(value => target is null || value.Target == target).ToArray();
-        return target is null ? result.Take(128).ToArray() : result;
+        return target is null ? result.Take(256).ToArray() : result;
     }
 
     private static bool ExternallyManaged(string key, Guid? productCode, string name)
@@ -306,6 +326,78 @@ static partial class NativeOperations
         return false;
     }
 
+    private static (string Executable, string[] Arguments)? RegisteredQuietUninstaller(
+        RegistryKey entry, out string reason)
+    {
+        reason = "no_verified_uninstaller";
+        var standard = ReadRegisteredCommand(entry, "UninstallString");
+        var quiet = ReadRegisteredCommand(entry, "QuietUninstallString");
+        if (quiet is null && (standard is null || !standard.Value.Arguments.Any(IsQuietUninstallArgument)))
+            return null;
+        var selected = (quiet ?? standard)!.Value;
+        if (standard is not null && quiet is not null &&
+            !string.Equals(standard.Value.Executable, selected.Executable, StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "unverified_uninstaller_file";
+            return null;
+        }
+        if (!AllowedUninstallerPath(selected.Executable))
+        {
+            reason = "unverified_uninstaller_file";
+            return null;
+        }
+        return selected;
+    }
+
+    internal static bool IsQuietUninstallArgument(string argument) =>
+        argument.Equals("/S", StringComparison.OrdinalIgnoreCase) ||
+        argument.Equals("/silent", StringComparison.OrdinalIgnoreCase) ||
+        argument.Equals("/verysilent", StringComparison.OrdinalIgnoreCase) ||
+        argument.Equals("/quiet", StringComparison.OrdinalIgnoreCase) ||
+        argument.Equals("/qn", StringComparison.OrdinalIgnoreCase) ||
+        argument.Equals("--silent", StringComparison.OrdinalIgnoreCase) ||
+        argument.Equals("--quiet", StringComparison.OrdinalIgnoreCase);
+
+    private static (string Executable, string[] Arguments)? ReadRegisteredCommand(RegistryKey key, string property)
+    {
+        if (key.GetValue(property, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is not string { Length: > 0 and <= 4096 } command ||
+            command.Any(char.IsControl) || command != command.Trim()) return null;
+        if (command[0] != '"')
+        {
+            // An unquoted Program Files path in the registry is common. Pick
+            // an explicit .exe boundary and pass lpApplicationName separately.
+            var boundary = command.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+            if (boundary < 0) return null;
+            boundary += 4;
+            if (boundary != command.Length && command[boundary] != ' ') return null;
+            command = '"' + command[..boundary] + '"' + command[boundary..];
+        }
+        var vector = CommandLineToArgv(command, out var length);
+        if (vector == IntPtr.Zero) return null;
+        try
+        {
+            if (length is < 1 or > 32) return null;
+            var executable = Marshal.PtrToStringUni(Marshal.ReadIntPtr(vector));
+            if (string.IsNullOrEmpty(executable)) return null;
+            var arguments = new string[length - 1];
+            for (var index = 1; index < length; index++)
+            {
+                var argument = Marshal.PtrToStringUni(Marshal.ReadIntPtr(vector, index * IntPtr.Size));
+                if (argument is null || argument.Any(char.IsControl)) return null;
+                arguments[index - 1] = argument;
+            }
+            return (executable, arguments);
+        }
+        finally { LocalFree(vector); }
+    }
+
+    internal static string QuoteInstallerArgument(string value) =>
+        "\"" + System.Text.RegularExpressions.Regex.Replace(value, @"(\\*)(""|$)", match =>
+        {
+            var slashes = match.Groups[1].Length;
+            return new string('\\', slashes * 2 + (match.Groups[2].Length == 0 ? 0 : 1)) + match.Groups[2].Value;
+        }) + "\"";
+
     private static bool SameQuietCommand(string command, string executable, string[] arguments)
     {
         if (command.Any(char.IsControl) || command != command.Trim()) return false;
@@ -369,7 +461,7 @@ static partial class NativeOperations
     [DllImport("kernel32.dll")]
     private static extern IntPtr LocalFree(IntPtr address);
 
-    private static object RemovalCandidates(JsonElement args)
+    private static object RemovalCandidates(JsonElement args, string? operatorSid = null)
     {
         if (args.TryGetProperty("explain", out var value) && value.ValueKind != JsonValueKind.True)
             throw new InvalidDataException();
@@ -377,59 +469,163 @@ static partial class NativeOperations
             throw new InvalidDataException();
         var fileReasons = args.TryGetProperty("file_reasons", out _);
         List<RemovalBlock>? blocked = args.TryGetProperty("explain", out _) ? [] : null;
-        var rows = ReadRemovalPolicy(blocked: blocked).Select(product => new
-        {
-            product.Target, product.Name, product.Version, product.Publisher, product.Kind, product.ProductCode,
-        }).ToArray();
+        var machine = ReadRemovalPolicy(blocked: blocked);
+        var personal = operatorSid is null ? [] : ReadOperatorMsi(operatorSid, blocked);
+        var rows = personal.Concat(machine).Take(256).Select(product => product.Scope is null
+            ? (object)new { product.Target, product.Name, product.Version, product.Publisher, product.Kind, product.ProductCode }
+            : new { product.Target, product.Name, product.Version, product.Publisher, product.Kind, product.ProductCode, product.Scope })
+            .ToArray();
         return blocked is null ? new { rows } : (object)new
         {
             rows,
-            blocked = blocked.Distinct().Take(256).Select(item => new
+            blocked = blocked.Distinct().Take(256).Select(item =>
             {
-                item.Name, item.Version, item.Publisher, item.ProductCode,
-                reason = !fileReasons && item.Reason == "unverified_uninstaller_file" ? "no_verified_uninstaller" : item.Reason,
+                var reason = !fileReasons && item.Reason == "unverified_uninstaller_file" ? "no_verified_uninstaller" : item.Reason;
+                return item.Scope is null
+                    ? (object)new { item.Name, item.Version, item.Publisher, item.ProductCode, reason }
+                    : new { item.Name, item.Version, item.Publisher, item.ProductCode, reason, item.Scope };
             }).ToArray(),
         };
     }
 
-    private static object RemoveSoftware(JsonElement args, long expires)
+    internal static Task<object> ListRemovalForOperator(NativeJobs.Job job) =>
+        RunAsOperator(job, "operator_identity", _ => Task.FromResult(
+            RemovalCandidates(Arguments(job.Arguments, "explain", "file_reasons", "operator_inventory", "operator_context"),
+                job.OperatorSid)));
+
+    private static IEnumerable<RemovalProduct> ReadOperatorMsi(string sid, List<RemovalBlock>? blocked = null)
     {
-        var target = Target(args);
-        RequireInstallerIdle();
-        var product = ReadRemovalPolicy(target).SingleOrDefault()
-            ?? throw new NativeFailure("software_policy");
-        using var pinned = product.Executable is null ? null :
-            new FileStream(product.Executable, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (pinned is not null && (pinned.Length > 256L * 1024 * 1024 ||
-            !string.Equals(Convert.ToHexString(SHA256.HashData(pinned)), product.Sha256,
-                StringComparison.OrdinalIgnoreCase))) throw new NativeFailure("software_policy");
-        EnsureJobCurrent(expires);
-        var application = product.Executable ?? Path.Combine(Environment.SystemDirectory, "msiexec.exe");
-        var arguments = product.Kind == "msi"
-            ? new[] { "/x", product.ProductCode!.Value.ToString("B"), "/qn", "/norestart", "REBOOT=ReallySuppress" }
-            : product.Arguments;
-        var start = new ProcessStartInfo(application)
+        var seen = new HashSet<Guid>();
+        foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
         {
-            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Environment.SystemDirectory,
-        };
-        foreach (var argument in arguments) start.ArgumentList.Add(argument);
-        var installer = Process.Start(start) ?? throw new NativeFailure("operation_failed");
-        pinned?.Dispose();
-        pendingInstaller = installer;
-        var exited = installer.WaitForExit(120_000);
-        var code = exited ? installer.ExitCode : (int?)null;
-        if (exited)
-        {
-            pendingInstaller = null;
-            installer.Dispose();
+            using var users = RegistryKey.OpenBaseKey(RegistryHive.Users, view);
+            using var root = users.OpenSubKey(sid + "\\" + UninstallRoot);
+            if (root is null) continue;
+            foreach (var key in root.GetSubKeyNames())
+            {
+                if (!SafeRegistryName(key)) continue;
+                using var entry = root.OpenSubKey(key);
+                if (entry?.GetValue("DisplayName") is not string { Length: > 0 and <= 256 } label) continue;
+                var version = entry.GetValue("DisplayVersion") as string ?? "";
+                var publisher = entry.GetValue("Publisher") as string ?? "";
+                if (version.Length > 128 || publisher.Length > 256) continue;
+                Guid? product = Guid.TryParse(key, out var guid) && guid != Guid.Empty ? guid : null;
+                if (product is not null && !seen.Add(guid)) continue;
+                var contexts = product is null ? [] : new uint[] { 1, 2 }.Where(context =>
+                    ReadMsiProperty(guid, sid, context, "State", out var state) == 0 && state == "5").ToArray();
+                var reason = entry.GetValue("SystemComponent") is 1 || entry.GetValue("NoRemove") is 1 ||
+                    entry.GetValue("ParentKeyName") is string { Length: > 0 } ||
+                    entry.GetValue("ReleaseType") is string { Length: > 0 } || ProtectedSoftware(label, publisher)
+                    ? "protected" : product is null && entry.GetValue("WindowsInstaller") is not 1
+                        ? "no_verified_uninstaller" : contexts.Length != 1 || IsInstalledMachineMsi(guid)
+                            ? "msi_identity" : null;
+                if (reason is null)
+                {
+                    if (ReadMsiProperty(guid, sid, contexts[0], "InstalledProductName", out var canonical) != 0 ||
+                        ReadMsiProperty(guid, sid, contexts[0], "Publisher", out var signedPublisher) != 0 ||
+                        ReadMsiProperty(guid, sid, contexts[0], "VersionString", out var signedVersion) != 0 ||
+                        canonical is not { Length: > 0 and <= 256 } || signedPublisher.Length > 256 ||
+                        signedVersion is not { Length: > 0 and <= 128 })
+                        reason = "msi_identity";
+                    else if (ProtectedSoftware(canonical, signedPublisher)) reason = "protected";
+                    else if (ExternallyManaged(key, product, canonical)) reason = "windows_policy";
+                    else
+                    {
+                        var id = Fingerprint(["msi-user", sid, guid.ToString("D"), contexts[0].ToString(), signedVersion]);
+                        yield return new(id, canonical, signedVersion, signedPublisher, "msi", guid, view, key,
+                            null, [], null, "operator");
+                    }
+                }
+                if (reason is not null)
+                    blocked?.Add(new(label, version.Length == 0 ? "—" : version, publisher, reason, product, "operator"));
+            }
         }
-        var removed = exited && Confirm(() => RemovalObserved(product));
-        return new
-        {
-            removed, exit_code = code, timed_out = !exited,
-            reboot_required = code is 3010 or 1641,
-        };
     }
+
+    internal static Task<object> ExecuteOperatorRemoval(NativeJobs.Job job) =>
+        RunAsOperator(job, "operator_identity", owner =>
+        {
+            var args = Arguments(job.Arguments, "target", "operator_context", "operator_product");
+            var target = Target(args);
+            RequireInstallerIdle();
+            var personal = args.TryGetProperty("operator_product", out var scope) && scope.GetBoolean();
+            var product = (personal ? ReadOperatorMsi(job.OperatorSid) : ReadRemovalPolicy(target))
+                .SingleOrDefault(item => item.Target == target)
+                ?? throw new NativeFailure("software_policy");
+            var executable = product.Executable ?? Path.Combine(Environment.SystemDirectory, "msiexec.exe");
+            using var execution = OpenInstallerForOperator(executable, 0x21, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+            if (execution.IsInvalid) throw new NativeFailure("windows_permission");
+            if (product.Sha256 is { } expected)
+            {
+                using var pinned = FileContent(execution, FileAccess.Read);
+                if (pinned.Length > 256L * 1024 * 1024 ||
+                    !CryptographicOperations.FixedTimeEquals(SHA256.HashData(pinned), Convert.FromHexString(expected)))
+                    throw new NativeFailure("software_policy");
+            }
+            EnsureJobCurrent(job.Expires);
+            var arguments = product.Kind == "msi"
+                ? new[] { "/x", product.ProductCode!.Value.ToString("B"), "/qn", "/norestart", "REBOOT=ReallySuppress" }
+                : product.Arguments;
+            var code = StartOperatorUninstaller(owner, executable, arguments, execution);
+            var removed = code is 0 or 3010 or 1641 && Confirm(() => personal
+                ? new uint[] { 1, 2 }.All(context =>
+                {
+                    var status = ReadMsiProperty(product.ProductCode!.Value, job.OperatorSid, context, "State", out var state);
+                    return status == 1605 || status == 0 && state == "1";
+                })
+                : RemovalObserved(product));
+            return Task.FromResult<object>(new
+            {
+                removed, exit_code = code, timed_out = code is null,
+                reboot_required = code is 3010 or 1641,
+            });
+        });
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern SafeFileHandle OpenInstallerForOperator(string path, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    private static int? StartOperatorUninstaller(WindowsIdentity owner, string executable, string[] arguments,
+        SafeFileHandle execution)
+    {
+        if (!DuplicateTokenEx(owner.AccessToken, 0x000B, IntPtr.Zero, 2, 1, out var primary))
+            throw new NativeFailure("operator_identity");
+        using (primary)
+        {
+            var launched = WindowsIdentity.RunImpersonated(SafeAccessTokenHandle.InvalidHandle, () =>
+            {
+                if (!CreateEnvironmentBlock(out var environment, primary, false))
+                    throw new NativeFailure("operator_identity");
+                try
+                {
+                    var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>() };
+                    var command = new System.Text.StringBuilder(string.Join(' ',
+                        new[] { executable }.Concat(arguments).Select(QuoteInstallerArgument)));
+                    if (!CreateProcessAsUser(primary, executable, command, IntPtr.Zero, IntPtr.Zero, false,
+                        0x08000400, environment, Environment.SystemDirectory, ref startup, out var result))
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                    return result;
+                }
+                finally { DestroyEnvironmentBlock(environment); }
+            });
+            execution.Dispose(); // The executable may be removed by its own registered uninstall routine.
+            using var handle = new SafeProcessHandle(launched.Process, ownsHandle: true);
+            CloseHandle(launched.Thread);
+            var result = WaitForSingleObject(handle, 120_000);
+            if (result == 258)
+            {
+                try { pendingInstaller = Process.GetProcessById((int)launched.Pid); }
+                catch (ArgumentException) { }
+                return null;
+            }
+            if (result != 0 || !ReadMsiProcessExit(handle, out var exitCode))
+                throw new NativeFailure("operation_failed");
+            return unchecked((int)exitCode);
+        }
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "GetExitCodeProcess", ExactSpelling = true)]
+    private static extern bool ReadMsiProcessExit(SafeProcessHandle process, out uint exitCode);
 
     private static void RequireInstallerIdle()
     {
@@ -468,12 +664,14 @@ static partial class NativeOperations
     private static string? MachineMsiProperty(Guid product, string property) =>
         ReadMachineMsiProperty(product, property, out var value) == 0 ? value : null;
 
-    private static uint ReadMachineMsiProperty(Guid product, string property, out string value)
+    private static uint ReadMachineMsiProperty(Guid product, string property, out string value) =>
+        ReadMsiProperty(product, null, 4, property, out value);
+
+    private static uint ReadMsiProperty(Guid product, string? sid, uint context, string property, out string value)
     {
-        const uint machineContext = 4;
         var buffer = new System.Text.StringBuilder(512);
         uint size = (uint)buffer.Capacity;
-        var status = MsiGetProductInfoEx(product.ToString("B"), null, machineContext, property, buffer, ref size);
+        var status = MsiGetProductInfoEx(product.ToString("B"), sid, context, property, buffer, ref size);
         value = buffer.ToString();
         return status;
     }

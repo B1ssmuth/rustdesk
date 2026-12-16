@@ -370,6 +370,11 @@ class ManagedAccessTests(unittest.TestCase):
             result = cli.get(route + f"/jobs/{service_job}", headers=auth).json()["result"]
             self.assertEqual(result, {"rows": [service], "truncated": False, "allowed": ["example"]})
 
+        self.assertEqual(queue("service_mode", confirmed=True,
+                               arguments={"service": "Example", "mode": "Manual"}).status_code, 409)
+        agent = {**agent, "X-Yesdesk-Native-Protocol": "2", "X-Yesdesk-Agent-Software": "1",
+                 "X-Yesdesk-Agent-Files": "4", "X-Yesdesk-Operator-Admin": "1"}
+        self.assertIsNone(poll())
         with patch.dict(os.environ, {"YESDESK_WINDOWS_SERVICE_NAMES": ""}):
             service_job = enqueue("service_list")
             self.assertIsNotNone(poll())
@@ -386,12 +391,24 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertEqual(cli.delete(route + "/jobs/" + service, headers=auth).json()["state"], "cancelled")
         restart = enqueue("process_restart", confirmed=True,
                           arguments={"pid": 42, "started": "20260101000000000000"})
-        self.assertIsNotNone(poll())
+        restart_args = json.loads(base64.b64decode(poll()["payload"]))["arguments"]
+        self.assertIs(restart_args["operator_context"], True)
         report = agent_route + f"/jobs/{restart}/result"
         invalid = {"nonce": nonce, "outcome": "completed", "data": {"restarted": True, "pid": True}}
         self.assertEqual(cli.post(report, headers=agent, json=invalid).status_code, 422)
         self.assertEqual(cli.post(report, headers=agent, json={
             **invalid, "data": {"restarted": True, "pid": 43},
+        }).status_code, 200)
+
+        priority = {"pid": 42, "started": "20260101000000000000", "priority": "above_normal"}
+        self.assertEqual(queue("process_priority", arguments=priority).status_code, 422)
+        self.assertEqual(queue("process_priority", confirmed=True,
+                               arguments=priority | {"priority": "unknown"}).status_code, 422)
+        priority_job = enqueue("process_priority", confirmed=True, arguments=priority)
+        self.assertEqual(json.loads(base64.b64decode(poll()["payload"]))["arguments"],
+                         priority | {"operator_context": True})
+        self.assertEqual(cli.post(agent_route + f"/jobs/{priority_job}/result", headers=agent, json={
+            "nonce": nonce, "outcome": "failed", "code": "windows_permission",
         }).status_code, 200)
 
         with patch.dict(os.environ, {"YESDESK_AGENT_POWER_ENABLED": "1"}):
@@ -453,8 +470,12 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertEqual(cli.get(route + f"/jobs/{shutdown}", headers=auth).json()["state"], "unconfirmed")
 
         target = "a" * 64
+        agent = {**agent, "X-Yesdesk-Native-Protocol": "", "X-Yesdesk-Agent-Software": "",
+                 "X-Yesdesk-Agent-Files": ""}
+        self.assertIsNone(poll())
         self.assertEqual(queue("print_cancel", confirmed=True, arguments={"target": target}).status_code, 409)
-        agent = {**agent, "X-Yesdesk-Native-Protocol": "2"}
+        agent = {**agent, "X-Yesdesk-Native-Protocol": "2", "X-Yesdesk-Agent-Software": "",
+                 "X-Yesdesk-Agent-Files": ""}
         self.assertIsNone(poll())
         self.assertTrue(cli.get(route, headers=auth).json()["extended"])
         self.assertEqual(queue("print_cancel", arguments={"target": target}).status_code, 422)
@@ -523,9 +544,13 @@ class ManagedAccessTests(unittest.TestCase):
             }).status_code, 422)
             with patch("native_windows.known_gpsi", return_value=True):
                 self.assertEqual(queue("software_remove", confirmed=True, arguments=msi_args).status_code, 409)
+            self.assertEqual(queue("software_remove", confirmed=True, arguments=msi_args).status_code, 409)
+            agent = {**agent, "X-Yesdesk-Agent-Software": "1", "X-Yesdesk-Agent-Files": "4",
+                     "X-Yesdesk-Operator-Admin": "1"}
+            self.assertIsNone(poll())
             removal = enqueue("software_remove", confirmed=True, arguments=msi_args)
             signed = json.loads(base64.b64decode(poll()["payload"]))
-            self.assertEqual(signed["arguments"], {"target": target})
+            self.assertEqual(signed["arguments"], {"target": target, "operator_context": True})
             report = agent_route + f"/jobs/{removal}/result"
             result = {"removed": True, "exit_code": 3010, "timed_out": False, "reboot_required": True}
             self.assertEqual(cli.post(report, headers=agent, json={
@@ -571,6 +596,8 @@ class ManagedAccessTests(unittest.TestCase):
                                   VALUES (%s,%s,%s,'fixture.msi','msi',%s::jsonb,'verified','fixture')""",
                                (package, digest, len(installer), json.dumps(metadata)))
                 args = {"package": str(package)}
+                agent = {**agent, "X-Yesdesk-Agent-Software": "", "X-Yesdesk-Agent-Files": ""}
+                self.assertIsNone(poll())
                 self.assertEqual(queue("software_install", confirmed=True, arguments=args).status_code, 409)
                 agent = {**agent, "X-Yesdesk-Agent-Software": "1"}
                 self.assertIsNone(poll())
@@ -616,6 +643,36 @@ class ManagedAccessTests(unittest.TestCase):
         finally:
             member.return_value = old_roles
 
+        user_msi_roles = member.return_value
+        previous_agent = agent
+        try:
+            member.return_value = {"workstations", "deployment"}
+            agent = {**agent, "X-Yesdesk-Agent-Software": "1", "X-Yesdesk-Agent-Files": "4",
+                     "X-Yesdesk-Operator-Admin": "1"}
+            self.assertIsNone(poll())
+            candidate = enqueue("software_candidates")
+            self.assertIs(json.loads(base64.b64decode(poll()["payload"]))["arguments"]["operator_context"], True)
+            personal = {"target": "d" * 64, "name": "Personal MSI", "version": "1.0", "publisher": "Fixture",
+                        "kind": "msi", "product_code": str(uuid4()), "scope": "operator"}
+            self.assertEqual(cli.post(agent_route + f"/jobs/{candidate}/result", headers=agent, json={
+                "nonce": nonce, "outcome": "completed", "data": {"rows": [personal]},
+            }).status_code, 200)
+            removal = enqueue("software_remove", confirmed=True,
+                              arguments={"candidate_job": candidate, "target": personal["target"]})
+            signed = json.loads(base64.b64decode(poll()["payload"]))["arguments"]
+            self.assertEqual(signed, {"target": personal["target"], "operator_context": True, "operator_product": True})
+            self.assertEqual(cli.post(agent_route + f"/jobs/{removal}/result", headers=agent, json={
+                "nonce": nonce, "outcome": "completed",
+                "data": {"removed": True, "exit_code": 0, "timed_out": False, "reboot_required": False},
+            }).status_code, 200)
+            final = cli.get(route + f"/jobs/{removal}", headers=auth).json()
+            self.assertEqual(final["state"], "completed")
+            self.assertTrue(final["result"]["inventory_confirmed"])
+        finally:
+            member.return_value = user_msi_roles
+            agent = previous_agent
+            self.assertIsNone(poll())
+
         file_roles = member.return_value
         try:
             self.assertEqual(queue("file_list").status_code, 403)
@@ -644,6 +701,17 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertEqual(cli.post(result_route, headers=agent, json=output).status_code, 200)
             result_route = route + "/jobs/" + job
             self.assertEqual(cli.get(result_route, headers=auth).json()["result"], output["data"])
+            self.assertEqual(queue("file_list", arguments=arguments | {"offset": 512}).status_code, 409)
+            agent = {**agent, "X-Yesdesk-Agent-Files": "4", "X-Yesdesk-Operator-Admin": "1"}
+            self.assertIsNone(poll())
+            page = enqueue("file_list", arguments=arguments | {"offset": 512})
+            signed_page = json.loads(base64.b64decode(poll()["payload"]))["arguments"]
+            self.assertEqual(signed_page["offset"], 512)
+            self.assertEqual(cli.post(agent_route + "/jobs/" + page + "/result", headers=agent, json={
+                "nonce": nonce, "outcome": "completed", "data": {"entries": [
+                    {"name": "Temp", "directory": True, "size": None, "modified": "2026-01-01",
+                     "browse": True, "operable": True}], "truncated": False, "next_offset": None},
+            }).status_code, 200)
             create = arguments | {"action": "mkdir", "name": "Проверка"}
             self.assertEqual(queue("file_change", arguments=create).status_code, 422)
             self.assertEqual(queue("file_change", confirmed=True,

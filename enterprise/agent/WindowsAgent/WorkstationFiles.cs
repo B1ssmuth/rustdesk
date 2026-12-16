@@ -57,13 +57,23 @@ static partial class NativeOperations
         if (ProtectedManagedFileComponent(name!)) throw new NativeFailure("file_scope");
     }
 
-    internal static async Task<object> ExecuteOperatorFile(Uri root, string agentToken,
-        NativeJobs.Job job, CancellationToken stop)
+    internal static Task<object> ExecuteOperatorFile(Uri root, string agentToken,
+        NativeJobs.Job job, CancellationToken stop) =>
+        RunAsOperator(job, "file_identity", async _ => job.Operation switch
+        {
+            "file_list" => ListManagedFiles(Arguments(job.Arguments, "drive", "components", "operator_context", "offset"), job.Expires),
+            "file_change" => await ChangeManagedFile(root, agentToken, job, stop),
+            "file_transfer" => await TransferManagedFile(root, agentToken, job, stop),
+            _ => throw new InvalidDataException(),
+        });
+
+    private static async Task<object> RunAsOperator(NativeJobs.Job job, string identityError,
+        Func<WindowsIdentity, Task<object>> operation)
     {
         // S4U obtains a local impersonation token from Windows. The name is
         // resolved from the signed SID and the returned token is checked again.
         if (!job.Arguments.TryGetProperty("operator_context", out var context) || context.ValueKind != JsonValueKind.True)
-            throw new NativeFailure("file_identity");
+            throw new NativeFailure(identityError);
         EnsureJobCurrent(job.Expires);
         WindowsIdentity identity;
         try
@@ -73,32 +83,26 @@ static partial class NativeOperations
             var principal = new StringBuilder(1024);
             var length = (uint)principal.Capacity;
             if (!TranslateFileAccount(account.Value, 2, 8, principal, ref length))
-                throw new NativeFailure("file_identity");
+                throw new NativeFailure(identityError);
             identity = new WindowsIdentity(principal.ToString());
         }
         catch (Exception error) when (error is SecurityException or IdentityNotMappedException or
                                       UnauthorizedAccessException or System.ComponentModel.Win32Exception or ArgumentException)
         {
-            throw new NativeFailure("file_identity");
+            throw new NativeFailure(identityError);
         }
         using (identity)
         {
             if (identity.User?.Value != job.OperatorSid || identity.IsSystem || identity.AccessToken.IsInvalid)
-                throw new NativeFailure("file_identity");
+                throw new NativeFailure(identityError);
             return await WindowsIdentity.RunImpersonatedAsync(identity.AccessToken, async () =>
             {
                 using var effective = WindowsIdentity.GetCurrent(ifImpersonating: true);
                 if (effective?.User?.Value != job.OperatorSid ||
                     effective.ImpersonationLevel is not (TokenImpersonationLevel.Impersonation or TokenImpersonationLevel.Delegation))
-                    throw new NativeFailure("file_identity");
+                    throw new NativeFailure(identityError);
                 EnsureJobCurrent(job.Expires);
-                return job.Operation switch
-                {
-                    "file_list" => ListManagedFiles(Arguments(job.Arguments, "drive", "components", "operator_context"), job.Expires),
-                    "file_change" => await ChangeManagedFile(root, agentToken, job, stop),
-                    "file_transfer" => await TransferManagedFile(root, agentToken, job, stop),
-                    _ => throw new InvalidDataException(),
-                };
+                return await operation(identity);
             });
         }
     }
@@ -135,29 +139,38 @@ static partial class NativeOperations
             return new { drives };
         }
 
-        using var directory = PinManagedDirectory(driveNode.GetString(), args.GetProperty("components"),
-            ReadData, expires);
+        var components = args.GetProperty("components");
+        var offset = Number(args, "offset", 0, 9_007_199_254_740_991) ?? 0;
+        using var directory = PinManagedDirectory(driveNode.GetString(), components, ReadData, expires, browsing: true);
+        var restricted = components.EnumerateArray().Any(part => ProtectedManagedFileComponent(part.GetString()!));
         var entries = new List<object>();
-        var scanned = 0;
+        var position = 0L;
         var truncated = false;
         foreach (var entry in EnumerateManagedDirectory(directory.Handle))
         {
             EnsureJobCurrent(expires);
-            if (scanned++ == 4096 || entries.Count == 512)
+            // Internal staging files are not completed user files.
+            if (entry.Name.StartsWith(".yesdesk-", StringComparison.OrdinalIgnoreCase)) continue;
+            if (position++ < offset) continue;
+            if (entries.Count == 512)
             {
                 truncated = true;
                 break;
             }
-            if (!entry.Allowed) continue;
             entries.Add(new
             {
                 name = entry.Name,
                 directory = entry.Directory,
                 size = entry.Directory ? (long?)null : entry.Size,
                 modified = Stamp(DateTime.FromFileTimeUtc(entry.Modified)),
+                browse = entry.Directory && ValidManagedFileComponent(entry.Name) &&
+                    (entry.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) == 0,
+                operable = !restricted && entry.Allowed,
+                hidden = (entry.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0,
             });
         }
-        return new { entries, truncated };
+        return new { entries, truncated, next_offset = truncated ? offset + entries.Count : (long?)null,
+            writable_scope = !restricted };
     }
 
     private sealed class ManagedDirectory(List<SafeFileHandle> pins) : IDisposable
@@ -174,13 +187,17 @@ static partial class NativeOperations
         }
     }
 
-    private static ManagedDirectory PinManagedDirectory(string? drive, JsonElement components, uint access, long expires)
+    private static ManagedDirectory PinManagedDirectory(string? drive, JsonElement components, uint access, long expires, bool browsing = false)
     {
         if (drive is not { Length: 1 } || drive[0] is < 'A' or > 'Z' ||
             components.ValueKind != JsonValueKind.Array || components.GetArrayLength() > 32)
             throw new InvalidDataException();
         var segments = components.EnumerateArray().Select(part => part.GetString()).ToArray();
-        foreach (var name in segments) RequireFileName(name);
+        foreach (var name in segments)
+        {
+            if (browsing && !ValidManagedFileComponent(name)) throw new InvalidDataException();
+            if (!browsing) RequireFileName(name);
+        }
         if (segments.Sum(name => name!.Length + 1) > 4000) throw new InvalidDataException();
         var pins = new List<SafeFileHandle>();
         try
@@ -191,7 +208,7 @@ static partial class NativeOperations
             {
                 EnsureJobCurrent(expires);
                 pins.Add(OpenFileRelative(pins[^1], segments[i]!, ReadAttributes |
-                    (i == segments.Length - 1 ? access : 0), directory: true, share: 3));
+                    (i == segments.Length - 1 ? access : 0), directory: true, share: 3, allowSystem: browsing));
             }
             return new(pins);
         }
@@ -629,8 +646,8 @@ static partial class NativeOperations
         try
         {
             var identity = result.Identity;
-            if (identity.Volume != manifest.Identity.Volume || identity.IndexHigh != manifest.Identity.IndexHigh ||
-                identity.IndexLow != manifest.Identity.IndexLow)
+            if (ownsHandle && (identity.Volume != manifest.Identity.Volume || identity.IndexHigh != manifest.Identity.IndexHigh ||
+                identity.IndexLow != manifest.Identity.IndexLow))
                 throw new NativeFailure("file_integrity");
             if (manifest.Directory)
             {
@@ -688,6 +705,10 @@ static partial class NativeOperations
 
     private static void RequireSingleManagedStream(SafeFileHandle handle)
     {
+        if (!ReadVolumeFeatures(handle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero,
+            out var features, IntPtr.Zero, 0))
+            throw new NativeFailure("file_unsupported");
+        if ((features & 0x00040000) == 0) return; // FILE_NAMED_STREAMS
         // Copying only the unnamed stream before a cross-volume delete would
         // discard named NTFS streams. Fail closed if there are additional streams.
         var data = Marshal.AllocHGlobal(4096);
@@ -772,7 +793,7 @@ static partial class NativeOperations
     {
         if (drive.DriveType is not (DriveType.Fixed or DriveType.Removable) || !drive.IsReady ||
             drive.Name is not { Length: 3 } || drive.Name[0] is < 'A' or > 'Z' ||
-            drive.DriveFormat is not ("NTFS" or "ReFS"))
+            drive.DriveFormat is not ("NTFS" or "ReFS" or "FAT" or "FAT32" or "exFAT"))
             throw new NativeFailure("file_scope");
 
         // Match a mounted local block volume. Device aliases and SUBST are
@@ -789,7 +810,7 @@ static partial class NativeOperations
     }
 
     private static SafeFileHandle OpenFileRelative(SafeFileHandle? parent, string name, uint access,
-        bool? directory = null, bool create = false, uint share = ShareRead)
+        bool? directory = null, bool create = false, uint share = ShareRead, bool allowSystem = false)
     {
         var text = Marshal.StringToHGlobalUni(name);
         var ptr = Marshal.AllocHGlobal(Marshal.SizeOf<ManagedUnicodeString>());
@@ -816,7 +837,7 @@ static partial class NativeOperations
             try
             {
                 CheckManagedStatus(status);
-                InspectManagedFile(file, allowSystem: parent is null);
+                InspectManagedFile(file, allowSystem: allowSystem || parent is null);
                 return file;
             }
             catch
@@ -904,6 +925,10 @@ static partial class NativeOperations
 
     [DllImport("ntdll.dll", EntryPoint = "RtlNtStatusToDosError", ExactSpelling = true)]
     private static extern uint ManagedStatusToWin32(int status);
+
+    [DllImport("kernel32.dll", EntryPoint = "GetVolumeInformationByHandleW", ExactSpelling = true)]
+    private static extern bool ReadVolumeFeatures(SafeFileHandle file, IntPtr volumeName, uint nameLength,
+        IntPtr serial, IntPtr maximumComponent, out uint flags, IntPtr fileSystemName, uint fileSystemNameLength);
 
     [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandle", ExactSpelling = true)]
     private static extern bool ReadManagedFileInfo(SafeFileHandle handle, out ManagedFileInfo info);

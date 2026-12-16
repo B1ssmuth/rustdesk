@@ -25,7 +25,7 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
   List<Map> _rows = [];
   String _query = '';
   String _sort = 'cpu';
-  String _filter = 'managed';
+  String _filter = 'all';
   bool _ascending = false;
   late bool _auto = widget.admin.native;
   bool _truncated = false;
@@ -162,9 +162,48 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
     }
   }
 
+  Future<void> _priority(Map row) async {
+    final selected = await showDialog<String>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: Text(t('Process priority', 'Приоритет процесса')),
+        children: [
+          for (final (value, label) in [
+            ('idle', t('Low', 'Низкий')),
+            ('below_normal', t('Below normal', 'Ниже обычного')),
+            ('normal', t('Normal', 'Обычный')),
+            ('above_normal', t('Above normal', 'Выше обычного')),
+            ('high', t('High', 'Высокий')),
+          ])
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, value),
+              child: Text(label),
+            ),
+        ],
+      ),
+    );
+    if (selected == null || !_active || _busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await widget.admin.run('process_priority', _asset, {
+        'pid': row['pid'],
+        'started': row['priority_started'],
+        'priority': selected,
+      });
+    } catch (error) {
+      if (_active) setState(() => _error = windowsAdminError(error, t));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<void> _details(Map row) {
     final stop = row['stop_reason'] as String?;
     final restart = row['restart_reason'] as String?;
+    final priority = row['priority_reason'] as String?;
     return showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
@@ -179,6 +218,8 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
           '${t('Started', 'Запуск')} · ${_start(row['started_at']?.toString() ?? '')}',
           if (stop != null)
             '${t('End process', 'Завершить процесс')} · ${windowsAdminError(WindowsAdminFailure(stop), t)}',
+          if (priority != null)
+            '${t('Change priority', 'Изменить приоритет')} · ${windowsAdminError(WindowsAdminFailure(priority), t)}',
           if (restart != null)
             '${t('Restart application', 'Перезапустить приложение')} · ${windowsAdminError(WindowsAdminFailure(restart), t)}',
         ].join('\n'))),
@@ -348,6 +389,8 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
               'pid': t('Copy PID', 'Копировать PID'),
               if (row['path'] != null)
                 'path': t('Copy path', 'Копировать путь'),
+              if (row['priority_started'] != null)
+                'priority': t('Change priority', 'Изменить приоритет'),
               if (row['started'] != null && _error == null)
                 'stop': t('End process', 'Завершить процесс'),
               if (row['started'] != null &&
@@ -360,6 +403,8 @@ class _WindowsProcessesState extends State<WindowsProcesses> {
               onSelected: (action) async {
                 if (action == 'details') {
                   await _details(row);
+                } else if (action == 'priority') {
+                  await _priority(row);
                 } else if (action == 'pid' || action == 'path') {
                   await Clipboard.setData(
                       ClipboardData(text: row[action].toString()));

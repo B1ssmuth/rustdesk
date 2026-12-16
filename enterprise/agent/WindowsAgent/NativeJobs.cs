@@ -61,7 +61,8 @@ static class NativeJobs
         using var request = Request(new Uri(root, "poll"), token, JsonContent.Create(new { nonce }));
         request.Headers.Add("X-Yesdesk-Native-Protocol", "2");
         request.Headers.Add("X-Yesdesk-Agent-Software", "1");
-        request.Headers.Add("X-Yesdesk-Agent-Files", "3");
+        request.Headers.Add("X-Yesdesk-Agent-Files", "4");
+        request.Headers.Add("X-Yesdesk-Operator-Admin", "1");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
         timeout.CancelAfter(TimeSpan.FromSeconds(6));
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
@@ -203,7 +204,13 @@ static class NativeJobs
             {
                 "software_install" => await InstallAsync(client, root, device, token, job,
                     stateRoot ?? throw new InvalidDataException(), stop),
+                "software_candidates" when job.Arguments.TryGetProperty("operator_inventory", out var inventory) &&
+                    inventory.ValueKind == JsonValueKind.True => await NativeOperations.ListRemovalForOperator(job),
+                "software_remove" => await NativeOperations.ExecuteOperatorRemoval(job),
                 "file_list" or "file_change" or "file_transfer" => await NativeOperations.ExecuteOperatorFile(root, token, job, stop),
+                "process_list" or "process_stop" or "process_restart" or "process_priority" or "service_list" or "service_start" or
+                "service_stop" or "service_restart" or "service_pause" or "service_continue" or "service_mode" =>
+                    await NativeOperations.ExecuteOperatorAdministration(job),
                 _ => NativeOperations.Execute(job),
             };
             result = new(nonce, "completed", null, data);
@@ -243,7 +250,8 @@ static class NativeJobs
         try
         {
             var encoded = JsonSerializer.SerializeToUtf8Bytes(result, Protocol);
-            if (encoded.Length > ResultLimit)
+            var limit = job.Operation is "process_list" or "service_list" ? 4 * 1024 * 1024 : ResultLimit;
+            if (encoded.Length > limit)
             {
                 Diagnostic(log, job, "report", null, "result_too_large");
                 encoded = JsonSerializer.SerializeToUtf8Bytes(

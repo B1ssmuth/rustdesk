@@ -197,7 +197,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
     }
   }
 
-  Future<void> _findRemovalOptions() async {
+  Future<void> _findRemovalOptions({bool preserveNotice = false}) async {
     final admin = widget.softwareAdmin;
     if (admin == null || _removalBusy) return;
     setState(() {
@@ -205,7 +205,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       _candidateJob = null;
       _candidates = [];
       _blocked = [];
-      _removalNotice = null;
+      if (!preserveNotice) _removalNotice = null;
     });
     try {
       final result = await admin.read('software_candidates', '', () => mounted);
@@ -216,7 +216,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         _candidateExpiry = DateTime.now().add(const Duration(minutes: 8));
         _candidates = rows;
         _blocked = (result['blocked'] as List? ?? []).whereType<Map>().toList();
-        if (rows.isEmpty) {
+        if (rows.isEmpty && !preserveNotice) {
           _removalNotice = t(
               'The agent found no products it can safely uninstall.',
               'На рабочей станции нет разрешённых вариантов удаления.');
@@ -241,18 +241,22 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
 
   Map? _removalOption(Map row) {
     final code = _productCode(row);
-    final matches = _candidates.where((candidate) => code.isNotEmpty
-        ? candidate['kind'] == 'msi' && _productCode(candidate) == code
-        : candidate['kind'] == 'exe' && _sameLabels(candidate, row));
+    final matches = _candidates.where((candidate) =>
+        candidate['scope'] == row['scope'] &&
+        (code.isNotEmpty
+            ? candidate['kind'] == 'msi' && _productCode(candidate) == code
+            : candidate['kind'] == 'exe' && _sameLabels(candidate, row)));
     return matches.length == 1 ? matches.first : null;
   }
 
   String _removalReason(Map row) {
     final code = _productCode(row);
     final block = _blocked
-        .where((item) => _productCode(item).isNotEmpty
-            ? _productCode(item) == code
-            : _sameLabels(item, row))
+        .where((item) =>
+            item['scope'] == row['scope'] &&
+            (_productCode(item).isNotEmpty
+                ? _productCode(item) == code
+                : _sameLabels(item, row)))
         .firstOrNull;
     return switch (block?['reason']) {
       'windows_policy' =>
@@ -324,13 +328,20 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       });
       if (!mounted) return;
       setState(() {
-        _removalNotice = softwareRemovalOutcome(result['state'], result, t);
+        _removalNotice =
+            product['scope'] == 'operator' && result['state'] == 'completed'
+                ? t('Removal confirmed by Windows Installer',
+                    'Удаление подтверждено Windows Installer')
+                : softwareRemovalOutcome(result['state'], result, t);
         _snapshot = widget.load();
       });
     } catch (error) {
       if (mounted) setState(() => _removalNotice = windowsAdminError(error, t));
     } finally {
-      if (mounted) setState(() => _removalBusy = false);
+      if (mounted) {
+        setState(() => _removalBusy = false);
+        await _findRemovalOptions(preserveNotice: true);
+      }
     }
   }
 
@@ -374,18 +385,24 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
 
   Widget _programs(Map metrics) {
     final programs = metrics['programs'] as List?;
-    if (programs == null) {
+    final personal = [
+      for (final item in [..._candidates, ..._blocked])
+        if (item['scope'] == 'operator') item,
+    ];
+    if (programs == null && personal.isEmpty) {
       return Center(
           child: Text(
               t('No software inventory.', 'Нет данных об установленном ПО.')));
     }
-    final rows = programs
+    final rows = [...?programs, ...personal]
         .whereType<Map>()
         .map((entry) => {
               ...entry,
-              'catalog': entry['in_catalog'] == true
-                  ? t('In catalog', 'В каталоге')
-                  : null,
+              'catalog': entry['scope'] == 'operator'
+                  ? t('Personal installation', 'Пользовательская установка')
+                  : entry['in_catalog'] == true
+                      ? t('In catalog', 'В каталоге')
+                      : null,
               'gpsi': entry['gpsi_history'] == true
                   ? t('GPSI history', 'История GPSI')
                   : null,

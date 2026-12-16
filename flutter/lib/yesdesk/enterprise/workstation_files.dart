@@ -119,6 +119,9 @@ class _FilePaneState extends State<_FilePane> {
   String? _error;
   DateTime? _received;
   bool _truncated = false;
+  int? _nextOffset;
+  bool _writableScope = true;
+  bool _showHidden = true;
   bool _busy = false;
   final _selected = <String>{};
   String? _notice;
@@ -158,13 +161,16 @@ class _FilePaneState extends State<_FilePane> {
       _received = null;
       _error = null;
       _truncated = false;
+      _nextOffset = null;
+      _writableScope = true;
       _selected.clear();
       _notice = null;
       widget.folder.value = null;
     }
   }
 
-  Future<void> _browse([String? drive, List<String> path = const []]) async {
+  Future<void> _browse(
+      [String? drive, List<String> path = const [], int? offset]) async {
     if (_busy || !widget.active) return;
     setState(() {
       _busy = true;
@@ -183,6 +189,8 @@ class _FilePaneState extends State<_FilePane> {
           _drive = null;
           _received = null;
           _truncated = false;
+          _nextOffset = null;
+          _writableScope = true;
           _error = t(
               'File browsing is unavailable. Check Agent connectivity, version and AD permissions.',
               'Просмотр файлов недоступен. Проверьте подключение и версию агента и права AD.');
@@ -196,11 +204,17 @@ class _FilePaneState extends State<_FilePane> {
         '',
         () => mounted && widget.active,
         {
-          if (drive != null) ...{'drive': drive, 'components': path}
+          if (drive != null) ...{'drive': drive, 'components': path},
+          if (offset != null) 'offset': offset
         },
       );
       if (!mounted || !widget.active) return;
-      final entries = (data['entries'] as List? ?? []).cast<Map>()
+      final entries = {
+        if (offset != null)
+          for (final item in _entries) item['name']: item,
+        for (final item in (data['entries'] as List? ?? []).cast<Map>())
+          item['name']: item,
+      }.values.toList()
         ..sort((a, b) {
           if (a['directory'] != b['directory'])
             return a['directory'] == true ? -1 : 1;
@@ -216,12 +230,18 @@ class _FilePaneState extends State<_FilePane> {
         _entries = entries;
         _received = DateTime.now();
         _truncated = data['truncated'] == true;
+        _nextOffset = data['next_offset'] as int?;
+        _writableScope = data['writable_scope'] != false;
       });
     } catch (error) {
       if (!mounted || !widget.active) return;
-      widget.folder.value = null;
       setState(() {
-        _entries = [];
+        if (offset == null ||
+            error is CorporateApiError && error.statusCode == 403) {
+          widget.folder.value = null;
+          _entries = [];
+          _nextOffset = null;
+        }
         _received = null;
         _error = error is CorporateApiError && error.statusCode == 403
             ? t('File access was denied.', 'Доступ к файлам запрещён.')
@@ -315,7 +335,7 @@ class _FilePaneState extends State<_FilePane> {
   Future<void> _change(String action, List<String> names) async {
     final drive = _drive;
     final path = List<String>.of(_path);
-    if (drive == null || _busy || !widget.active) return;
+    if (drive == null || _busy || !widget.active || !_writableScope) return;
     final options = await _prompt(action, names);
     if (!mounted || !widget.active || _busy || options == null) return;
     final folder = options['folder']!;
@@ -394,6 +414,7 @@ class _FilePaneState extends State<_FilePane> {
     if (!mounted ||
         !widget.active ||
         _busy ||
+        !_writableScope ||
         _drive == null ||
         widget.session == null ||
         localPaths.isEmpty) return;
@@ -627,7 +648,10 @@ class _FilePaneState extends State<_FilePane> {
     final enabled = !_busy && widget.active;
     return DropTarget(
       onDragDone: (detail) {
-        if (enabled && drive != null && widget.session != null) {
+        if (enabled &&
+            _writableScope &&
+            drive != null &&
+            widget.session != null) {
           unawaited(_upload(detail.files.map((file) => file.path).toList()));
         }
       },
@@ -643,7 +667,7 @@ class _FilePaneState extends State<_FilePane> {
                   OutlinedButton.icon(
                     onPressed: enabled ? () => _browse() : null,
                     icon: const Icon(Icons.storage_outlined),
-                    label: Text(t('Managed drives', 'Управляемые диски')),
+                    label: Text(t('Local drives', 'Локальные диски')),
                   ),
                   if (drive != null)
                     IconButton(
@@ -662,13 +686,25 @@ class _FilePaneState extends State<_FilePane> {
                       icon: const Icon(Icons.refresh),
                       onPressed: enabled ? () => _browse(drive, _path) : null,
                     ),
-                  if (drive != null && widget.session != null)
+                  if (drive != null && _writableScope && widget.session != null)
                     TextButton.icon(
                       onPressed: enabled ? _uploadPicker : null,
                       icon: const Icon(Icons.upload_file_outlined),
                       label: Text(t('Upload', 'Загрузить')),
                     ),
                   if (drive != null)
+                    FilterChip(
+                      label: Text(t('Hidden and system files',
+                          'Скрытые и системные файлы')),
+                      selected: _showHidden,
+                      onSelected: enabled
+                          ? (value) => setState(() {
+                                _showHidden = value;
+                                _selected.clear();
+                              })
+                          : null,
+                    ),
+                  if (drive != null && _writableScope)
                     TextButton.icon(
                       onPressed: enabled ? () => _change('mkdir', []) : null,
                       icon: const Icon(Icons.create_new_folder_outlined),
@@ -700,7 +736,12 @@ class _FilePaneState extends State<_FilePane> {
               ]),
             if (_error case final error?) Text(error),
             if (_notice case final notice?) Text(notice),
-            if (_truncated)
+            if (_nextOffset case final offset?)
+              TextButton(
+                onPressed: enabled ? () => _browse(drive, _path, offset) : null,
+                child: Text(t('Load more entries', 'Показать ещё')),
+              )
+            else if (_truncated)
               Text(t('Part of this directory is displayed.',
                   'Показана часть содержимого папки.')),
             if (drive != null)
@@ -711,8 +752,8 @@ class _FilePaneState extends State<_FilePane> {
                   ? ListView(children: [
                       if (_received != null && _drives.isEmpty)
                         ListTile(
-                            title: Text(t('No managed directories found.',
-                                'Управляемые папки не найдены.'))),
+                            title: Text(t('No local drives available.',
+                                'Нет доступных локальных дисков.'))),
                       for (final item in _drives)
                         ListTile(
                           leading: const Icon(Icons.storage_outlined),
@@ -726,21 +767,25 @@ class _FilePaneState extends State<_FilePane> {
                           ListTile(
                               title: Text(t('This directory is empty.',
                                   'Эта папка пуста.'))),
-                        for (final item in _entries)
+                        for (final item in _entries.where(
+                            (item) => _showHidden || item['hidden'] != true))
                           ListTile(
                             dense: true,
                             leading: Icon(item['directory'] == true
                                 ? Icons.folder_outlined
                                 : Icons.insert_drive_file_outlined),
                             title: Text(item['name'] as String),
-                            subtitle: Text(formatYesDeskTime(item['modified'])),
+                            subtitle: Text(item['operable'] == false
+                                ? t('Restricted by file safety policy',
+                                    'Ограничено политикой безопасности файлов')
+                                : formatYesDeskTime(item['modified'])),
                             trailing:
                                 Row(mainAxisSize: MainAxisSize.min, children: [
                               if (item['size'] case final num size)
                                 Text(_size(size)),
                               Checkbox(
                                 value: _selected.contains(item['name']),
-                                onChanged: !enabled
+                                onChanged: !enabled || item['operable'] == false
                                     ? null
                                     : (checked) => setState(() {
                                           final name = item['name'] as String;
@@ -753,7 +798,7 @@ class _FilePaneState extends State<_FilePane> {
                                         }),
                               ),
                               PopupMenuButton<String>(
-                                enabled: enabled,
+                                enabled: enabled && item['operable'] != false,
                                 onSelected: (action) {
                                   final name = item['name'] as String;
                                   if (action == 'download' ||
@@ -788,7 +833,9 @@ class _FilePaneState extends State<_FilePane> {
                                 ],
                               ),
                             ]),
-                            onTap: enabled && item['directory'] == true
+                            onTap: enabled &&
+                                    item['directory'] == true &&
+                                    item['browse'] != false
                                 ? () => _browse(
                                     drive, [..._path, item['name'] as String])
                                 : null,

@@ -20,7 +20,7 @@ import agent_software
 import managed_ad
 import workstation_transfer
 
-OP = Literal["process_list", "process_stop", "process_restart", "service_list", "service_start", "service_stop",
+OP = Literal["process_list", "process_stop", "process_restart", "process_priority", "service_list", "service_start", "service_stop",
              "service_restart", "service_pause", "service_continue", "service_mode", "events_system", "events_application", "events_security",
              "power_restart", "power_shutdown", "diagnostics", "network_ping", "network_dns", "print_cancel",
              "session_notify", "session_disconnect", "session_logoff", "software_candidates", "software_remove", "software_install", "file_list", "file_change", "file_transfer"]
@@ -28,9 +28,11 @@ PREFIX = "/v2/devices/{device_id}/native-windows"
 AGENT_PREFIX = "/v2/agents/{device_id}/native-windows"
 MAC_PREFIX = b"YES Desk native job v1\n"
 NONCE = r"^[0-9a-f]{48}$"
-MUTATIONS = {"process_stop", "process_restart", "service_start", "service_stop", "service_restart",
+MUTATIONS = {"process_stop", "process_restart", "process_priority", "service_start", "service_stop", "service_restart",
              "service_pause", "service_continue", "service_mode", "power_restart", "power_shutdown",
              "print_cancel", "session_notify", "session_disconnect", "session_logoff", "software_remove", "software_install", "file_change"}
+OPERATOR_ADMIN = {"process_list", "process_stop", "process_restart", "process_priority", "service_list", "service_start",
+                  "service_stop", "service_restart", "service_pause", "service_continue", "service_mode"}
 FILES = {"file_list", "file_change", "file_transfer"}
 SOFTWARE = {"software_candidates", "software_remove", "software_install"}
 INSTALLER = {"software_remove", "software_install"}
@@ -46,7 +48,7 @@ FAILURES = {"protected", "process_changed", "not_found", "windows_permission", "
             "target_changed", "result_unconfirmed", "software_policy", "installer_busy", "installer_integrity",
             "installer_download", "installer_architecture", "installer_authorization", "installer_already_current", "file_scope",
             "file_conflict", "file_not_empty", "file_unsupported", "file_transfer", "file_too_large", "file_changed",
-            "file_identity", "file_tree_limit", "file_integrity", "file_move_incomplete", "file_delete_incomplete"}
+            "file_identity", "operator_identity", "file_tree_limit", "file_integrity", "file_move_incomplete", "file_delete_incomplete"}
 
 
 class Payload(BaseModel):
@@ -58,8 +60,12 @@ class ProcessTarget(Payload):
     started: str = Field(pattern=r"^[0-9]{20}$")
 
 
+class ProcessPriorityTarget(ProcessTarget):
+    priority: Literal["idle", "below_normal", "normal", "above_normal", "high"]
+
+
 class ServiceTarget(Payload):
-    service: str = Field(pattern=r"^[a-zA-Z0-9_.\- ]{1,128}$")
+    service: str = Field(pattern=r"^[^\\/\x00-\x1f\x7f-\x9f]{1,256}$")
     mode: Literal["Automatic", "DelayedAuto", "Manual", "Disabled"] | None = None
 
 
@@ -117,6 +123,16 @@ class FileListTarget(Payload):
         return self
 
 
+class FilePageTarget(FileListTarget):
+    offset: int | None = Field(default=None, ge=0, le=9_007_199_254_740_991)
+
+    @model_validator(mode="after")
+    def check_offset(self):
+        if self.offset is not None and self.drive is None:
+            raise ValueError("A directory is required for paging")
+        return self
+
+
 class FileChangeTarget(FileListTarget):
     drive: str = Field(pattern=r"^[A-Z]$")
     components: list[str] = Field(max_length=32)
@@ -168,15 +184,20 @@ class FileTransferTarget(FileListTarget):
 
 
 class FileListEntry(Payload):
-    name: str
+    name: str = Field(min_length=1, max_length=255)
     directory: bool
     size: int | None = Field(ge=0, le=2**53 - 1)
     modified: str = Field(max_length=32)
+    browse: bool | None = None
+    operable: bool | None = None
+    hidden: bool = False
 
 
 class FileListResult(Payload):
     entries: list[FileListEntry] = Field(max_length=512)
     truncated: bool
+    next_offset: int | None = Field(default=None, ge=1, le=9_007_199_254_740_991)
+    writable_scope: bool = True
 
 
 class InstallProgress(Payload):
@@ -186,17 +207,19 @@ class InstallProgress(Payload):
 
 class RemovalProduct(HashedTarget):
     name: str = Field(min_length=1, max_length=256)
-    version: str = Field(min_length=1, max_length=128)
+    version: str = Field(max_length=128)
     publisher: str = Field(max_length=256)
     kind: Literal["msi", "exe"]
     product_code: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+    scope: Literal["operator"] | None = None
 
 
 class RemovalBlock(Payload):
     name: str = Field(min_length=1, max_length=256)
-    version: str = Field(min_length=1, max_length=128)
+    version: str = Field(max_length=128)
     publisher: str = Field(max_length=256)
     product_code: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+    scope: Literal["operator"] | None = None
     reason: Literal["protected", "untrusted_registration", "windows_policy", "msi_identity", "no_verified_uninstaller", "unverified_uninstaller_file"]
 
 
@@ -249,6 +272,8 @@ class JobRequest(Payload):
             raise ValueError("Confirmation required")
         if self.operation in ("process_stop", "process_restart"):
             model = ProcessTarget.model_validate(self.arguments)
+        elif self.operation == "process_priority":
+            model = ProcessPriorityTarget.model_validate(self.arguments)
         elif self.operation in MUTATIONS and self.operation.startswith("service_"):
             model = ServiceTarget.model_validate(self.arguments)
             if (self.operation == "service_mode") != (model.mode is not None):
@@ -269,7 +294,7 @@ class JobRequest(Payload):
         elif self.operation == "software_install":
             model = InstallTarget.model_validate(self.arguments)
         elif self.operation == "file_list":
-            model = FileListTarget.model_validate(self.arguments)
+            model = FilePageTarget.model_validate(self.arguments)
         elif self.operation == "file_change":
             model = FileChangeTarget.model_validate(self.arguments)
         elif self.operation == "file_transfer":
@@ -379,7 +404,7 @@ def known_gpsi(db, device_id, product):
 
 def validate_candidates(db, device_id, data):
     try:
-        if set(data) not in ({"rows"}, {"rows", "blocked"}) or not isinstance(data["rows"], list) or len(data["rows"]) > 128:
+        if set(data) not in ({"rows"}, {"rows", "blocked"}) or not isinstance(data["rows"], list) or len(data["rows"]) > 256:
             raise ValueError("Invalid product list")
         rows = [RemovalProduct.model_validate(item).model_dump() for item in data["rows"]]
         blocked_data = data.get("blocked", [])
@@ -388,6 +413,8 @@ def validate_candidates(db, device_id, data):
         blocked = [RemovalBlock.model_validate(item).model_dump() for item in blocked_data]
         if len({product["target"] for product in rows}) != len(rows):
             raise ValueError("Duplicate product identity")
+        if any(product["scope"] == "operator" and product["kind"] != "msi" for product in rows):
+            raise ValueError("Invalid operator product")
         if any(product["kind"] == "msi" and product["product_code"] is None for product in rows):
             raise ValueError("Missing MSI identity")
     except ValueError:
@@ -395,7 +422,7 @@ def validate_candidates(db, device_id, data):
     permitted = []
     for product in rows:
         if known_gpsi(db, device_id, product):
-            blocked.append({key: product[key] for key in ("name", "version", "publisher", "product_code")} | {"reason": "windows_policy"})
+            blocked.append({key: product[key] for key in ("name", "version", "publisher", "product_code", "scope")} | {"reason": "windows_policy"})
         else:
             permitted.append(product)
     return {"rows": permitted, **({"blocked": blocked} if "blocked" in data or blocked else {})}
@@ -499,9 +526,16 @@ def install_routes(app, Db, Cred, windows_agent_device):
                 raise HTTPException(409, "Agent update required")
         if payload.operation in EXTENDED and device["protocol"] < 2:
             raise HTTPException(409, "Agent update required")
+        if payload.operation in OPERATOR_ADMIN:
+            if device["protocol"] < 7 and payload.operation in MUTATIONS:
+                raise HTTPException(409, "Agent update required for personal Windows authorization")
+            if device["protocol"] >= 7:
+                payload.arguments["operator_context"] = True
         if payload.operation in FILES:
             if device["protocol"] < 6 or not payload.operator_paths:
                 raise HTTPException(409, "Client and Agent must support operator drive paths")
+            if "offset" in payload.arguments and device["protocol"] < 7:
+                raise HTTPException(409, "Agent update required for directory pagination")
             payload.arguments["operator_context"] = True
             if payload.operation in {"file_transfer", "file_change"}:
                 maximum = workstation_transfer.limit()
@@ -520,7 +554,11 @@ def install_routes(app, Db, Cred, windows_agent_device):
         if payload.operation == "software_remove":
             product = choose_removal_product(db, device_id, device["agent_hash"], user["username"],
                                              session_hash, payload.arguments)
-            payload.arguments = {"target": product["target"]}
+            if device["protocol"] < 7:
+                raise HTTPException(409, "Agent update required for personal software removal")
+            payload.arguments = {"target": product["target"], "operator_context": True}
+            if product.get("scope") == "operator":
+                payload.arguments["operator_product"] = True
         if payload.operation == "software_install":
             product = agent_software.ticket(agent_software.lookup(db, UUID(payload.arguments["package"])))
             if known_gpsi(db, device_id, product):
@@ -657,7 +695,9 @@ def install_routes(app, Db, Cred, windows_agent_device):
             raise HTTPException(403, "Managed device lease required")
         protocol = 2 if request.headers.get("X-Yesdesk-Native-Protocol") == "2" else 1
         if protocol == 2 and request.headers.get("X-Yesdesk-Agent-Software") == "1":
-            protocol = {"1": 4, "2": 5, "3": 6}.get(request.headers.get("X-Yesdesk-Agent-Files"), 3)
+            protocol = {"1": 4, "2": 5, "3": 6, "4": 7}.get(request.headers.get("X-Yesdesk-Agent-Files"), 3)
+        if protocol == 7 and request.headers.get("X-Yesdesk-Operator-Admin") != "1":
+            protocol = 6
         if protocol >= 4 and os.getenv("YESDESK_AD_WINDOWS_FILES_GROUP", "").strip():
             workstation_transfer.cleanup(db)
         db.execute(
@@ -687,13 +727,17 @@ def install_routes(app, Db, Cred, windows_agent_device):
                 return {"job": None}
             operation, arguments = row["operation"], row["arguments"]
             permit = (operation not in EXTENDED or protocol >= 2) and allowed(roles, operation, arguments)
+            if operation in OPERATOR_ADMIN and (operation in MUTATIONS or protocol >= 7):
+                permit = permit and protocol >= 7 and arguments.get("operator_context") is True
             if operation in FILES:
                 permit = permit and protocol >= 6 and arguments.get("operator_context") is True
             if permit and operation in NETWORK:
                 permit = arguments == network_scope(operation, arguments["target"])
             if permit and operation == "software_remove":
+                if arguments.get("operator_context") is not True or protocol < 7:
+                    permit = False
                 try:
-                    permit = not known_gpsi(db, device_id, row["software_product"])
+                    permit = permit and not known_gpsi(db, device_id, row["software_product"])
                 except HTTPException:
                     permit = False
             if operation == "software_install":
@@ -720,7 +764,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
                         "id": str(row["id"]), "device_id": str(device_id), "nonce": payload.nonce,
                         "operator_sid": row["operator_sid"], "operation": row["operation"],
                         "arguments": (row["software_product"] if operation == "software_install" else
-                                      ({"explain": True, **({"file_reasons": True} if protocol >= 4 else {})})
+                                      ({"explain": True, **({"file_reasons": True} if protocol >= 4 else {}),
+                                        **({"operator_inventory": True, "operator_context": True} if protocol >= 7 else {})})
                                       if operation == "software_candidates" and protocol >= 3 else
                                       row["arguments"]),
                         "expires": issued["issued_at"] + 8,
@@ -932,8 +977,9 @@ def install_routes(app, Db, Cred, windows_agent_device):
                 try:
                     if "drive" in row["arguments"]:
                         listing = FileListResult.model_validate(result.data)
-                        if any(not valid_file_component(entry.name) or (entry.size is None) != entry.directory
-                               for entry in listing.entries):
+                        if any((entry.name in {".", ".."} or any(ch in entry.name for ch in "\\/:\0")
+                                or not valid_file_component(entry.name) and (entry.browse is not False or entry.operable is not False)
+                                or (entry.size is None) != entry.directory) for entry in listing.entries):
                             raise ValueError("Invalid file entry")
                     else:
                         drives = result.data.get("drives")
@@ -976,12 +1022,17 @@ def install_routes(app, Db, Cred, windows_agent_device):
                          and removal.exit_code in {0, 3010, 1641}
                          else "unconfirmed" if removal.timed_out or removal.exit_code in {0, 3010, 1641}
                          else "failed")
+                output = result.data
+                if (state == "scheduled" and row["operation"] == "software_remove"
+                        and row["software_product"].get("scope") == "operator"):
+                    state = "completed"  # Agent checked the exact user's Windows Installer registration.
+                    output = {**output, "inventory_confirmed": True}
                 if state == "scheduled":
                     db.execute(
                         """UPDATE native_windows_jobs SET scheduled_at=clock_timestamp(),
                            expires_at=clock_timestamp()+interval '5 minutes' WHERE id=%s""", (row["id"],),
                     )
-                transition(db, row, state, result.data)
+                transition(db, row, state, output)
                 return {"status": "ok"}
             if row["operation"] in POWER:
                 if (set(result.data) != {"scheduled", "seconds", "restart"}
@@ -1003,10 +1054,24 @@ def install_routes(app, Db, Cred, windows_agent_device):
 
     @app.post(AGENT_PREFIX + "/jobs/{job_id}/result")
     async def report(device_id: UUID, job_id: UUID, request: Request, db: Db, cred: Cred):
+        def list_result_authorized():
+            windows_agent_device(device_id, db, cred)
+            agent_hash = hashlib.sha256(cred.credentials.encode("ascii")).hexdigest()
+            return db.execute(
+                """SELECT 1 FROM native_windows_jobs WHERE id=%s AND device_id=%s AND agent_hash=%s
+                   AND operation IN ('process_list','service_list') AND state='running'
+                   AND expires_at>clock_timestamp()""", (job_id, device_id, agent_hash),
+            ).fetchone() is not None
+
         data = bytearray()
+        limit = MAX_RESULT
         async for chunk in request.stream():
-            if len(data) + len(chunk) > MAX_RESULT:
-                raise HTTPException(413, "Job result too large")
+            if len(data) + len(chunk) > limit:
+                if limit != MAX_RESULT or len(data) + len(chunk) > 4 * 1024 * 1024:
+                    raise HTTPException(413, "Job result too large")
+                if not await run_in_threadpool(list_result_authorized):
+                    raise HTTPException(413, "Job result too large")
+                limit = 4 * 1024 * 1024
             data.extend(chunk)
         try:
             result = Result.model_validate_json(data)

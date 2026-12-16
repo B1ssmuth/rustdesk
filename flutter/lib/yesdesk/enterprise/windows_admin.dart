@@ -60,6 +60,7 @@ class WindowsAdmin {
       'confirmed': const {
             'process_stop',
             'process_restart',
+            'process_priority',
             'service_start',
             'service_stop',
             'service_restart',
@@ -466,6 +467,9 @@ String? windowsAdminError(Object error, String Function(String, String) text) {
           'Адрес целевой машины изменился. Обновите каталог.'),
       'windows_identity' => text('Windows authenticated a different account.',
           'Windows приняла учётную запись с другим SID. Укажите доменную учётную запись оператора YES Desk.'),
+      'operator_identity' => text(
+          'Windows could not verify the personal operator token.',
+          'Не удалось подтвердить персональный токен оператора Windows.'),
       'file_identity' => text(
           'Windows could not create the authorized operator token.',
           'Windows не удалось получить персональный токен оператора.'),

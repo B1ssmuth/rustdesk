@@ -21,7 +21,7 @@ class _WindowsServicesState extends State<WindowsServices> {
   Set<String> _allowed = {};
   String _query = '';
   String? _state;
-  bool _onlyManaged = true;
+  bool _onlyManaged = false;
   String _sort = 'display';
   bool _ascending = true;
   bool _truncated = false;

@@ -26,7 +26,6 @@ import 'package:flutter_hbb/yesdesk/enterprise/corporate_session.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/software_workspace.dart';
 import 'package:flutter_hbb/yesdesk/theme.dart';
 import 'package:flutter_hbb/yesdesk/widgets.dart';
-import 'package:flutter_hbb/yesdesk/workspace_background.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
@@ -163,15 +162,7 @@ class _PeerTabPageState extends State<PeerTabPage>
     if (workspaceHeader != null) {
       return ListenableBuilder(
         listenable: corporateSession,
-        builder: (context, _) {
-          return isDesktop && !isWeb
-              ? workspaceBackground.backdrop(context,
-                  child: Builder(
-                    builder: (context) =>
-                        _buildWorkspace(model, workspaceHeader),
-                  ))
-              : _buildWorkspace(model, workspaceHeader);
-        },
+        builder: (context, _) => _buildWorkspace(model, workspaceHeader),
       );
     }
 
@@ -298,12 +289,7 @@ class _PeerTabPageState extends State<PeerTabPage>
             SizedBox(
               width: compact ? 60 : 212,
               child: Material(
-                color: colors.surface.withOpacity(
-                    workspaceBackground.source(Theme.of(context).brightness) ==
-                            'standard'
-                        ? 1
-                        : workspaceBackground
-                            .panelOpacity(Theme.of(context).brightness)),
+                color: colors.surface,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [

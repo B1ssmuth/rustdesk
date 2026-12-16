@@ -62,7 +62,7 @@ Denied(() => NativeOperations.Execute(Decode(Issue(
 Denied(() => NativeOperations.Execute(Decode(Issue(operation: "process_stop",
     arguments: JsonSerializer.SerializeToElement(new { pid = 4, started = "20260101000000000000" })))));
 Denied(() => NativeOperations.Execute(Decode(Issue(operation: "service_stop",
-    arguments: JsonSerializer.SerializeToElement(new { service = "invalid' name" })))));
+    arguments: JsonSerializer.SerializeToElement(new { service = "invalid/name" })))));
 Denied(() => NativeOperations.Execute(Decode(Issue(operation: "process_restart",
     arguments: JsonSerializer.SerializeToElement(new { pid = 4, started = "20260101000000000000" })))));
 Denied(() => NativeOperations.Execute(Decode(Issue(operation: "process_restart",
@@ -100,6 +100,10 @@ if (NativeOperations.BuiltInUninstaller("VLC media player", "VideoLAN")?.Id != "
     NativeOperations.BuiltInUninstaller("VLC media player", "Other publisher") is not null ||
     NativeOperations.BuiltInUninstaller("VLC media player updater", "VideoLAN") is not null)
     throw new Exception("VLC uninstall recipe must match the registered product.");
+if (!NativeOperations.IsQuietUninstallArgument("/VERYSILENT") ||
+    NativeOperations.IsQuietUninstallArgument("/interactive") ||
+    NativeOperations.QuoteInstallerArgument("a b") != "\"a b\"")
+    throw new Exception("Registered uninstall argument handling failed.");
 Console.WriteLine("VLC recipe identity checks passed.");
 foreach (var protectedName in new[] { "Windows", "AppData", ".SSH", ".env.production", "private.PFX", "NTUSER.DAT.LOG1" })
     if (!NativeOperations.ProtectedManagedFileComponent(protectedName))
