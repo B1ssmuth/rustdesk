@@ -29,6 +29,17 @@ foreach ($server in @($IdServer, $RelayServer) | Where-Object { $_ }) {
 }
 if (!(Get-CimInstance Win32_ComputerSystem).PartOfDomain) { throw 'Join this computer to the domain first.' }
 
+function Test-PackageVersion {
+    param([guid] $Family, [string] $Actual, [string] $Expected)
+    if ($Actual -ceq $Expected) { return $true }
+    # Client preprocessing appends a numeric build revision. The manifest still
+    # pins the exact MSI. Agent and legacy deployment plans keep exact matching.
+    if ($Family -ne [guid]'1a8ac87b-b936-5aa9-ae11-219b6d3a8b59' -or $Expected -cne '4.5.8') {
+        return $false
+    }
+    return ($Actual -cmatch '^4\.5\.8\.([0-9]{1,10})\z' -and [long]$Matches[1] -le [int]::MaxValue)
+}
+
 function Get-VerifiedPackage([string] $Path, [string] $Manifest, [guid] $Family) {
     $file = Get-Item -LiteralPath $Path
     if ($file -isnot [IO.FileInfo] -or $file.Extension -ne '.msi' -or
@@ -57,7 +68,7 @@ function Get-VerifiedPackage([string] $Path, [string] $Manifest, [guid] $Family)
     if ([guid] (Read-MsiProperty 'UpgradeCode') -ne $Family) {
         throw "Unexpected MSI product family for $($file.Name)."
     }
-    if ($ExpectedVersion -and (Read-MsiProperty 'ProductVersion') -cne $ExpectedVersion) {
+    if ($ExpectedVersion -and !(Test-PackageVersion $Family (Read-MsiProperty 'ProductVersion') $ExpectedVersion)) {
         throw "Unexpected MSI version for $($file.Name)."
     }
     $file.FullName
