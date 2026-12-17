@@ -139,6 +139,106 @@ void main() {
     session.dispose();
   });
 
+  for (final (language, brightness) in [
+    ('en', Brightness.light),
+    ('ru', Brightness.dark),
+  ]) {
+    testWidgets('maintenance is separate from the computer card in $language',
+        (tester) async {
+      tester.view.physicalSize = const Size(1250, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final session = CorporateSession(
+        managementUrl: 'https://management.example.test',
+        request: (_, __, ___, ____) async => {
+          'token': 'access',
+          'profile': {
+            'username': 'operator',
+            'role': 'admin',
+            'permissions': ['workstations', 'deployment'],
+            'ad_mfa': true,
+            'managed_ad': true,
+            'expires_at': DateTime.now().millisecondsSinceEpoch ~/ 1000 + 300,
+          },
+        },
+      );
+      await session.signIn('operator', 'domain password', '123456');
+      await tester.pumpWidget(MaterialApp(
+        theme: ThemeData(brightness: brightness, extensions: [
+          brightness == Brightness.dark
+              ? YesDeskColors.dark
+              : YesDeskColors.light,
+        ]),
+        home: Scaffold(
+            body: ManagedWorkspace(
+          language: language,
+          query: '',
+          tiles: false,
+          favorites: false,
+          session: session,
+          onConnect: (_) async {},
+          onUnattended: null,
+          api: (path, {query, method = 'GET', body}) async {
+            if (path == '/v2/workspace/ad-tree') {
+              return {
+                'rows': [
+                  {
+                    'device_id': 'device',
+                    'ad_id': 'ad',
+                    'hostname': 'Pilot workstation',
+                    'agent_registered': true,
+                    'online': true,
+                    'group_name': '',
+                    'workstation_policy_eligible': true,
+                  }
+                ],
+                'hotels': []
+              };
+            }
+            if (path.endsWith('/monitoring')) {
+              return {
+                'metrics': {'programs': []}
+              };
+            }
+            if (path.endsWith('/history')) return [];
+            if (method == 'POST') return {'id': 'job'};
+            if (path.endsWith('/job')) {
+              return {
+                'state': 'completed',
+                'result': {'rows': []}
+              };
+            }
+            return <String, dynamic>{};
+          },
+        )),
+      ));
+      await tester.pumpAndSettle();
+      final ru = language == 'ru';
+      final maintenance = find.ancestor(
+        of: find.text(
+            ru ? 'Обслуживание рабочих станций' : 'Workstation maintenance'),
+        matching: find.byWidgetPredicate((widget) => widget is TextButton),
+      );
+      expect(tester.widget<TextButton>(maintenance).onPressed, isNull);
+      await tester.tap(find.text('Pilot workstation'));
+      await tester.pumpAndSettle();
+      expect(
+          find.widgetWithText(Tab, ru ? 'Администрирование' : 'Administration'),
+          findsNothing);
+      expect(find.widgetWithText(Tab, ru ? 'Программы' : 'Programs'),
+          findsOneWidget);
+      final recipes = find.text(ru ? 'Рецепты удаления' : 'Uninstall recipes');
+      expect(recipes, findsNothing);
+      await tester.tap(maintenance);
+      await tester.pumpAndSettle();
+      expect(recipes, findsOneWidget);
+      expect(find.byType(Dialog), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      session.dispose();
+    });
+  }
+
   for (final (registered, online, id, canConnect) in [
     (true, true, '54787641', true),
     (true, false, '54787641', true),

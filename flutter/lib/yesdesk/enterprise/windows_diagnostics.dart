@@ -611,6 +611,9 @@ class _WindowsDiagnosticsState extends State<WindowsDiagnostics> {
                   onPressed: _busy ? null : () => _probe(false),
                   child: const Text('DNS')),
           ]),
+      if (_category == 'network')
+        Text(t('Ping and DNS run from the selected remote computer.',
+            'Ping и DNS выполняются с выбранного удалённого компьютера.')),
       if (_busy) const LinearProgressIndicator(),
       if (result != null) Text(windowsUpdatedAt(result.$1, t)),
       if (result != null && error != null)

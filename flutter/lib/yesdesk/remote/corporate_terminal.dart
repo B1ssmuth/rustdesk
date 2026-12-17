@@ -188,7 +188,6 @@ class _TerminalPane extends StatelessWidget {
             Expanded(
               child: CorporateTerminalView(
                 terminal: model.terminal,
-                controller: model.terminalController,
                 ready: model.terminalOpened,
                 active: active,
                 translate: translate,

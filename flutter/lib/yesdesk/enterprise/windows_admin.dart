@@ -83,7 +83,8 @@ class WindowsAdmin {
       String operation, Map<String, dynamic> arguments, bool Function()? active,
       {Future<void> Function(String)? prepare,
       Future<void>? cancelled,
-      bool maintenance = false}) async {
+      bool maintenance = false,
+      void Function()? onAwaitingInventory}) async {
     if (deviceId == null) throw const WindowsAdminFailure('agent_unsupported');
     if (active?.call() == false) throw const WindowsAdminFailure('cancelled');
     final queued = await request('$_nativePath/jobs', method: 'POST', body: {
@@ -136,15 +137,28 @@ class WindowsAdmin {
       rethrow;
     }
     final waiting = Stopwatch()..start();
-    final timeout = Duration(
+    var timeout = Duration(
         seconds: switch (operation) {
       'software_remove' => 200,
       'file_transfer' => 125,
       _ => 95,
     });
+    var awaitingInventory = false;
     while (waiting.elapsed < timeout) {
       if (active?.call() == false) throw const WindowsAdminFailure('cancelled');
       final status = await request(path) as Map;
+      if (onAwaitingInventory != null &&
+          operation == 'software_remove' &&
+          status['state'] == 'scheduled') {
+        if (!awaitingInventory) {
+          awaitingInventory = true;
+          // Match the server's five-minute window for inventory confirmation.
+          timeout = waiting.elapsed + const Duration(minutes: 5, seconds: 5);
+          onAwaitingInventory();
+        }
+        await Future<void>.delayed(const Duration(seconds: 3));
+        continue;
+      }
       switch (status['state']) {
         case 'completed':
         case 'scheduled':
@@ -222,6 +236,17 @@ class WindowsAdmin {
     return native
         ? _runNative(operation, arguments, active)
         : run(operation, asset, arguments);
+  }
+
+  Future<Map<String, dynamic>> removeSoftware(
+    Map<String, dynamic> arguments, {
+    required bool maintenance,
+    required bool Function() active,
+    required void Function() onAwaitingInventory,
+  }) {
+    if (!native) throw const WindowsAdminFailure('agent_unsupported');
+    return _runNative('software_remove', arguments, active,
+        maintenance: maintenance, onAwaitingInventory: onAwaitingInventory);
   }
 
   Future<Map<String, dynamic>> runMaintenance(

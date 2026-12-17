@@ -233,7 +233,9 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         }
       });
     } catch (error) {
-      if (mounted) setState(() => _removalNotice = windowsAdminError(error, t));
+      if (mounted && (!preserveNotice || _removalNotice == null)) {
+        setState(() => _removalNotice = windowsAdminError(error, t));
+      }
     } finally {
       if (mounted) setState(() => _removalBusy = false);
     }
@@ -269,13 +271,18 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
 
   Map? _removalBlock(Map row) {
     final code = _productCode(row);
-    return _blocked
-        .where((item) =>
-            item['scope'] == row['scope'] &&
-            (_productCode(item).isNotEmpty
-                ? _productCode(item) == code
-                : _sameLabels(item, row)))
-        .firstOrNull;
+    return _blocked.where((item) {
+      if (item['scope'] != row['scope'] ||
+          item['user_sid'] != row['user_sid']) {
+        return false;
+      }
+      if (row['package_name'] case final String package) {
+        return item['package_name'] == package;
+      }
+      return code.isNotEmpty
+          ? _productCode(item) == code
+          : _productCode(item).isEmpty && _sameLabels(item, row);
+    }).firstOrNull;
   }
 
   String _removalReason(Map row) {
@@ -291,7 +298,9 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       return t('Installed for a different Windows user.',
           'Установлено для другого пользователя Windows.');
     }
-    if (row['installer_type'] == 'appx') {
+    final block = _removalBlock(row);
+    if ((row['installer_type'] == 'appx' || row['kind'] == 'appx') &&
+        block == null) {
       return _candidateJob == null
           ? t('Removal availability has not been verified',
               'Доступность удаления не проверена')
@@ -307,14 +316,14 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       return t('The operator cannot remove this machine installation.',
           'У оператора недостаточно прав для удаления машинной установки.');
     }
-    final block = _removalBlock(row);
     return switch (block?['reason']) {
       'windows_policy' =>
-        t('Managed by Windows policy', 'Управляется политикой Windows'),
-      'protected' => t('Protected component', 'Защищённый компонент'),
+        t('Protected by corporate policy', 'Защищено корпоративной политикой'),
+      'protected' => t('Protected Windows or security component',
+          'Защищённый компонент Windows или средств безопасности'),
       'removal_approval_required' => t(
-          'An approved uninstall recipe is required.',
-          'Требуется предварительное утверждение рецепта удаления.'),
+          'The uninstaller has not been approved by an administrator.',
+          'Деинсталлятор ещё не утверждён администратором.'),
       'untrusted_registration' => t('Unsafe registry permissions',
           'Недоверенные права на запись в реестре'),
       'windows_permission' => t(
@@ -636,7 +645,10 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
 
   Future<void> _remove(Map row) async {
     final admin = widget.softwareAdmin;
-    if (admin == null || _removalBusy || _confirmingRemoval) return;
+    if (admin == null ||
+        _removalBusy ||
+        _confirmingRemoval ||
+        _refreshingPrograms) return;
     if (_candidateExpiry?.isAfter(DateTime.now()) != true) {
       await _findRemovalOptions();
       if (!mounted) return;
@@ -646,7 +658,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       await _findRemovalOptions(
           reviewTarget: pendingReview!['target'] as String);
       if (!mounted) return;
-      if (_availableRemoval(row)?['maintenance'] != true) {
+      if (_availableRemoval(row) == null) {
         setState(() => _removalNotice = _removalReason(row));
         return;
       }
@@ -666,9 +678,6 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         content: Text([
           "${row['display_name'] ?? row['name']} · ${row['version'] ?? '—'}",
           _ownerLabel(row),
-          if (maintenance)
-            t('The approved device maintenance recipe will be used.',
-                'Будет использован утверждённый рецепт обслуживания устройства.'),
           t('Windows may require a restart.',
               'Windows может потребовать перезагрузку.'),
         ].join('\n')),
@@ -689,16 +698,22 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       _candidateJob = null;
       _candidates = [];
       _blocked = [];
-      _removalNotice = null;
+      _removalNotice = t('Uninstalling program…', 'Удаление программы…');
     });
     try {
       final args = <String, dynamic>{
         'candidate_job': job,
         'target': product['target'],
       };
-      final result = maintenance
-          ? await admin.runMaintenance('software_remove', args)
-          : await admin.run('software_remove', '', args);
+      final result = await admin.removeSoftware(args,
+          maintenance: maintenance,
+          active: () => mounted,
+          onAwaitingInventory: () {
+            if (mounted)
+              setState(() => _removalNotice = t(
+                  'Waiting for refreshed inventory',
+                  'Ожидается обновлённая инвентаризация'));
+          });
       if (!mounted) return;
       setState(() {
         _removalNotice = product['kind'] == 'msi' &&
@@ -707,8 +722,8 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
             ? t('Removal confirmed by Windows Installer',
                 'Удаление подтверждено Windows Installer')
             : softwareRemovalOutcome(result['state'], result, t);
-        _snapshot = widget.load();
       });
+      await _refreshPrograms(requestRefresh: false);
     } catch (error) {
       if (mounted) setState(() => _removalNotice = windowsAdminError(error, t));
     } finally {
@@ -719,7 +734,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
     }
   }
 
-  Future<void> _refreshPrograms() async {
+  Future<void> _refreshPrograms({bool requestRefresh = true}) async {
     if (_refreshingPrograms) return;
     final previous =
         (_lastSnapshot?['metrics'] as Map?)?['software_received_at'];
@@ -728,15 +743,17 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       _refreshNotice = null;
     });
     try {
-      await widget.refreshPrograms?.call();
+      final requireFresh =
+          requestRefresh ? widget.refreshPrograms != null : previous != null;
+      if (requestRefresh) await widget.refreshPrograms?.call();
       for (var attempt = 0; attempt < 20 && mounted; attempt++) {
         final next = await widget.load() as Map;
         if (!mounted) return;
         final observed = (next['metrics'] as Map?)?['software_received_at'];
-        if (widget.refreshPrograms == null ||
-            observed != null && observed != previous) {
+        if (!requireFresh || observed != null && observed != previous) {
           setState(() => _snapshot = Future.value(next));
-          if (widget.canRemoveSoftware) await _findRemovalOptions();
+          if (requestRefresh && widget.canRemoveSoftware)
+            await _findRemovalOptions();
           return;
         }
         await Future<void>.delayed(const Duration(seconds: 3));
@@ -1053,6 +1070,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
       Expanded(
         child: ManagementTable(
           headings: _columns.values.toList(),
+          primaryColumn: 0,
           rowCount: rows.length,
           leadingAction: true,
           onOpen: widget.administrationOnly
@@ -1104,7 +1122,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
             }
             return IconButton.filledTonal(
               tooltip: t('Uninstall', 'Удалить'),
-              onPressed: () => group.length > 1
+              onPressed: () => available.length > 1
                   ? _showOwners(group, uninstall: true)
                   : _remove(available.single),
               icon: const Icon(Icons.delete_outline),
@@ -1167,7 +1185,9 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                       seconds: true)),
               trailing: widget.programs
                   ? FilledButton.tonalIcon(
-                      onPressed: _refreshingPrograms ? null : _refreshPrograms,
+                      onPressed: _refreshingPrograms || _removalBusy
+                          ? null
+                          : _refreshPrograms,
                       icon: const Icon(Icons.refresh),
                       label: Text(
                           t('Refresh programs', 'Обновить список программ')))

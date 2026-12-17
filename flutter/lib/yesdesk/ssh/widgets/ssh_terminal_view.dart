@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:xterm/xterm.dart';
 
+import '../../terminal_selection.dart';
 import '../../widgets.dart';
 import '../controllers/ssh_tab.dart';
 import '../models/ssh_profile.dart';
@@ -24,7 +25,7 @@ enum _TerminalAction { copy, paste }
 
 class _SshTerminalViewState extends State<SshTerminalView> {
   final _view = GlobalKey<TerminalViewState>();
-  late final _selection = _TerminalSelection(
+  late final _selection = TerminalSelection(
     cellAt: (position) {
       final render = _view.currentState!.renderTerminal;
       final local = render.globalToLocal(position);
@@ -365,60 +366,6 @@ class _SshTerminalViewState extends State<SshTerminalView> {
           ],
         ),
       );
-}
-
-// xterm keeps a drag origin in viewport coordinates. Save the original cell
-// so it continues to refer to the same line when the user scrolls.
-class _TerminalSelection extends TerminalController {
-  _TerminalSelection({required this.cellAt, required this.anchor});
-
-  final CellOffset Function(Offset) cellAt;
-  final CellAnchor Function(CellOffset) anchor;
-  CellAnchor? _dragStart;
-  Offset? dragPosition;
-  bool dragging = false;
-
-  void beginDrag(Offset position) {
-    endDrag();
-    _dragStart = anchor(cellAt(position));
-  }
-
-  void endDrag() {
-    _dragStart?.dispose();
-    _dragStart = null;
-    dragPosition = null;
-    dragging = false;
-  }
-
-  void extendDrag() {
-    final start = _dragStart;
-    final position = dragPosition;
-    if (dragging && position != null && start != null && start.attached) {
-      super.setSelection(anchor(start.offset), anchor(cellAt(position)));
-    }
-  }
-
-  @override
-  void setSelection(CellAnchor base, CellAnchor extent, {SelectionMode? mode}) {
-    final start = _dragStart;
-    final position = dragPosition;
-    if (start != null && position != null) {
-      base.dispose();
-      extent.dispose();
-      if (!start.attached) return;
-      dragging = true;
-      base = anchor(start.offset);
-      extent = anchor(cellAt(position));
-    }
-    super.setSelection(base, extent, mode: mode);
-  }
-
-  @override
-  void dispose() {
-    endDrag();
-    clearSelection();
-    super.dispose();
-  }
 }
 
 const _light = TerminalTheme(

@@ -12,6 +12,7 @@ class ManagementTable extends StatelessWidget {
     this.action,
     this.leadingAction = false,
     this.onOpen,
+    this.primaryColumn,
   });
 
   final List<String> headings;
@@ -20,19 +21,23 @@ class ManagementTable extends StatelessWidget {
   final Widget Function(int)? action;
   final bool leadingAction;
   final ValueChanged<int>? onOpen;
+  final int? primaryColumn;
 
   Widget _row(List<String> labels, TextStyle? style, [Widget? trailing]) =>
       Row(children: [
         if (action != null && leadingAction)
           SizedBox(width: 48, child: trailing),
-        for (final label in labels)
+        for (var index = 0; index < labels.length; index++)
           Expanded(
+            flex: index == primaryColumn ? 2 : 1,
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
               child: Tooltip(
-                message: label,
-                child: Text(label,
-                    maxLines: 2, overflow: TextOverflow.ellipsis, style: style),
+                message: labels[index],
+                child: Text(labels[index],
+                    maxLines: index == primaryColumn ? 4 : 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: style),
               ),
             ),
           ),
@@ -45,8 +50,10 @@ class ManagementTable extends StatelessWidget {
         builder: (context, bounds) {
           final theme = Theme.of(context);
           final width = math
-              .max(bounds.maxWidth,
-                  headings.length * 106 + (action == null ? 0 : 48))
+              .max(
+                  bounds.maxWidth,
+                  (headings.length + (primaryColumn == null ? 0 : 1)) * 106 +
+                      (action == null ? 0 : 48))
               .toDouble();
           return SingleChildScrollView(
             scrollDirection: Axis.horizontal,

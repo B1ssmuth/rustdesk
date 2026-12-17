@@ -401,12 +401,9 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     final audit = _session.canReadAudit;
     final windowsIndex = audit ? 5 : 4;
     final security = _session.hasPermission('windows_security');
-    final policies = windows != null &&
-        _session.canManageSoftware &&
-        row['workstation_policy_eligible'] == true;
     return DefaultTabController(
-        key: ValueKey((_rowKey(row), audit, windows != null, policies)),
-        length: windowsIndex + (windows == null ? 0 : 5) + (policies ? 1 : 0),
+        key: ValueKey((_rowKey(row), audit, windows != null)),
+        length: windowsIndex + (windows == null ? 0 : 5),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -444,7 +441,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               if (windows != null) Tab(text: t('Services', 'Службы')),
               if (windows != null) Tab(text: t('Diagnostics', 'Диагностика')),
               if (windows != null) Tab(text: t('Sessions', 'Сеансы')),
-              if (policies) Tab(text: t('Administration', 'Администрирование')),
             ]),
             Expanded(
                 child: TabBarView(children: [
@@ -603,12 +599,6 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                   ),
                 ),
               ],
-              if (policies)
-                _deviceInventory(deviceId,
-                    programs: true,
-                    softwareAdmin: windows,
-                    canRemoveSoftware: true,
-                    administrationOnly: true),
             ])),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -616,6 +606,44 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
             ),
           ],
         ));
+  }
+
+  void _openMaintenance(Map<String, dynamic> row) {
+    final deviceId = row['device_id'];
+    final adId = row['ad_id'];
+    if (!_session.canManageSoftware ||
+        row['workstation_policy_eligible'] != true ||
+        deviceId is! String ||
+        adId is! String) return;
+    final admin = WindowsAdmin(adId, request, deviceId: deviceId, native: true);
+    showDialog<void>(
+      context: context,
+      builder: (context) => Dialog(
+        child: SizedBox(
+          width: 1100,
+          height: 720,
+          child: Column(children: [
+            ListTile(
+              title: Text(
+                  t('Workstation maintenance', 'Обслуживание рабочих станций')),
+              subtitle: Text(_value(row['hostname'])),
+              trailing: IconButton(
+                icon: const Icon(Icons.close),
+                tooltip: t('Close', 'Закрыть'),
+                onPressed: () => Navigator.pop(context),
+              ),
+            ),
+            Expanded(
+              child: _deviceInventory(deviceId,
+                  programs: true,
+                  softwareAdmin: admin,
+                  canRemoveSoftware: true,
+                  administrationOnly: true),
+            ),
+          ]),
+        ),
+      ),
+    );
   }
 
   Widget _deviceInventory(
@@ -1064,6 +1092,14 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                   : t('Directory unavailable. Retry',
                       'Каталог недоступен. Повторить'))));
     }
+    final selected = _selected;
+    final current = selected == null ? null : _rows[_rowKey(selected)];
+    final maintenanceTarget = current != null &&
+            current['workstation_policy_eligible'] == true &&
+            current['device_id'] is String &&
+            current['ad_id'] is String
+        ? current
+        : null;
     final rows = _visibleRows;
     final sync = data['sync'] as Map<String, dynamic>?;
     final hotels = data['hotels'] as List? ?? [];
@@ -1078,6 +1114,15 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
             icon: const Icon(Icons.refresh),
             tooltip: t('Refresh', 'Обновить'),
             onPressed: _load),
+        if (_session.canManageSoftware)
+          TextButton.icon(
+            onPressed: maintenanceTarget == null
+                ? null
+                : () => _openMaintenance(maintenanceTarget),
+            icon: const Icon(Icons.admin_panel_settings_outlined),
+            label: Text(
+                t('Workstation maintenance', 'Обслуживание рабочих станций')),
+          ),
         DropdownButton<String>(
           value: _statusFilter,
           onChanged: (value) {

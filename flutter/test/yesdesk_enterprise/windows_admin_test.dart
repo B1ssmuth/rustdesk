@@ -98,6 +98,7 @@ void main() {
       (tester) async {
     const code = '23170f69-40c1-2702-2301-000001000000';
     Map? removal;
+    var statusChecks = 0;
     final admin = WindowsAdmin(
       'directory-row',
       (path, {query, String method = 'GET', body}) async {
@@ -110,6 +111,12 @@ void main() {
           return {'id': 'options'};
         }
         if (path.endsWith('/uninstall')) {
+          if (statusChecks++ == 0) {
+            return {
+              'state': 'scheduled',
+              'result': {'removed': true}
+            };
+          }
           return {
             'state': 'completed',
             'result': {'removed': true, 'inventory_confirmed': true}
@@ -142,13 +149,15 @@ void main() {
         body: DeviceMonitoring(
           load: () async => {
             'metrics': {
+              'software_received_at': statusChecks > 1 ? 'new' : 'old',
               'programs': [
-                {
-                  'name': '7-Zip 23.01 (x64 edition)',
-                  'version': '23.01.00.0',
-                  'publisher': 'Igor Pavlov',
-                  'product_code': '{${code.toUpperCase()}}',
-                }
+                if (statusChecks <= 1)
+                  {
+                    'name': '7-Zip 23.01 (x64 edition)',
+                    'version': '23.01.00.0',
+                    'publisher': 'Igor Pavlov',
+                    'product_code': '{${code.toUpperCase()}}',
+                  }
               ]
             }
           },
@@ -166,11 +175,17 @@ void main() {
     await tester.tap(find.byTooltip('Удалить'));
     await tester.pumpAndSettle();
     expect(find.text('Удалить программу'), findsOneWidget);
-    expect(find.textContaining('утверждённый рецепт'), findsOneWidget);
+    expect(find.textContaining('утверждённый рецепт'), findsNothing);
     expect(find.byType(TextField), findsOneWidget,
         reason: 'Only the background search field is present.');
     await tester.tap(find.widgetWithText(FilledButton, 'Удалить'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('Ожидается обновлённая инвентаризация'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
     await tester.pumpAndSettle();
+    expect(find.text('Удаление подтверждено инвентаризацией'), findsOneWidget);
+    expect(find.text('7-Zip 23.01 (x64 edition)'), findsNothing);
     expect(removal?['maintenance'], true);
     expect(removal?['confirmed'], true);
     expect(removal?['arguments'],
