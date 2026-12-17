@@ -16,6 +16,9 @@ import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:flutter_hbb/yesdesk/enterprise/corporate_account.dart';
 import 'package:flutter_hbb/yesdesk/identity.dart';
+import 'package:flutter_hbb/yesdesk/enterprise/desktop_summary.dart';
+import 'package:flutter_hbb/yesdesk/enterprise/workspace_ui.dart';
+import 'package:flutter_hbb/yesdesk/ssh/widgets/ssh_strings.dart';
 import 'package:flutter_hbb/yesdesk/theme.dart';
 import 'package:flutter_hbb/yesdesk/widgets.dart';
 import 'package:get/get.dart';
@@ -122,6 +125,14 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                   ),
                 ),
                 if (!outgoingOnly) _buildPasswordWarning(),
+                if (!incomingOnly)
+                  DesktopSummary(
+                    language: yesDeskLanguage(
+                        bind.mainGetLocalOption(key: 'lang'),
+                        Localizations.localeOf(context).languageCode),
+                    version: () => bind.mainGetVersion(),
+                    copy: _copyCredential,
+                  ),
                 buildHelpCards(),
                 buildPluginEntry(),
               ],
@@ -457,6 +468,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   @override
   void initState() {
     super.initState();
+    WorkspaceUi.read = (key) => bind.getLocalFlutterOption(k: key);
+    WorkspaceUi.write =
+        (key, value) => unawaited(bind.setLocalFlutterOption(k: key, v: value));
     _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
       await gFFI.serverModel.fetchID();
       final error = await bind.mainGetError();

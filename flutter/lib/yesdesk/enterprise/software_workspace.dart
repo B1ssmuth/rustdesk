@@ -367,45 +367,68 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
     if (!widget.session.canManageSoftware) return;
     final id = device['id'] as String;
     final admin = WindowsAdmin(id, widget.api, deviceId: id, native: true);
+    var expanded = false;
     await showDialog<void>(
       context: context,
-      builder: (context) => Dialog(
-        child: SizedBox(
-            width: 1100,
-            height: 720,
-            child: ListenableBuilder(
-                listenable: widget.session,
-                builder: (context, _) {
-                  if (!widget.session.canManageSoftware) {
-                    return Center(
-                        child: TextButton(
-                            onPressed: () => Navigator.pop(context),
-                            child: Text(t('Access revoked. Close',
-                                'Доступ отозван. Закрыть'))));
-                  }
-                  return Column(children: [
-                    ListTile(
-                        title: Text(device['hostname'] as String),
-                        trailing: IconButton(
-                            icon: const Icon(Icons.close),
-                            tooltip: t('Close', 'Закрыть'),
-                            onPressed: () => Navigator.pop(context))),
-                    Expanded(
-                        child: DeviceMonitoring(
-                      text: t,
-                      programs: true,
-                      administrationOnly: recipes,
-                      canRemoveSoftware: true,
-                      softwareAdmin: admin,
-                      canManageMaintenance: false,
-                      refreshPrograms: () async => widget
-                          .api('$_base/devices/$id/refresh', method: 'POST'),
-                      load: () => widget.api('/v2/devices/$id/monitoring',
-                          query: {'programs': 'true'}),
-                    )),
-                  ]);
-                })),
-      ),
+      builder: (context) => StatefulBuilder(
+          builder: (context, resize) => Dialog(
+                insetPadding:
+                    expanded ? EdgeInsets.zero : const EdgeInsets.all(24),
+                child: SizedBox(
+                    width: expanded ? double.infinity : 1100,
+                    height: expanded ? double.infinity : 720,
+                    child: ListenableBuilder(
+                        listenable: widget.session,
+                        builder: (context, _) {
+                          if (!widget.session.canManageSoftware) {
+                            return Center(
+                                child: TextButton(
+                                    onPressed: () => Navigator.pop(context),
+                                    child: Text(t('Access revoked. Close',
+                                        'Доступ отозван. Закрыть'))));
+                          }
+                          return Column(children: [
+                            ListTile(
+                                dense: true,
+                                title: Text(device['hostname'] as String,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis),
+                                trailing: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      IconButton(
+                                          icon: Icon(expanded
+                                              ? Icons.fullscreen_exit
+                                              : Icons.fullscreen),
+                                          tooltip: expanded
+                                              ? t('Restore', 'Свернуть')
+                                              : t('Expand', 'Развернуть'),
+                                          onPressed: () => resize(
+                                              () => expanded = !expanded)),
+                                      IconButton(
+                                          icon: const Icon(Icons.close),
+                                          tooltip: t('Close', 'Закрыть'),
+                                          onPressed: () =>
+                                              Navigator.pop(context))
+                                    ])),
+                            Expanded(
+                                child: DeviceMonitoring(
+                              text: t,
+                              programs: true,
+                              administrationOnly: recipes,
+                              canRemoveSoftware: true,
+                              softwareAdmin: admin,
+                              canManageMaintenance: false,
+                              refreshPrograms: () async => widget.api(
+                                  '$_base/devices/$id/refresh',
+                                  method: 'POST'),
+                              load: () => widget.api(
+                                  '/v2/devices/$id/monitoring',
+                                  query: {'programs': 'true'}),
+                            )),
+                          ]);
+                        })),
+              )),
     );
   }
 
@@ -520,16 +543,21 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
                 CheckboxListTile(
                   dense: true,
                   title: Text(row['hostname'] as String),
-                  secondary: Row(mainAxisSize: MainAxisSize.min, children: [
-                    IconButton(
-                        icon: const Icon(Icons.apps),
-                        tooltip:
-                            t('Installed software', 'Установленные программы'),
-                        onPressed: () => _programs(row, recipes: false)),
-                    IconButton(
-                        icon: const Icon(Icons.rule),
-                        tooltip: t('Uninstall recipes', 'Рецепты удаления'),
-                        onPressed: () => _programs(row, recipes: true)),
+                  subtitle: Wrap(spacing: 6, children: [
+                    TextButton.icon(
+                        icon: const Icon(Icons.apps, size: 16),
+                        style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact),
+                        onPressed: () => _programs(row, recipes: false),
+                        label: Text(t(
+                            'Installed software', 'Установленные программы'))),
+                    TextButton.icon(
+                        icon: const Icon(Icons.rule, size: 16),
+                        style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact),
+                        onPressed: () => _programs(row, recipes: true),
+                        label:
+                            Text(t('Uninstall recipes', 'Рецепты удаления'))),
                   ]),
                   value: _targets.containsKey(row['id']),
                   onChanged: _dispatching

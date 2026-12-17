@@ -12,6 +12,7 @@ import '../ssh/widgets/ssh_strings.dart';
 import '../date_time.dart';
 
 import 'corporate_session.dart';
+import 'workspace_ui.dart';
 import 'corporate_audit_labels.dart';
 import 'device_monitoring.dart';
 import 'windows_admin.dart';
@@ -91,6 +92,23 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   DateTimeRange? _historyDates;
   Map<String, dynamic>? _cardTab;
   bool _showCardTab = false;
+  bool _expanded = false;
+  static const _widthKey = 'yesdesk-card-width';
+  double? _width = double.tryParse(WorkspaceUi.read(_widthKey));
+
+  Future<void> _reconnect(RecentComputer item) async {
+    if (!mounted ||
+        _launching ||
+        !_session.hasAdMfa ||
+        !_session.canReadDirectory ||
+        widget.onUnattended == null) return;
+    await _launchUnattended(item.id, item.device);
+    if (mounted && _notice != null && !widget.visible) {
+      ScaffoldMessenger.maybeOf(context)
+          ?.showSnackBar(SnackBar(content: Text(_notice!)));
+    }
+  }
+
   String? _notice;
   bool _treeVisible = true;
   bool _launching = false;
@@ -102,6 +120,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   @override
   void initState() {
     super.initState();
+    if (widget.session == null) recentComputers.reconnect = _reconnect;
     _catalogScroll.addListener(_loadNearEnd);
     if (widget.visible) _load(reset: true);
     _refresh = Timer.periodic(const Duration(seconds: 30), (_) {
@@ -131,6 +150,9 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
   @override
   void dispose() {
     _search?.cancel();
+    if (recentComputers.reconnect == _reconnect) {
+      recentComputers.reconnect = null;
+    }
     _refresh.cancel();
     _durationTick.cancel();
     _catalogScroll.dispose();
@@ -198,6 +220,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
         if (!append) _rows.clear();
         // Keep the freshest copy when a row moves between offset pages.
         _rows.addAll(rows);
+        if (widget.session == null) recentComputers.refresh(_rows);
         _visibleRows = _rows.values.toList(growable: false);
         _nextOffset = offset;
         _hasNext = page['has_next'] == true;
@@ -388,7 +411,16 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
         ),
       ]);
 
-  Widget _details(Map<String, dynamic> row) {
+  Widget _details(Map<String, dynamic> row) => LayoutBuilder(
+        builder: (context, box) => SingleChildScrollView(
+          primary: false,
+          child: SizedBox(
+              height: box.maxHeight.clamp(500.0, double.infinity),
+              child: _cardContent(row)),
+        ),
+      );
+
+  Widget _cardContent(Map<String, dynamic> row) {
     final hardware = row['metadata'] as Map<String, dynamic>? ?? {};
     final lastSeen = formatYesDeskTime(row['last_heartbeat'], seconds: true);
     final id = row['yesdesk_id'] as String?;
@@ -408,11 +440,23 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             ListTile(
-              title: Text(_value(row['hostname'])),
-              subtitle: Text(_status(row)),
+              dense: true,
+              title: Text(_value(row['hostname']),
+                  maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle: Text(_status(row),
+                  maxLines: 1, overflow: TextOverflow.ellipsis),
               trailing: _showCardTab
                   ? null
                   : Row(mainAxisSize: MainAxisSize.min, children: [
+                      IconButton(
+                        icon: Icon(_expanded
+                            ? Icons.fullscreen_exit
+                            : Icons.fullscreen),
+                        tooltip: _expanded
+                            ? t('Restore card', 'Свернуть карточку')
+                            : t('Expand card', 'Развернуть карточку'),
+                        onPressed: () => setState(() => _expanded = !_expanded),
+                      ),
                       IconButton(
                         icon: const Icon(Icons.open_in_new),
                         tooltip: t(
@@ -425,7 +469,10 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                       IconButton(
                         icon: const Icon(Icons.close),
                         tooltip: t('Close', 'Закрыть'),
-                        onPressed: () => setState(() => _selected = null),
+                        onPressed: () => setState(() {
+                          _selected = null;
+                          _expanded = false;
+                        }),
                       ),
                     ]),
             ),
@@ -602,7 +649,9 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
             ])),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              child: _connectionActions(row),
+              child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 88),
+                  child: SingleChildScrollView(child: _connectionActions(row))),
             ),
           ],
         ));
@@ -887,7 +936,26 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
           } when target == device && deskId == id) {
         final session = await _chooseWindowsSession(result['windows_sessions']);
         if (mounted && session != null) {
+          final owner = _session.profile?['username'];
           await widget.onUnattended!(id, device, key, session);
+          if (mounted &&
+              widget.session == null &&
+              _session.canReadDirectory &&
+              owner == _session.profile?['username']) {
+            final row =
+                _rows.values.where((r) => r['device_id'] == device).firstOrNull;
+            final previous = recentComputers.value
+                .where((r) => r.device == device)
+                .firstOrNull;
+            recentComputers.remember((
+              device: device,
+              id: id,
+              name: row?['hostname'] as String? ?? previous?.name ?? id,
+              online: row?['agent_registered'] == true
+                  ? (row?['online'] as bool?)
+                  : null
+            ));
+          }
         }
       } else {
         throw StateError('Corporate device identity changed');
@@ -1106,76 +1174,85 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     final hotels = data['hotels'] as List? ?? [];
     return Column(children: [
       if (_cardTab != null) _cardTabs(),
-      Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
-        IconButton(
-            icon: const Icon(Icons.account_tree_outlined),
-            tooltip: t('Hotels', 'Отели'),
-            onPressed: () => setState(() => _treeVisible = !_treeVisible)),
-        IconButton(
-            icon: const Icon(Icons.refresh),
-            tooltip: t('Refresh', 'Обновить'),
-            onPressed: _load),
-        if (_session.canManageSoftware)
-          TextButton.icon(
-            onPressed: maintenanceTarget == null
-                ? null
-                : () => _openMaintenance(maintenanceTarget),
-            icon: const Icon(Icons.admin_panel_settings_outlined),
-            label: Text(
-                t('Workstation maintenance', 'Обслуживание рабочих станций')),
-          ),
-        DropdownButton<String>(
-          value: _statusFilter,
-          onChanged: (value) {
-            _statusFilter = value!;
-            _selected = null;
-            _load(reset: true);
-          },
-          items: [
-            for (final entry in {
-              'all': t('All agent statuses', 'Все статусы агента'),
-              'online': t('Agent reporting', 'Агент на связи'),
-              'offline': t('Stale agent status', 'Статус агента устарел'),
-              'no_agent': t('No agent', 'Без агента'),
-            }.entries)
-              DropdownMenuItem(value: entry.key, child: Text(entry.value)),
-          ],
-        ),
-        PopupMenuButton<String>(
-            tooltip: t('Sort', 'Сортировка'),
-            icon: const Icon(Icons.sort),
-            onSelected: (field) {
-              _sort = field;
-              _load(reset: true);
-            },
-            itemBuilder: (_) => [
-                  PopupMenuItem(
-                      value: 'hostname', child: Text(t('Hostname', 'Имя ПК'))),
-                  PopupMenuItem(
-                      value: 'heartbeat',
-                      child: Text(t('Last heartbeat', 'Последняя связь'))),
-                ]),
-        PopupMenuButton<String>(
-            tooltip: t('Columns', 'Колонки'),
-            icon: const Icon(Icons.view_column_outlined),
-            onSelected: (field) => setState(() {
-                  if (!_columns.add(field)) _columns.remove(field);
-                }),
-            itemBuilder: (_) => [
-                  for (final column in {
-                    'user': t('User', 'Пользователь'),
-                    'status': t('Agent status', 'Статус агента'),
-                    'id': 'YES Desk ID'
-                  }.entries)
-                    CheckedPopupMenuItem(
-                        value: column.key,
-                        checked: _columns.contains(column.key),
-                        child: Text(column.value)),
-                ]),
-        if (sync != null)
-          Text(
-              'AD · ${sync['result'] == 'ok' ? t('Synced', 'Синхронизировано') : t('Sync failed', 'Ошибка синхронизации')} · ${formatYesDeskTime(sync['successful_at'] ?? sync['attempted_at'], seconds: true)}'),
-      ]),
+      Offstage(
+          offstage: _expanded && current != null,
+          child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(children: [
+                IconButton(
+                    icon: const Icon(Icons.account_tree_outlined),
+                    tooltip: t('Hotels', 'Отели'),
+                    onPressed: () =>
+                        setState(() => _treeVisible = !_treeVisible)),
+                IconButton(
+                    icon: const Icon(Icons.refresh),
+                    tooltip: t('Refresh', 'Обновить'),
+                    onPressed: _load),
+                if (_session.canManageSoftware)
+                  TextButton.icon(
+                    onPressed: maintenanceTarget == null
+                        ? null
+                        : () => _openMaintenance(maintenanceTarget),
+                    icon: const Icon(Icons.admin_panel_settings_outlined),
+                    label: Text(t('Workstation maintenance',
+                        'Обслуживание рабочих станций')),
+                  ),
+                DropdownButton<String>(
+                  value: _statusFilter,
+                  onChanged: (value) {
+                    _statusFilter = value!;
+                    _selected = null;
+                    _load(reset: true);
+                  },
+                  items: [
+                    for (final entry in {
+                      'all': t('All agent statuses', 'Все статусы агента'),
+                      'online': t('Agent reporting', 'Агент на связи'),
+                      'offline':
+                          t('Stale agent status', 'Статус агента устарел'),
+                      'no_agent': t('No agent', 'Без агента'),
+                    }.entries)
+                      DropdownMenuItem(
+                          value: entry.key, child: Text(entry.value)),
+                  ],
+                ),
+                PopupMenuButton<String>(
+                    tooltip: t('Sort', 'Сортировка'),
+                    icon: const Icon(Icons.sort),
+                    onSelected: (field) {
+                      _sort = field;
+                      _load(reset: true);
+                    },
+                    itemBuilder: (_) => [
+                          PopupMenuItem(
+                              value: 'hostname',
+                              child: Text(t('Hostname', 'Имя ПК'))),
+                          PopupMenuItem(
+                              value: 'heartbeat',
+                              child:
+                                  Text(t('Last heartbeat', 'Последняя связь'))),
+                        ]),
+                PopupMenuButton<String>(
+                    tooltip: t('Columns', 'Колонки'),
+                    icon: const Icon(Icons.view_column_outlined),
+                    onSelected: (field) => setState(() {
+                          if (!_columns.add(field)) _columns.remove(field);
+                        }),
+                    itemBuilder: (_) => [
+                          for (final column in {
+                            'user': t('User', 'Пользователь'),
+                            'status': t('Agent status', 'Статус агента'),
+                            'id': 'YES Desk ID'
+                          }.entries)
+                            CheckedPopupMenuItem(
+                                value: column.key,
+                                checked: _columns.contains(column.key),
+                                child: Text(column.value)),
+                        ]),
+                if (sync != null)
+                  Text(
+                      'AD · ${sync['result'] == 'ok' ? t('Synced', 'Синхронизировано') : t('Sync failed', 'Ошибка синхронизации')} · ${formatYesDeskTime(sync['successful_at'] ?? sync['attempted_at'], seconds: true)}'),
+              ]))),
       if (_notice != null) Text(_notice!),
       Expanded(child: LayoutBuilder(builder: (context, bounds) {
         final list = rows.isEmpty
@@ -1218,13 +1295,35 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                   ]);
         final selected = _selected == null ? null : _rows[_rowKey(_selected!)];
         if (selected == null) return catalog;
-        if (!narrow)
-          return Row(children: [
-            Expanded(child: catalog),
-            const VerticalDivider(width: 1),
-            SizedBox(width: bounds.maxWidth * 0.53, child: _details(selected)),
-          ]);
-        return _details(selected);
+        final split = !_expanded && !narrow;
+        final max = (bounds.maxWidth - (_treeVisible ? 424 : 288))
+            .clamp(380.0, double.infinity);
+        final width = (_width ?? bounds.maxWidth * 0.53).clamp(380.0, max);
+        return Row(children: [
+          Expanded(
+              child: Offstage(
+                  offstage: !split,
+                  child: split ? catalog : const SizedBox.shrink())),
+          SizedBox(
+              width: split ? 8 : 0,
+              child: MouseRegion(
+                  cursor: SystemMouseCursors.resizeColumn,
+                  child: GestureDetector(
+                    key: const ValueKey('computer-card-divider'),
+                    behavior: HitTestBehavior.opaque,
+                    onHorizontalDragUpdate: (event) => setState(() {
+                      _width =
+                          ((_width ?? width).clamp(380.0, max) - event.delta.dx)
+                              .clamp(380.0, max);
+                    }),
+                    onHorizontalDragEnd: (_) => WorkspaceUi.write(
+                        _widthKey, (_width ?? width).round().toString()),
+                    child: const VerticalDivider(width: 8),
+                  ))),
+          SizedBox(
+              width: split ? width : bounds.maxWidth,
+              child: _details(selected)),
+        ]);
       })),
       if (_catalogLoading) const LinearProgressIndicator(),
       if (error != null)

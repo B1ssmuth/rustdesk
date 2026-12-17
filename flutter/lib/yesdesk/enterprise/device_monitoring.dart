@@ -4,7 +4,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../date_time.dart';
-import 'management_table.dart';
+import 'program_table.dart';
+import 'workspace_ui.dart';
 import 'maintenance_policy_dialog.dart';
 import 'windows_admin.dart';
 import 'windows_software_history.dart';
@@ -171,6 +172,104 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
         'registry_view':
             t('Registry view (bit)', 'Разрядность по ветке реестра'),
       };
+
+  static const _columnKey = 'yesdesk-program-columns';
+  static const _defaults = {
+    'version',
+    'publisher',
+    'installed_on',
+    'installer',
+    'estimated_bytes'
+  };
+  late Set<String> _visibleColumns = _readColumns();
+
+  Set<String> _readColumns() {
+    final stored = WorkspaceUi.read(_columnKey);
+    return stored.isEmpty
+        ? {..._defaults}
+        : stored.split(',').where(_columns.containsKey).toSet();
+  }
+
+  Future<void> _chooseColumns() async {
+    final selection = {..._visibleColumns};
+    final saved = await showDialog<bool>(
+        context: context,
+        builder: (context) => StatefulBuilder(
+            builder: (context, update) => AlertDialog(
+                    title: Text(t('Columns', 'Столбцы')),
+                    content: SizedBox(
+                        width: 350,
+                        child: SingleChildScrollView(
+                            child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                              for (final entry in _columns.entries.skip(1))
+                                CheckboxListTile(
+                                    dense: true,
+                                    title: Text(entry.value),
+                                    value: selection.contains(entry.key),
+                                    onChanged: (checked) => update(() {
+                                          if (checked == true) {
+                                            selection.add(entry.key);
+                                          } else {
+                                            selection.remove(entry.key);
+                                          }
+                                        })),
+                            ]))),
+                    actions: [
+                      TextButton(
+                          onPressed: () => update(() {
+                                selection
+                                  ..clear()
+                                  ..addAll(_defaults);
+                              }),
+                          child: Text(t('Reset', 'Сбросить'))),
+                      TextButton(
+                          onPressed: () => Navigator.pop(context),
+                          child: Text(t('Cancel', 'Отмена'))),
+                      FilledButton(
+                          onPressed: () => Navigator.pop(context, true),
+                          child: Text(t('Apply', 'Применить'))),
+                    ])));
+    if (!mounted || saved != true) return;
+    WorkspaceUi.write(_columnKey, {'name', ...selection}.join(','));
+    setState(() => _visibleColumns = selection);
+  }
+
+  String _field(Map row, String key) {
+    if (key == 'name') return _value(row['display_name'] ?? row['name']);
+    if (key == 'estimated_bytes' && row[key] is num) {
+      return '${((row[key] as num) / (1 << 20)).toStringAsFixed(1)} MiB';
+    }
+    return _value(row[key]);
+  }
+
+  Widget _details(Map row) =>
+      Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        for (final entry in _columns.entries.skip(1))
+          Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child:
+                  SelectableText('${entry.value} · ${_field(row, entry.key)}')),
+      ]);
+
+  void _openProgram(List<Map> group) {
+    if (group.first['user_sid'] != null) {
+      _showOwners(group);
+      return;
+    }
+    showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+                title: Text(_field(group.first, 'name')),
+                scrollable: true,
+                content: _details(group.first),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(context),
+                      child: Text(t('Close', 'Закрыть')))
+                ]));
+  }
 
   Future<void> _export(List<Map> rows) async {
     String cell(Object? value) {
@@ -814,6 +913,7 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                 child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                if (!uninstall) _details(group.first),
                 for (final row in group)
                   ListTile(
                     title: Text(_ownerLabel(row)),
@@ -937,225 +1037,285 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
     final rows = widget.administrationOnly
         ? inventoryRows.map((row) => <Map>[row]).toList()
         : groups.values.toList();
-    return Column(children: [
-      if (!widget.administrationOnly && widget.softwareAdmin != null)
-        Wrap(spacing: 8, children: [
-          TextButton(
-            onPressed: () => _removalHistory(widget.softwareAdmin!),
-            child:
-                Text(t('Software operation history', 'История операций с ПО')),
-          ),
-        ]),
-      if (metrics['additional_programs_status'] == 'failed')
-        Text(t('The AppX and user inventory could not be refreshed.',
-            'Не удалось обновить список AppX и пользовательских установок.')),
-      if (metrics['programs_truncated'] == true ||
-          metrics['additional_programs_truncated'] == true)
-        Text(t('The agent returned a partial inventory.',
-            'Агент передал неполный список программ.')),
-      TextField(
-        decoration:
-            InputDecoration(labelText: t('Search programs', 'Поиск программ')),
-        onChanged: (value) =>
-            setState(() => _search = value.trim().toLowerCase()),
-      ),
-      Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
-        DropdownButton<String>(
-          value: _installer,
-          items: [
-            DropdownMenuItem(
-                value: 'all',
-                child: Text(t('All installers', 'Все установщики'))),
-            const DropdownMenuItem(value: 'MSI', child: Text('MSI')),
-            const DropdownMenuItem(value: 'EXE', child: Text('EXE')),
-            const DropdownMenuItem(
-                value: 'MSIX / AppX', child: Text('MSIX / AppX')),
-            DropdownMenuItem(
-                value: '—',
-                child: Text(t('Unknown installer', 'Тип неизвестен'))),
-          ],
-          onChanged: (value) => setState(() => _installer = value!),
-        ),
-        DropdownButton<String>(
-          value: _sort,
-          items: [
-            for (final column in _columns.entries)
-              DropdownMenuItem(value: column.key, child: Text(column.value)),
-          ],
-          onChanged: (value) {
-            if (value != null) setState(() => _sort = value);
-          },
-        ),
-        IconButton(
-          tooltip: t('Reverse sort order', 'Обратить порядок сортировки'),
-          icon: Icon(_ascending ? Icons.arrow_upward : Icons.arrow_downward),
-          onPressed: () => setState(() => _ascending = !_ascending),
-        ),
-        TextButton(
-          onPressed:
-              inventoryRows.isEmpty ? null : () => _export(inventoryRows),
-          child: Text(t('Export CSV', 'Экспорт CSV')),
-        ),
-      ]),
-      if (widget.administrationOnly && widget.canRemoveSoftware)
-        Align(
-          alignment: AlignmentDirectional.centerStart,
-          child: Wrap(children: [
-            TextButton.icon(
-              onPressed: _removalBusy ? null : _manageRecipes,
-              icon: const Icon(Icons.rule),
-              label: Text(t('Uninstall recipes', 'Рецепты удаления')),
-            ),
-            if (widget.canManageMaintenance)
-              if (widget.softwareAdmin case final WindowsAdmin admin)
-                TextButton.icon(
-                  onPressed: () async {
-                    await showDialog<void>(
-                      context: context,
-                      builder: (_) =>
-                          MaintenancePolicyDialog(admin: admin, text: t),
-                    );
-                  },
-                  icon: const Icon(Icons.admin_panel_settings_outlined),
-                  label:
-                      Text(t('Maintenance policies', 'Политики обслуживания')),
-                ),
-          ]),
-        ),
-      if (!widget.administrationOnly)
-        Wrap(
-            spacing: 12,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(t("${rows.length} programs", "${rows.length} программ")),
-              DropdownButton<String>(
-                value: _scope,
-                items: [
-                  DropdownMenuItem(
-                      value: 'all',
-                      child: Text(t('All scopes', 'Все области'))),
-                  DropdownMenuItem(
-                      value: 'user',
-                      child: Text(t('Per user', 'Для пользователя'))),
-                  DropdownMenuItem(
-                      value: 'machine',
-                      child: Text(t('All users', 'Для всех пользователей'))),
-                ],
-                onChanged: (value) => setState(() => _scope = value!),
-              ),
-              if (widget.canRemoveSoftware)
-                DropdownButton<String>(
-                  value: _availability,
-                  items: [
-                    DropdownMenuItem(
-                        value: 'all',
-                        child:
-                            Text(t('Any availability', 'Любая доступность'))),
-                    DropdownMenuItem(
-                        value: 'available',
-                        child: Text(
-                            t('Uninstall available', 'Удаление доступно'))),
-                    DropdownMenuItem(
-                        value: 'blocked',
-                        child: Text(
-                            t('Uninstall unavailable', 'Удаление недоступно'))),
+    final keys = _columns.keys
+        .where((key) => key == 'name' || _visibleColumns.contains(key))
+        .toList();
+    String owners(List<Map> group) {
+      final count = group.map((row) => row['user_sid']).toSet().length;
+      return t('$count owners', 'Владельцев: $count');
+    }
+
+    return LayoutBuilder(
+        builder: (context, bounds) => Column(children: [
+              ConstrainedBox(
+                  constraints:
+                      BoxConstraints(maxHeight: bounds.maxHeight * .52),
+                  child: SingleChildScrollView(
+                      primary: false,
+                      child: Column(children: [
+                        if (metrics['additional_programs_status'] == 'failed')
+                          Text(t(
+                              'The AppX and user inventory could not be refreshed.',
+                              'Не удалось обновить список AppX и пользовательских установок.')),
+                        if (metrics['programs_truncated'] == true ||
+                            metrics['additional_programs_truncated'] == true)
+                          Text(t('The agent returned a partial inventory.',
+                              'Агент передал неполный список программ.')),
+                        SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(children: [
+                              SizedBox(
+                                  width: 210,
+                                  child: TextField(
+                                      decoration: InputDecoration(
+                                          isDense: true,
+                                          hintText: t('Search programs',
+                                              'Поиск программ'),
+                                          prefixIcon: const Icon(Icons.search,
+                                              size: 18)),
+                                      onChanged: (value) => setState(() =>
+                                          _search =
+                                              value.trim().toLowerCase()))),
+                              IconButton(
+                                  onPressed: _chooseColumns,
+                                  tooltip: t('Columns', 'Столбцы'),
+                                  icon: const Icon(Icons.view_column_outlined)),
+                              const SizedBox(width: 8),
+                              DropdownButton<String>(
+                                value: _installer,
+                                items: [
+                                  DropdownMenuItem(
+                                      value: 'all',
+                                      child: Text(t('All installers',
+                                          'Все установщики'))),
+                                  const DropdownMenuItem(
+                                      value: 'MSI', child: Text('MSI')),
+                                  const DropdownMenuItem(
+                                      value: 'EXE', child: Text('EXE')),
+                                  const DropdownMenuItem(
+                                      value: 'MSIX / AppX',
+                                      child: Text('MSIX / AppX')),
+                                  DropdownMenuItem(
+                                      value: '—',
+                                      child: Text(t('Unknown installer',
+                                          'Тип неизвестен'))),
+                                ],
+                                onChanged: (value) =>
+                                    setState(() => _installer = value!),
+                              ),
+                              DropdownButton<String>(
+                                value: _sort,
+                                items: [
+                                  for (final column in _columns.entries)
+                                    DropdownMenuItem(
+                                        value: column.key,
+                                        child: Text(column.value)),
+                                ],
+                                onChanged: (value) {
+                                  if (value != null)
+                                    setState(() => _sort = value);
+                                },
+                              ),
+                              IconButton(
+                                tooltip: t('Reverse sort order',
+                                    'Обратить порядок сортировки'),
+                                icon: Icon(_ascending
+                                    ? Icons.arrow_upward
+                                    : Icons.arrow_downward),
+                                onPressed: () =>
+                                    setState(() => _ascending = !_ascending),
+                              ),
+                              TextButton(
+                                onPressed: inventoryRows.isEmpty
+                                    ? null
+                                    : () => _export(inventoryRows),
+                                child: Text(t('Export CSV', 'Экспорт CSV')),
+                              ),
+                            ])),
+                        SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(children: [
+                              if (widget.administrationOnly &&
+                                  widget.canRemoveSoftware)
+                                Align(
+                                  alignment: AlignmentDirectional.centerStart,
+                                  child: Wrap(children: [
+                                    TextButton.icon(
+                                      onPressed:
+                                          _removalBusy ? null : _manageRecipes,
+                                      icon: const Icon(Icons.rule),
+                                      label: Text(t('Uninstall recipes',
+                                          'Рецепты удаления')),
+                                    ),
+                                    if (widget.canManageMaintenance)
+                                      if (widget.softwareAdmin
+                                          case final WindowsAdmin admin)
+                                        TextButton.icon(
+                                          onPressed: () async {
+                                            await showDialog<void>(
+                                              context: context,
+                                              builder: (_) =>
+                                                  MaintenancePolicyDialog(
+                                                      admin: admin, text: t),
+                                            );
+                                          },
+                                          icon: const Icon(Icons
+                                              .admin_panel_settings_outlined),
+                                          label: Text(t('Maintenance policies',
+                                              'Политики обслуживания')),
+                                        ),
+                                  ]),
+                                ),
+                              if (!widget.administrationOnly)
+                                Wrap(
+                                    spacing: 12,
+                                    crossAxisAlignment:
+                                        WrapCrossAlignment.center,
+                                    children: [
+                                      Text(t("${rows.length} programs",
+                                          "${rows.length} программ")),
+                                      DropdownButton<String>(
+                                        value: _scope,
+                                        items: [
+                                          DropdownMenuItem(
+                                              value: 'all',
+                                              child: Text(t('All scopes',
+                                                  'Все области'))),
+                                          DropdownMenuItem(
+                                              value: 'user',
+                                              child: Text(t('Per user',
+                                                  'Для пользователя'))),
+                                          DropdownMenuItem(
+                                              value: 'machine',
+                                              child: Text(t('All users',
+                                                  'Для всех пользователей'))),
+                                        ],
+                                        onChanged: (value) =>
+                                            setState(() => _scope = value!),
+                                      ),
+                                      if (widget.canRemoveSoftware)
+                                        DropdownButton<String>(
+                                          value: _availability,
+                                          items: [
+                                            DropdownMenuItem(
+                                                value: 'all',
+                                                child: Text(t(
+                                                    'Any availability',
+                                                    'Любая доступность'))),
+                                            DropdownMenuItem(
+                                                value: 'available',
+                                                child: Text(t(
+                                                    'Uninstall available',
+                                                    'Удаление доступно'))),
+                                            DropdownMenuItem(
+                                                value: 'blocked',
+                                                child: Text(t(
+                                                    'Uninstall unavailable',
+                                                    'Удаление недоступно'))),
+                                          ],
+                                          onChanged: (value) => setState(
+                                              () => _availability = value!),
+                                        ),
+                                      FilterChip(
+                                        label: Text(t('System packages',
+                                            'Системные пакеты')),
+                                        selected: _showSystem,
+                                        onSelected: (value) =>
+                                            setState(() => _showSystem = value),
+                                      ),
+                                    ]),
+                              if (!widget.administrationOnly &&
+                                  widget.softwareAdmin != null)
+                                Wrap(spacing: 8, children: [
+                                  TextButton(
+                                    onPressed: () =>
+                                        _removalHistory(widget.softwareAdmin!),
+                                    child: Text(t('Software operation history',
+                                        'История операций с ПО')),
+                                  ),
+                                ]),
+                            ])),
+                        if (rows.isEmpty && !_removalBusy)
+                          Text(widget.administrationOnly
+                              ? t('No recipes to review.',
+                                  'Нет рецептов для проверки.')
+                              : t('No matching programs.',
+                                  'Нет программ по выбранным фильтрам.')),
+                        if (_removalBusy) const LinearProgressIndicator(),
+                        if (_removalNotice != null) Text(_removalNotice!),
+                      ]))),
+              Expanded(
+                child: ProgramTable(
+                  headings: [for (final key in keys) _columns[key]!],
+                  rowCount: rows.length,
+                  owners: (i) => !keys.contains('install_scope') &&
+                          rows[i].first['user_sid'] != null
+                      ? owners(rows[i])
+                      : null,
+                  onOpen: (index) => _openProgram(rows[index]),
+                  action: !widget.canRemoveSoftware
+                      ? null
+                      : (index) {
+                          if (_removalBusy) return const SizedBox.shrink();
+                          final group = rows[index];
+                          final row = group.first;
+                          final available = group
+                              .where((item) => _availableRemoval(item) != null);
+                          if (widget.administrationOnly) {
+                            final candidate = _removalOption(row);
+                            final block = _removalBlock(row);
+                            final recipe = candidate ?? block;
+                            final fingerprint = candidate?['target'] ??
+                                block?['approval_target'];
+                            return IconButton(
+                              tooltip: t('Review uninstall recipe',
+                                  'Проверить рецепт удаления'),
+                              onPressed: recipe == null ||
+                                      fingerprint is! String
+                                  ? null
+                                  : () => _approveRecipe(recipe, fingerprint),
+                              icon: const Icon(Icons.fact_check_outlined),
+                            );
+                          }
+                          if (available.isEmpty) {
+                            final reason = _removalReason(row);
+                            return IconButton(
+                              tooltip: reason,
+                              icon: const Icon(Icons.info_outline),
+                              onPressed: () => showDialog<void>(
+                                context: context,
+                                builder: (context) => AlertDialog(
+                                  title: Text(t('Uninstall unavailable',
+                                      'Удаление недоступно')),
+                                  content: Text(reason),
+                                  actions: [
+                                    TextButton(
+                                        onPressed: () => Navigator.pop(context),
+                                        child: Text(t('Close', 'Закрыть')))
+                                  ],
+                                ),
+                              ),
+                            );
+                          }
+                          return IconButton.filledTonal(
+                            tooltip: t('Uninstall', 'Удалить'),
+                            onPressed: () => available.length > 1
+                                ? _showOwners(group, uninstall: true)
+                                : _remove(available.single),
+                            icon: const Icon(Icons.delete_outline),
+                          );
+                        },
+                  cells: (index) => [
+                    for (final key in keys)
+                      if (key == 'install_scope' &&
+                          rows[index].first['user_sid'] != null)
+                        owners(rows[index])
+                      else
+                        _field(rows[index].first, key),
                   ],
-                  onChanged: (value) => setState(() => _availability = value!),
                 ),
-              FilterChip(
-                label: Text(t('System packages', 'Системные пакеты')),
-                selected: _showSystem,
-                onSelected: (value) => setState(() => _showSystem = value),
               ),
-            ]),
-      if (rows.isEmpty && !_removalBusy)
-        Text(widget.administrationOnly
-            ? t('No recipes to review.', 'Нет рецептов для проверки.')
-            : t('No matching programs.',
-                'Нет программ по выбранным фильтрам.')),
-      if (_removalBusy) const LinearProgressIndicator(),
-      if (_removalNotice != null) Text(_removalNotice!),
-      Expanded(
-        child: ManagementTable(
-          headings: _columns.values.toList(),
-          primaryColumn: 0,
-          rowCount: rows.length,
-          leadingAction: true,
-          onOpen: widget.administrationOnly
-              ? null
-              : (index) {
-                  if (rows[index].any((row) => row['user_sid'] != null))
-                    _showOwners(rows[index]);
-                },
-          action: !widget.canRemoveSoftware
-              ? null
-              : (index) {
-                  if (_removalBusy) return const SizedBox.shrink();
-                  final group = rows[index];
-                  final row = group.first;
-                  final available =
-                      group.where((item) => _availableRemoval(item) != null);
-                  if (widget.administrationOnly) {
-                    final candidate = _removalOption(row);
-                    final block = _removalBlock(row);
-                    final recipe = candidate ?? block;
-                    final fingerprint =
-                        candidate?['target'] ?? block?['approval_target'];
-                    return IconButton(
-                      tooltip: t('Review uninstall recipe',
-                          'Проверить рецепт удаления'),
-                      onPressed: recipe == null || fingerprint is! String
-                          ? null
-                          : () => _approveRecipe(recipe, fingerprint),
-                      icon: const Icon(Icons.fact_check_outlined),
-                    );
-                  }
-                  if (available.isEmpty) {
-                    final reason = _removalReason(row);
-                    return IconButton(
-                      tooltip: reason,
-                      icon: const Icon(Icons.info_outline),
-                      onPressed: () => showDialog<void>(
-                        context: context,
-                        builder: (context) => AlertDialog(
-                          title: Text(t(
-                              'Uninstall unavailable', 'Удаление недоступно')),
-                          content: Text(reason),
-                          actions: [
-                            TextButton(
-                                onPressed: () => Navigator.pop(context),
-                                child: Text(t('Close', 'Закрыть')))
-                          ],
-                        ),
-                      ),
-                    );
-                  }
-                  return IconButton.filledTonal(
-                    tooltip: t('Uninstall', 'Удалить'),
-                    onPressed: () => available.length > 1
-                        ? _showOwners(group, uninstall: true)
-                        : _remove(available.single),
-                    icon: const Icon(Icons.delete_outline),
-                  );
-                },
-          cells: (index) => [
-            for (final key in _columns.keys)
-              if (key == 'install_scope' &&
-                  rows[index].first['user_sid'] != null)
-                t("${rows[index].map((row) => row['user_sid']).toSet().length} owners",
-                    "Владельцев: ${rows[index].map((row) => row['user_sid']).toSet().length}")
-              else if (key == 'name')
-                _value(rows[index].first['display_name'] ??
-                    rows[index].first['name'])
-              else if (key == 'estimated_bytes' &&
-                  rows[index].first[key] is num)
-                '${((rows[index].first[key] as num) / (1 << 20)).toStringAsFixed(1)} MiB'
-              else
-                _value(rows[index].first[key]),
-          ],
-        ),
-      ),
-    ]);
+            ]));
   }
 
   @override
@@ -1168,21 +1328,25 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
           return Column(children: [
             ListTile(
               dense: true,
-              title: Text(widget.programs && !state.hasError
-                  ? t('Last successful software inventory',
-                      'Последняя успешная инвентаризация ПО')
-                  : state.hasError
-                      ? snapshot == null
-                          ? t('Could not load data',
-                              'Не удалось загрузить данные')
-                          : t('Refresh failed. Showing previous data.',
-                              'Обновление не удалось. Показаны предыдущие данные.')
-                      : metrics == null
-                          ? t('No agent measurements', 'Нет замеров агента')
-                          : snapshot?['fresh'] == true
-                              ? t('Agent measurements', 'Замеры агента')
-                              : t('Last known data',
-                                  'Последние известные данные')),
+              visualDensity: VisualDensity.compact,
+              title: Text(
+                  widget.programs && !state.hasError
+                      ? t('Last successful software inventory',
+                          'Последняя успешная инвентаризация ПО')
+                      : state.hasError
+                          ? snapshot == null
+                              ? t('Could not load data',
+                                  'Не удалось загрузить данные')
+                              : t('Refresh failed. Showing previous data.',
+                                  'Обновление не удалось. Показаны предыдущие данные.')
+                          : metrics == null
+                              ? t('No agent measurements', 'Нет замеров агента')
+                              : snapshot?['fresh'] == true
+                                  ? t('Agent measurements', 'Замеры агента')
+                                  : t('Last known data',
+                                      'Последние известные данные'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis),
               subtitle: metrics == null
                   ? null
                   : Text(formatYesDeskTime(
@@ -1194,13 +1358,22 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                           : snapshot?['received_at'],
                       seconds: true)),
               trailing: widget.programs
-                  ? FilledButton.tonalIcon(
-                      onPressed: _refreshingPrograms || _removalBusy
+                  ? LayoutBuilder(builder: (_, box) {
+                      final refresh = _refreshingPrograms || _removalBusy
                           ? null
-                          : _refreshPrograms,
-                      icon: const Icon(Icons.refresh),
-                      label: Text(
-                          t('Refresh programs', 'Обновить список программ')))
+                          : _refreshPrograms;
+                      final title =
+                          t('Refresh programs', 'Обновить список программ');
+                      return box.maxWidth >= 630
+                          ? FilledButton.tonalIcon(
+                              onPressed: refresh,
+                              icon: const Icon(Icons.refresh),
+                              label: Text(title))
+                          : IconButton(
+                              tooltip: title,
+                              onPressed: refresh,
+                              icon: const Icon(Icons.refresh));
+                    })
                   : IconButton(
                       tooltip: t('Refresh', 'Обновить'),
                       icon: const Icon(Icons.refresh),
