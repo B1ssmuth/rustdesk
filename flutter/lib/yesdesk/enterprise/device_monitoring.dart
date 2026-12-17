@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../date_time.dart';
 import 'program_table.dart';
+import 'csv_cell.dart';
 import 'workspace_ui.dart';
 import 'maintenance_policy_dialog.dart';
 import 'windows_admin.dart';
@@ -272,29 +273,22 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
   }
 
   Future<void> _export(List<Map> rows) async {
-    String cell(Object? value) {
-      final text = value?.toString() ?? '';
-      final safe =
-          RegExp(r'^\s*[=+\-@]|^[\t\r\n]').hasMatch(text) ? "'$text" : text;
-      return '"${safe.replaceAll('"', '""')}"';
-    }
-
     try {
       final path = await FilePicker.platform.saveFile(
         fileName: 'yesdesk-programs.csv',
         type: FileType.custom,
         allowedExtensions: ['csv'],
       );
-      if (path == null) return;
+      if (path == null || !mounted) return;
       final lines = [
         [
           for (final column in _columns.entries)
-            cell(column.key == 'estimated_bytes'
+            csvCell(column.key == 'estimated_bytes'
                 ? t('Estimated size (bytes)', 'Оценка размера (байты)')
                 : column.value),
         ].join(','),
         for (final row in rows)
-          _columns.keys.map((key) => cell(row[key])).join(','),
+          _columns.keys.map((key) => csvCell(row[key])).join(','),
       ];
       await File(path)
           .writeAsString('\uFEFF${lines.join('\r\n')}\r\n', flush: true);
