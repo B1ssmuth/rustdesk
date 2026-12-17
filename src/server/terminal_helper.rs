@@ -205,10 +205,8 @@ impl OwnedHandle {
 
     /// Consume the OwnedHandle and return the raw HANDLE without closing it.
     /// Use this when transferring ownership to another resource (e.g., File).
-    pub fn into_raw(self) -> HANDLE {
-        let handle = self.0;
-        std::mem::forget(self); // Prevent Drop from closing the handle
-        handle
+    pub fn into_raw(mut self) -> HANDLE {
+        std::mem::replace(&mut self.0, INVALID_HANDLE_VALUE)
     }
 
     /// Get the raw HANDLE value.
@@ -265,10 +263,9 @@ impl HelperProcessGuard {
     /// Disarm the guard and return the raw HANDLE.
     /// After calling this, the guard will NOT terminate the process on drop.
     /// Use this when successfully handing off the helper to session management.
-    pub fn disarm(self) -> HANDLE {
-        let handle = self.handle;
-        std::mem::forget(self); // Prevent Drop from running
-        handle
+    pub fn disarm(mut self) -> HANDLE {
+        self.armed = false;
+        self.handle
     }
 }
 
@@ -684,8 +681,13 @@ enum StartupEvent {
 
 impl StartupProgress {
     fn accept(&mut self, frame: [u8; 8]) -> Result<StartupEvent> {
-        let data = u32::from_le_bytes(frame[4..].try_into().unwrap());
+        let data = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
         let code = data as i32;
+        if self.entered && !self.noninteractive {
+            if let Some(stage) = terminal_desktop::desktop_stage(&frame[..4]) {
+                return Err(std::io::Error::from_raw_os_error(code)).context(stage);
+            }
+        }
         match &frame[..4] {
             b"ENT1" if !self.entered => {
                 self.entered = true;
@@ -696,8 +698,6 @@ impl StartupProgress {
                 Ok(StartupEvent::NonInteractive)
             }
             b"RDY1" if self.noninteractive && code == 0 => Ok(StartupEvent::Ready),
-            tag if self.entered && !self.noninteractive && terminal_desktop::desktop_stage(tag).is_some() =>
-                Err(std::io::Error::from_raw_os_error(code)).context(terminal_desktop::desktop_stage(tag).unwrap()),
             b"DSK1" if self.entered => Err(std::io::Error::from_raw_os_error(code)).context("helper_desktop"),
             b"PTY1" if self.noninteractive => Err(std::io::Error::from_raw_os_error(code)).context("conpty"),
             b"CMD1" if self.noninteractive => Err(std::io::Error::from_raw_os_error(code)).context("shell_spawn"),
@@ -1006,7 +1006,7 @@ fn provision_station(exe: &std::path::Path, station: &str, user_token: UserToken
     let frame = receive.recv_timeout(Duration::from_secs(3))
         .map_err(|_| std::io::Error::from_raw_os_error(1460)).context("desktop_provision")?
         .context("desktop_provision")?;
-    let code = i32::from_le_bytes(frame[4..].try_into().unwrap());
+    let code = i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
     if &frame[..4] != b"WIN1" || code != 0 {
         return Err(std::io::Error::from_raw_os_error(code))
             .context(terminal_desktop::desktop_stage(&frame[..4]).unwrap_or("desktop_provision"));
