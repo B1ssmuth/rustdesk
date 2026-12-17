@@ -198,25 +198,9 @@ sealed class AgentService : ServiceBase
                 }
                 if (Environment.TickCount64 >= nextMonitoring)
                 {
-                    var softwareIdentity = body.RootElement.TryGetProperty("software_identity_version", out var capability)
-                        && capability.ValueKind == JsonValueKind.Number && capability.TryGetInt32(out var identityVersion)
-                        && identityVersion == 1;
-                    var installerEvents = body.RootElement.TryGetProperty("software_installer_events", out var eventSupport)
-                        && eventSupport.ValueKind == JsonValueKind.True;
-                    var nativeMetrics = body.RootElement.TryGetProperty("native_windows_version", out var version)
-                        && version.ValueKind == JsonValueKind.Number && version.TryGetInt32(out var nativeVersion)
-                        && nativeVersion == 1;
-                    var programSizes = body.RootElement.TryGetProperty("software_program_sizes", out var sizes)
-                        && sizes.ValueKind == JsonValueKind.True;
-                    var expandedPrograms = body.RootElement.TryGetProperty("software_expanded_inventory", out var expanded)
-                        && expanded.ValueKind == JsonValueKind.True;
-                    var additionalStatus = body.RootElement.TryGetProperty("software_additional_status", out var inventoryStatus)
-                        && inventoryStatus.ValueKind == JsonValueKind.True;
-                    var appxDisplay = body.RootElement.TryGetProperty("software_appx_display", out var displaySupport)
-                        && displaySupport.ValueKind == JsonValueKind.True;
+                    var capabilities = MonitoringCapabilities.Read(body.RootElement);
                     nextMonitoring = Environment.TickCount64 + await ReportMonitoringAsync(
-                        client, config, guid, token, long.Parse(machine[2]), machine[4], softwareIdentity,
-                        installerEvents, nativeMetrics, programSizes, expandedPrograms, additionalStatus, appxDisplay, stop.Token);
+                        client, config, guid, token, long.Parse(machine[2]), machine[4], capabilities, stop.Token);
                 }
                 if (verifiedIdentity is not null)
                     native = (Endpoint(config, $"{guid}/native-windows/"), guid, token);
@@ -277,8 +261,7 @@ sealed class AgentService : ServiceBase
     }
 
     private async Task<int> ReportMonitoringAsync(HttpClient client, Config config, Guid guid,
-        string token, long ramBytes, string manufacturer, bool softwareIdentity, bool installerEvents, bool nativeMetrics,
-        bool programSizes, bool expandedPrograms, bool additionalStatus, bool appxDisplay, CancellationToken cancel)
+        string token, long ramBytes, string manufacturer, MonitoringCapabilities capabilities, CancellationToken cancel)
     {
         try
         {
@@ -287,12 +270,12 @@ sealed class AgentService : ServiceBase
             UsageEvent[] batch;
             lock (sessionLock) batch = usageEvents.ToArray();
             var scanPrograms = Environment.TickCount64 >= nextProgramScan;
-            var report = Monitoring.Collect(guid, ramBytes, manufacturer, batch, scanPrograms, Json, nativeMetrics,
-                programSizes, expandedPrograms, WriteStatus);
+            var report = Monitoring.Collect(guid, ramBytes, manufacturer, batch, scanPrograms, Json, capabilities.NativeMetrics,
+                capabilities.ProgramSizes, capabilities.ExpandedPrograms, WriteStatus);
             var payload = JsonSerializer.SerializeToNode(report, Json)!.AsObject();
-            if (!nativeMetrics) payload.Remove("network_interfaces");
-            if (appxDisplay && AgentBuild is not null) payload["agent_build"] = AgentBuild;
-            if (!appxDisplay)
+            if (!capabilities.NativeMetrics) payload.Remove("network_interfaces");
+            if (capabilities.AppxDisplay && AgentBuild is not null) payload["agent_build"] = AgentBuild;
+            if (!capabilities.AppxDisplay)
                 foreach (var category in new[] { "programs", "additional_programs" })
                     if (payload[category] is System.Text.Json.Nodes.JsonArray entries)
                         foreach (var entry in entries)
@@ -300,9 +283,9 @@ sealed class AgentService : ServiceBase
                             entry?.AsObject().Remove("display_name");
                             entry?.AsObject().Remove("system_app");
                         }
-            if (!additionalStatus) payload.Remove("additional_programs_status");
+            if (!capabilities.AdditionalStatus) payload.Remove("additional_programs_status");
             var additionalFailed = payload["additional_programs_status"]?.GetValue<string>() == "failed";
-            if (!expandedPrograms)
+            if (!capabilities.ExpandedPrograms)
             {
                 payload.Remove("additional_programs");
                 payload.Remove("additional_programs_truncated");
@@ -314,14 +297,14 @@ sealed class AgentService : ServiceBase
                         entry?.AsObject().Remove("package_name");
                     }
             }
-            if (!softwareIdentity)
+            if (!capabilities.SoftwareIdentity)
             {
                 payload.Remove("software_identity_version");
                 if (payload["programs"] is System.Text.Json.Nodes.JsonArray programs)
                     foreach (var program in programs) program?.AsObject().Remove("product_code");
             }
             var lastInstallerEvent = installerCursor;
-            if (installerEvents)
+            if (capabilities.InstallerEvents)
             {
                 var installerBatch = InstallerEvents.Collect(installerCursor);
                 lastInstallerEvent = installerBatch.Last;

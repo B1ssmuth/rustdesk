@@ -301,7 +301,11 @@ internal static class Monitoring
             var errors = child.StandardError.ReadToEndAsync();
             if (!child.WaitForExit(8_000))
             {
-                try { child.Kill(); }
+                try
+                {
+                    child.Kill(entireProcessTree: true);
+                    if (!child.WaitForExit(1_000)) stage = "stop_collector";
+                }
                 catch (InvalidOperationException) when (child.HasExited) { }
                 throw new TimeoutException();
             }

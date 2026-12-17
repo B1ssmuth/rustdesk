@@ -3,6 +3,15 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
+if (MonitoringCapabilities.Read(JsonSerializer.SerializeToElement(new
+    { software_identity_version = "1", native_windows_version = 2, software_expanded_inventory = 1 })) != default)
+    throw new Exception("Unsupported or missing inventory capabilities must remain disabled.");
+var advertised = MonitoringCapabilities.Read(JsonSerializer.SerializeToElement(new
+    { software_identity_version = 1, native_windows_version = 1, software_expanded_inventory = true,
+      software_appx_display = true, software_additional_status = true }));
+if (advertised != new MonitoringCapabilities(true, false, true, false, true, true, true))
+    throw new Exception("Inventory capability mapping changed.");
+
 if (args is ["--operator-files", string operatorSid])
 {
     if (!OperatingSystem.IsWindows() || !NativeOperations.IsOperatorSid(operatorSid))
