@@ -133,7 +133,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   }
 }
 
-enum _ConnectionAction { transfer, camera, terminal }
+enum _ConnectionAction { transfer, camera }
 
 class ConnectionPage extends StatefulWidget {
   const ConnectionPage({super.key});
@@ -225,7 +225,6 @@ class _ConnectionPageState extends State<ConnectionPage> with WindowListener {
       _idController.id,
       isFileTransfer: action == _ConnectionAction.transfer,
       isViewCamera: action == _ConnectionAction.camera,
-      isTerminal: action == _ConnectionAction.terminal,
     );
   }
 
@@ -361,10 +360,6 @@ class _ConnectionPageState extends State<ConnectionPage> with WindowListener {
               PopupMenuItem(
                 value: _ConnectionAction.camera,
                 child: Text(translate('View camera')),
-              ),
-              PopupMenuItem(
-                value: _ConnectionAction.terminal,
-                child: Text(translate('Terminal (beta)')),
               ),
             ],
           ),

@@ -5449,8 +5449,8 @@ impl Connection {
             self.send_corporate_terminal_error(id, "yesdesk_terminal_denied").await;
             return;
         };
-        let identity = match timeout(2_000, grant.terminal_identity(&transport, true)).await {
-            Ok(Ok(identity)) => identity,
+        match timeout(2_000, grant.terminal_identity(&transport, true)).await {
+            Ok(Ok(_)) => {}
             Ok(Err(CorporateDenial::EndpointRedemptionDenied)) => {
                 self.send_corporate_terminal_error(id, "yesdesk_terminal_denied").await;
                 return;
@@ -5459,10 +5459,10 @@ impl Connection {
                 self.send_corporate_terminal_error(id, "yesdesk_terminal_directory").await;
                 return;
             }
-        };
+        }
         let result = async {
-            // Use the ordinary installed RustDesk path. The corporate admission
-            // may delegate access to the operator's own logon only.
+            // Use the logged-on user's token selected by RustDesk. Keep the token
+            // within the Windows session admitted by the corporate connection.
             let expected_session = self.corporate_beta_session().ok_or("yesdesk_terminal_beta_session")?;
             self.fill_terminal_user_token("", "").map_or(Ok(()), Err)
                 .map_err(|_| "yesdesk_terminal_beta_session")?;
@@ -5475,7 +5475,6 @@ impl Connection {
                 GetTokenInformation(HANDLE(user_token.as_raw() as _), TokenSessionId,
                     Some((&mut session as *mut u32).cast()), std::mem::size_of::<u32>() as u32, &mut returned)
             }.is_err() || session != expected_session
-                || !crate::platform::terminal_token_matches_ad_sid(user_token, &identity.sid)
             {
                 return Err("yesdesk_terminal_beta_session");
             }

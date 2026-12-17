@@ -2964,25 +2964,6 @@ impl Drop for CorporateTerminalToken {
     }
 }
 
-pub(crate) fn terminal_token_matches_ad_sid(token: crate::terminal_service::UserToken, expected: &str) -> bool {
-    let Ok(sid) = crate::server::terminal_helper::get_user_sid_from_token(token) else {
-        return false;
-    };
-    // A domain account SID has the NT authority, the domain identifier,
-    // three domain sub-authorities and an account RID.
-    if sid.len() != 28 || !sid.starts_with(&[1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0]) {
-        return false;
-    }
-    let Some(expected) = expected.strip_prefix("S-1-5-21-") else {
-        return false;
-    };
-    let mut parts = expected.split('-');
-    sid[12..].chunks_exact(4).all(|part| {
-        parts.next().and_then(|value| value.parse::<u32>().ok())
-            == Some(u32::from_le_bytes(part.try_into().unwrap()))
-    }) && parts.next().is_none()
-}
-
 /// Obtain a primary token for the AD operator, with the permissions Windows granted.
 pub fn corporate_terminal_token(user: &str, password: &str, sid: &str) -> ResultType<CorporateTerminalToken> {
     let Some((name, domain)) = user.split_once('@') else {

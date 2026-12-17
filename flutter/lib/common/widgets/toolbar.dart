@@ -201,12 +201,6 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi,
         ),
       if (showLegacyTools && !readOnly)
         TTextMenu(
-          child: Text('${translate('Terminal')} (beta)'),
-          onPressed: () =>
-              connectWithSessionToken(context, id, ffi, isTerminal: true),
-        ),
-      if (showLegacyTools && !readOnly)
-        TTextMenu(
           child: Text(translate('TCP tunneling')),
           onPressed: () =>
               connectWithSessionToken(context, id, ffi, isTcpTunneling: true),

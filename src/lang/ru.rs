@@ -9,7 +9,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("yesdesk_transport_settings", "Видео и сетевой транспорт"),
         ("yesdesk_connection_diagnostics", "Диагностика соединения"),
         ("yesdesk_terminal_beta_elevation_unsupported", "Терминал (Beta) не повышает права Windows."),
-        ("yesdesk_terminal_beta_session", "Терминалу (Beta) требуется активный Windows-сеанс этой же учётной записи AD. При необходимости выберите свой сеанс Windows."),
+        ("yesdesk_terminal_beta_session", "Не удалось получить пользовательский токен для допущенного Windows-сеанса."),
         ("yesdesk_terminal_beta_busy", "Сначала закройте открытый терминал этого подключения."),
         ("yesdesk_terminal_windows_title", "Терминал Windows"),
         ("yesdesk_terminal_windows_explanation", "Целевая Windows должна проверить вашу личность и права. Введите пароль доменной учётной записи, с которой вы вошли в YES Desk."),

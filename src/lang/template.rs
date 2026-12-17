@@ -766,7 +766,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("password-hidden-tip", ""),
         ("preset-password-in-use-tip", ""),
         ("yesdesk_terminal_beta_elevation_unsupported", "Terminal (Beta) does not elevate Windows privileges."),
-        ("yesdesk_terminal_beta_session", "Terminal (Beta) requires an active Windows session for this AD account. Select your Windows session if needed."),
+        ("yesdesk_terminal_beta_session", "Terminal (Beta) could not obtain a user token for the authorized Windows session."),
         ("yesdesk_terminal_beta_busy", "Close the open terminal on this connection first."),
         ("yesdesk_terminal_windows_title", "Windows terminal"),
         ("yesdesk_terminal_windows_explanation", "The remote PC must verify your Windows identity and permissions. Enter the password for the same domain account you used to sign in to YES Desk."),
