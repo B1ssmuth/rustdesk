@@ -55,6 +55,45 @@ void main() {
     return client;
   }
 
+  for (var mask = 0; mask < 8; mask++) {
+    test('AD role combination $mask and server revalidation', () async {
+      final permissions = [
+        if (mask & 1 != 0) 'workstations',
+        if (mask & 2 != 0) 'deployment',
+        if (mask & 4 != 0) 'servers',
+      ];
+      var granted = true;
+      final domain = client((uri, method, bearer, body) async {
+        if (uri.path.endsWith('/session')) {
+          final result = session('token');
+          (result['profile'] as Map)['permissions'] = permissions;
+          return result;
+        }
+        expect(mask & 4, 4);
+        expect(uri.path, '/pilot/v2/servers/authorize/ssh');
+        expect(method, 'POST');
+        if (!granted) throw const CorporateApiError(403);
+        return {'authorized': true};
+      });
+      final login = domain.signIn('operator', 'test', '123456');
+      if (mask == 0) {
+        await expectLater(login, throwsA(isA<CorporateApiError>()));
+      } else {
+        await login;
+      }
+      expect(domain.canReadDirectory, mask & 1 != 0);
+      expect(domain.canOpenPeers, mask == 0 || mask & 1 != 0);
+      if (mask & 1 == 0) {
+        expect(() => domain.connectionCredentials, throwsStateError);
+      }
+      expect(domain.canUseSoftware, mask & 2 != 0);
+      expect(domain.canUseServers, mask & 4 != 0);
+      expect(await domain.authorizeServer('ssh'), mask & 4 != 0);
+      granted = false;
+      expect(await domain.authorizeServer('ssh'), isFalse);
+    });
+  }
+
   test('persists only the refresh token and restores it for the same API',
       () async {
     final signedIn = client((uri, method, bearer, body) async {
@@ -178,7 +217,7 @@ void main() {
           final result = session('renewed-access');
           final profile = result['profile'] as Map<String, dynamic>;
           profile['role'] = 'user';
-          profile['permissions'] = ['audit'];
+          profile['permissions'] = ['servers'];
           return result;
         case '/pilot/v2/software/agent/packages':
           expect(bearer, 'renewed-access');
@@ -195,7 +234,7 @@ void main() {
     expect(domain.canReadDirectory, isFalse);
     expect(domain.canManageSoftware, isFalse);
     expect(domain.canUseSoftware, isFalse);
-    expect(domain.canReadAudit, isTrue);
+    expect(domain.canUseServers, isTrue);
     expect(domain.hasAdMfa, isTrue);
   });
 

@@ -225,6 +225,41 @@ class ManagedDirectoryTests(unittest.TestCase):
             with self.assertRaises(managed_ad.DirectoryUnavailable):
                 managed_ad.operator_roles(OPERATOR_SID)
 
+    def test_three_security_groups_and_all_memberships(self):
+        def binary(sid):
+            return bytes.fromhex(managed_ad.sid_filter(sid).replace(chr(92), ""))
+
+        group_sids = [binary(f"S-1-5-21-99-98-97-{n}") for n in range(200, 203)]
+        groups = ["YESDesk-IT-Admins", "YESDesk-Deployment-Admins", "YESDesk-Server-Admins"]
+        directory = Mock(result={"result": 0})
+
+        def search(base, query, *, attributes, **options):
+            if "objectCategory=group" in query:
+                self.assertNotIn("old-files", query)
+                directory.response = []
+                for name, sid in zip(groups, group_sids):
+                    self.assertIn(name.lower(), query)
+                    directory.response.append(dict(type="searchResEntry", raw_attributes={
+                        "sAMAccountName": [name.encode()], "objectSid": [sid]}))
+            else:
+                raw = ({"tokenGroups": membership} if attributes == ["tokenGroups"] else
+                       {"objectSid": [binary(OPERATOR_SID)], "sAMAccountName": [b"fixture"]})
+                directory.response = [dict(type="searchResEntry", dn="CN=Fixture,DC=mcm,DC=ru", raw_attributes=raw)]
+
+        directory.search.side_effect = search
+        with patch.dict(os.environ, {**AD_SETTINGS, "YESDESK_AD_WINDOWS_FILES_GROUP": "old-files"}, clear=True), patch.object(
+            managed_ad, "read_directory", side_effect=lambda read, **_: read(directory, managed_ad.DOMAIN_DN, []),
+        ):
+            for mask in range(8):
+                with self.subTest(mask=mask):
+                    membership = [binary(OPERATOR_SID)] + [sid for i, sid in enumerate(group_sids) if mask & (1 << i)]
+                    expected = {"workstations", "windows_terminal", "windows_files", "windows_security", "audit"} if mask & 1 else set()
+                    if mask & 2:
+                        expected.add("deployment")
+                    if mask & 4:
+                        expected.add("servers")
+                    self.assertEqual(managed_ad.operator_roles(OPERATOR_SID), expected)
+
     def test_domain_rollout_requires_domain_root_without_workstation_ou(self):
         with patch.dict(os.environ, AD_SETTINGS, clear=True):
             self.assertEqual(managed_ad.rollout(), "domain")
@@ -593,7 +628,8 @@ class ManagedAccessTests(unittest.TestCase):
         try:
             member.return_value = {"workstations"}
             self.assertEqual(queue("software_candidates").status_code, 403)
-            member.return_value = {"workstations", "deployment"}
+            member.return_value = {"deployment"}
+            self.assertEqual(queue("process_list").status_code, 403)
             candidate = enqueue("software_candidates")
             self.assertIsNotNone(poll())
             msi_code = "23170f69-40c1-2702-2301-000001000000"
@@ -1233,6 +1269,23 @@ class ManagedAccessTests(unittest.TestCase):
             self.assertEqual(cli.post(path + "/connection?mode=unattended", headers=auth).status_code, 200)
             monitoring = path + "/monitoring"
             self.assertIsNone(cli.get(monitoring, headers=auth).json()["metrics"])
+            prior_roles = member.return_value
+            for mask in range(1, 8):
+                with self.subTest(role_mask=mask):
+                    member.return_value = {r for i, r in enumerate(("workstations", "deployment", "servers"))
+                                           if mask & (1 << i)}
+                    for route, bits in (("/v2/workspace", 1), (monitoring, 1),
+                                        (monitoring + "?programs=true", 3),
+                                        ("/v2/software/agent/devices", 2),
+                                        ("/v2/windows-removal-recipes", 2)):
+                        response = cli.get(route, headers=auth)
+                        self.assertEqual(response.status_code, 200 if mask & bits else 403, route)
+                        if bits == 3 and not mask & 1 and mask & 2:
+                            self.assertEqual(set(response.json()), {"received_at", "metrics"})
+                    for protocol in ("ssh", "rdp", "sftp"):
+                        check = cli.post("/v2/servers/authorize/" + protocol, headers=auth)
+                        self.assertEqual(check.status_code, 200 if mask & 4 else 403)
+            member.return_value = prior_roles
             self.assertIn(cli.get(monitoring, headers=agent).status_code, (401, 403))
             self.assertIn(cli.get(path + "/audit", headers=agent).status_code, (401, 403))
             now = datetime.now(timezone.utc).replace(microsecond=0)

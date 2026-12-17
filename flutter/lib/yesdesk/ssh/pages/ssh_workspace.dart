@@ -25,9 +25,11 @@ class SshWorkspace extends StatefulWidget {
     this.repository,
     this.secrets = const SystemSshSecretStore(),
     this.onSessionChanged,
+    this.authorize,
     this.onConnected,
   });
 
+  final Future<bool> Function(String)? authorize;
   final String language;
   final SshRepository? repository;
   final SshSecretStore secrets;
@@ -275,7 +277,22 @@ class SshWorkspaceState extends State<SshWorkspace> {
         ended: ended);
   }
 
-  void _connect(SshTab tab) {
+  final _authorizing = <SshTab>{};
+
+  Future<void> _connect(SshTab tab) async {
+    final authorize = widget.authorize;
+    if (authorize != null) {
+      if (!_authorizing.add(tab)) return;
+      final allowed = await authorize(tab.filesOnly ? 'sftp' : 'ssh');
+      _authorizing.remove(tab);
+      if (!mounted || !_tabs.contains(tab)) return;
+      if (!allowed) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(l.text('Server access was not authorized.',
+                'Не удалось подтвердить доступ к серверам.'))));
+        return;
+      }
+    }
     tab.connect(SshPrompts(
       verify: (key, ended) async =>
           mounted &&

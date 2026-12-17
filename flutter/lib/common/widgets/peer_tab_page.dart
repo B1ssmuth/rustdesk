@@ -103,10 +103,12 @@ class _PeerTabPageState extends State<PeerTabPage>
   }
 
   void _openSection(_WorkspaceSection section) {
+    if (section == _WorkspaceSection.devices && !corporateSession.canOpenPeers)
+      return;
     if (section == _WorkspaceSection.software) {
       if (!corporateSession.canUseSoftware) return;
     } else if (section != _WorkspaceSection.devices &&
-        !corporateSession.isAdmin) {
+        !corporateSession.canUseServers) {
       return;
     }
     FocusManager.instance.primaryFocus?.unfocus();
@@ -262,7 +264,7 @@ class _PeerTabPageState extends State<PeerTabPage>
     final colors = YesDeskColors.of(context);
     final tabs = model.visibleEnabledOrderedIndexs;
     final desktop = isDesktop && !isWeb;
-    final professional = corporateSession.isAdmin;
+    final professional = corporateSession.canUseServers;
     final supportsSsh = desktop && professional;
     final supportsRdp = supportsSsh && isWindows && !bind.isIncomingOnly();
     final language = desktop ? bind.mainGetLocalOption(key: 'lang') : '';
@@ -270,9 +272,17 @@ class _PeerTabPageState extends State<PeerTabPage>
     final labels = SshStrings(workspaceLanguage);
     final tabFixed = isOptionFixed(kOptionPeerTabIndex);
     final software = desktop && corporateSession.canUseSoftware;
-    final section = _section == _WorkspaceSection.software
-        ? (software ? _section : _WorkspaceSection.devices)
-        : (professional ? _section : _WorkspaceSection.devices);
+    final fallback = corporateSession.canOpenPeers
+        ? _WorkspaceSection.devices
+        : software
+            ? _WorkspaceSection.software
+            : _WorkspaceSection.catalog;
+    final section = switch (_section) {
+      _WorkspaceSection.devices =>
+        corporateSession.canOpenPeers ? _section : fallback,
+      _WorkspaceSection.software => software ? _section : fallback,
+      _ => professional ? _section : fallback,
+    };
     final devicesSelected = section == _WorkspaceSection.devices;
     final sshSelected = section == _WorkspaceSection.ssh;
     final rdpSelected = section == _WorkspaceSection.rdp;
@@ -321,48 +331,51 @@ class _PeerTabPageState extends State<PeerTabPage>
                               : () => _openSection(_WorkspaceSection.software),
                         ),
                       ),
-                    Flexible(
-                      child: visibleContextMenuListener(
-                        ReorderableListView.builder(
-                          padding: const EdgeInsets.all(YesDeskSpace.sm),
-                          buildDefaultDragHandles: false,
-                          shrinkWrap: true,
-                          itemCount: tabs.length,
-                          onReorder: model.reorder,
-                          itemBuilder: (context, index) {
-                            final tab = tabs[index];
-                            return ReorderableDragStartListener(
-                              key: ValueKey(tab),
-                              index: index,
-                              child: Padding(
-                                padding: const EdgeInsets.only(
-                                    bottom: YesDeskSpace.xs),
-                                child: YesDeskNavItem(
-                                  label: model.tabTooltip(tab),
-                                  icon: model.tabIcon(tab),
-                                  compact: compact,
-                                  selected: devicesSelected &&
-                                      model.currentTab == tab,
-                                  onPressed: !devicesSelected
-                                      ? () {
-                                          _openSection(
-                                              _WorkspaceSection.devices);
-                                          if (!tabFixed &&
-                                              !model.multiSelectionMode) {
-                                            _selectTab(tab);
+                    if (corporateSession.canOpenPeers)
+                      Flexible(
+                        child: visibleContextMenuListener(
+                          ReorderableListView.builder(
+                            padding: const EdgeInsets.all(YesDeskSpace.sm),
+                            buildDefaultDragHandles: false,
+                            shrinkWrap: true,
+                            itemCount: tabs.length,
+                            onReorder: model.reorder,
+                            itemBuilder: (context, index) {
+                              final tab = tabs[index];
+                              return ReorderableDragStartListener(
+                                key: ValueKey(tab),
+                                index: index,
+                                child: Padding(
+                                  padding: const EdgeInsets.only(
+                                      bottom: YesDeskSpace.xs),
+                                  child: YesDeskNavItem(
+                                    label: model.tabTooltip(tab),
+                                    icon: model.tabIcon(tab),
+                                    compact: compact,
+                                    selected: devicesSelected &&
+                                        model.currentTab == tab,
+                                    onPressed: !devicesSelected
+                                        ? () {
+                                            _openSection(
+                                                _WorkspaceSection.devices);
+                                            if (!tabFixed &&
+                                                !model.multiSelectionMode) {
+                                              _selectTab(tab);
+                                            }
                                           }
-                                        }
-                                      : tabFixed || model.multiSelectionMode
-                                          ? null
-                                          : () => _selectTab(tab),
+                                        : tabFixed || model.multiSelectionMode
+                                            ? null
+                                            : () => _selectTab(tab),
+                                  ),
                                 ),
-                              ),
-                            );
-                          },
+                              );
+                            },
+                          ),
                         ),
                       ),
-                    ),
-                    if (supportsSsh && tabs.isEmpty)
+                    if (supportsSsh &&
+                        corporateSession.canOpenPeers &&
+                        tabs.isEmpty)
                       Padding(
                         padding: const EdgeInsets.symmetric(
                             horizontal: YesDeskSpace.sm),
@@ -502,7 +515,8 @@ class _PeerTabPageState extends State<PeerTabPage>
                       else
                         const SizedBox.shrink(),
                       if (professional &&
-                          _visited.contains(_WorkspaceSection.catalog))
+                          (catalogSelected ||
+                              _visited.contains(_WorkspaceSection.catalog)))
                         ExcludeFocus(
                           excluding: !catalogSelected,
                           child: _connections.catalog(workspaceLanguage,
@@ -511,7 +525,8 @@ class _PeerTabPageState extends State<PeerTabPage>
                       else
                         const SizedBox.shrink(),
                       if (software &&
-                          _visited.contains(_WorkspaceSection.software))
+                          (section == _WorkspaceSection.software ||
+                              _visited.contains(_WorkspaceSection.software)))
                         ExcludeFocus(
                           excluding: section != _WorkspaceSection.software,
                           child: _softwareWorkspace(labels),
@@ -533,11 +548,14 @@ class _PeerTabPageState extends State<PeerTabPage>
     final language = bind.mainGetLocalOption(key: 'lang');
     final locale = language.isEmpty ? localeName.toString() : language;
     final labels = SshStrings(locale);
-    final professional = corporateSession.isAdmin;
+    final professional = corporateSession.canUseServers;
     final software = corporateSession.canUseSoftware;
-    final section = _section == _WorkspaceSection.software
-        ? (software ? _section : _WorkspaceSection.devices)
-        : (professional ? _section : _WorkspaceSection.devices);
+    final catalog = corporateSession.canOpenPeers || professional;
+    final section = !catalog && software
+        ? _WorkspaceSection.software
+        : _section == _WorkspaceSection.software
+            ? (software ? _section : _WorkspaceSection.devices)
+            : (professional ? _section : _WorkspaceSection.devices);
     final selected = switch (section) {
       _WorkspaceSection.ssh => 1,
       _WorkspaceSection.rdp => 2,
@@ -545,10 +563,11 @@ class _PeerTabPageState extends State<PeerTabPage>
       _ => 0,
     };
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Padding(
-        padding: const EdgeInsets.symmetric(horizontal: YesDeskSpace.md),
-        child: quickConnect,
-      ),
+      if (corporateSession.canOpenPeers)
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: YesDeskSpace.md),
+          child: quickConnect,
+        ),
       if (corporateSession.profile != null)
         Padding(
           padding: const EdgeInsets.fromLTRB(YesDeskSpace.md, YesDeskSpace.md,
@@ -556,19 +575,22 @@ class _PeerTabPageState extends State<PeerTabPage>
           child: Text(labels.text('IT workspace', 'Рабочее пространство IT'),
               style: Theme.of(context).textTheme.titleMedium),
         ),
-      if (professional || software)
+      if (professional || software || corporateSession.canReadDirectory)
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: YesDeskSpace.md),
           child: Wrap(
             spacing: YesDeskSpace.sm,
             children: [
               for (final (index, label, icon, target) in [
-                (
-                  0,
-                  labels.text('Catalog', 'Каталог'),
-                  Icons.computer_outlined,
-                  _WorkspaceSection.devices
-                ),
+                if (catalog)
+                  (
+                    0,
+                    corporateSession.canReadDirectory
+                        ? labels.text('Catalog', 'Каталог')
+                        : labels.text('My connections', 'Мои подключения'),
+                    Icons.computer_outlined,
+                    _WorkspaceSection.devices
+                  ),
                 if (software)
                   (
                     3,
@@ -605,13 +627,16 @@ class _PeerTabPageState extends State<PeerTabPage>
       Expanded(
           child:
               IndexedStack(index: selected, sizing: StackFit.expand, children: [
-        ExcludeFocus(
-            excluding: selected != 0,
-            child: _connections.catalog(locale,
-                visible: selected == 0,
-                unified: true,
-                allowProfessional: professional,
-                managementAvailable: corporateSession.canReadDirectory)),
+        if (catalog)
+          ExcludeFocus(
+              excluding: selected != 0,
+              child: _connections.catalog(locale,
+                  visible: selected == 0,
+                  unified: true,
+                  allowProfessional: professional,
+                  managementAvailable: corporateSession.canReadDirectory))
+        else
+          const SizedBox.shrink(),
         if (professional && _visited.contains(_WorkspaceSection.ssh))
           ExcludeFocus(
               excluding: selected != 1, child: _connections.ssh(locale))
@@ -622,7 +647,8 @@ class _PeerTabPageState extends State<PeerTabPage>
               excluding: selected != 2, child: _connections.rdp(locale))
         else
           const SizedBox.shrink(),
-        if (software && _visited.contains(_WorkspaceSection.software))
+        if (software &&
+            (selected == 3 || _visited.contains(_WorkspaceSection.software)))
           ExcludeFocus(
             excluding: selected != 3,
             child: _softwareWorkspace(labels),

@@ -658,7 +658,8 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
           child: Text(t('No inventory agent', 'Агент не зарегистрирован')));
     }
     return DeviceMonitoring(
-      key: ValueKey((deviceId, programs, administrationOnly)),
+      key:
+          ValueKey((deviceId, programs, administrationOnly, canRemoveSoftware)),
       text: t,
       programs: programs,
       softwareAdmin: softwareAdmin,

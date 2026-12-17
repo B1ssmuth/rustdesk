@@ -447,9 +447,9 @@ def network_scope(operation, target):
 
 def allowed(roles, operation, arguments):
     services = service_policy()
-    return ("workstations" in roles
+    required = "deployment" if operation in SOFTWARE else "workstations"
+    return (required in roles
             and (operation not in FILES or "windows_files" in roles)
-            and (operation not in SOFTWARE or "deployment" in roles)
             and (operation not in NETWORK or network_scope(operation, arguments["target"]) is not None)
             and (operation != "events_security" or "windows_security" in roles)
             and (operation not in POWER or os.getenv("YESDESK_AGENT_POWER_ENABLED") == "1")
@@ -814,7 +814,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
     def authorize(db, cred):
         user = current_local(db, cred.credentials)
         roles = user.get("permissions", ()) if user.get("managed_ad") and user.get("ad_mfa") else ()
-        if "workstations" not in roles:
+        if "workstations" not in roles and "deployment" not in roles:
             raise HTTPException(403, "Native Windows permission denied")
         return user, roles
 
@@ -846,9 +846,15 @@ def install_routes(app, Db, Cred, windows_agent_device):
                 return
         raise HTTPException(409, "Device or AD organizational unit unavailable")
 
+    def maintenance_operator(db, cred):
+        user, roles = authorize(db, cred)
+        if "workstations" not in roles or "deployment" not in roles:
+            raise HTTPException(403, "Workstation maintenance permission required")
+        return user
+
     @app.get("/v2/windows-maintenance-policies")
     def list_maintenance_policies(db: Db, cred: Cred, offset: Annotated[int, Query(ge=0)] = 0):
-        recipe_operator(db, cred)
+        maintenance_operator(db, cred)
         rows = db.execute(
             """SELECT * FROM windows_maintenance_policies
                ORDER BY created_at DESC,id LIMIT 101 OFFSET %s""", (offset,),
@@ -857,7 +863,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
 
     @app.post("/v2/windows-maintenance-policies", status_code=201)
     def create_maintenance_policy(payload: MaintenanceApproval, db: Db, cred: Cred):
-        user = recipe_operator(db, cred)
+        user = maintenance_operator(db, cred)
         validate_policy_scope(db, payload)
         rule = ({"operations": sorted(set(payload.operations))} if payload.kind == "service"
                 else {"sha256": payload.sha256, "args_sha256": payload.args_sha256})
@@ -873,7 +879,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
 
     @app.delete("/v2/windows-maintenance-policies/{policy_id}")
     def revoke_maintenance_policy(policy_id: UUID, db: Db, cred: Cred):
-        user = recipe_operator(db, cred)
+        user = maintenance_operator(db, cred)
         row = db.execute(
             """UPDATE windows_maintenance_policies SET revoked_at=clock_timestamp(),revoked_by=%s
                WHERE id=%s AND revoked_at IS NULL RETURNING kind""", (user["username"], policy_id),
@@ -997,6 +1003,9 @@ def install_routes(app, Db, Cred, windows_agent_device):
         if not row:
             raise HTTPException(404, "Device unavailable")
         if row["ready"] and managed_ad.device_lease(db, device_id, row["agent_hash"]):
+            if "workstations" not in roles:
+                return {"status": "ready", "software_install": row["protocol"] >= 3,
+                        "software_removal": row["protocol"] >= 2}
             return {"status": "ready", "session_lock": row["session_lock"], "power": os.getenv("YESDESK_AGENT_POWER_ENABLED") == "1",
                     **({"power_delay": True} if agent_at_least(row["agent_version"], (4, 5, 7)) else {}),
                     **({"file_operator_browser": True, "file_transfer_limit": workstation_transfer.limit()}
@@ -1301,7 +1310,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
             protocol = 6
         if protocol == 7:
             protocol = {"1": 8, "2": 9, "3": 10}.get(request.headers.get("X-Yesdesk-Maintenance"), 7)
-        if protocol >= 4 and os.getenv("YESDESK_AD_WINDOWS_FILES_GROUP", "").strip():
+        if protocol >= 4:
             workstation_transfer.cleanup(db)
         session_lock = protocol >= 7 and request.headers.get("X-Yesdesk-Session-Lock") == "1"
         db.execute(

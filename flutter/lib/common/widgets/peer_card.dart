@@ -779,7 +779,7 @@ abstract class BasePeerCard extends StatelessWidget {
                       icon: const Icon(Icons.edit),
                       padding: EdgeInsets.zero,
                       onPressed: () {
-                        if (!corporateSession.isAdmin) return;
+                        if (!corporateSession.canUseServers) return;
                         if (Navigator.canPop(context)) {
                           Navigator.pop(context);
                         }
@@ -790,7 +790,7 @@ abstract class BasePeerCard extends StatelessWidget {
             ],
           )),
       proc: () {
-        if (corporateSession.isAdmin) {
+        if (corporateSession.canUseServers) {
           connectInPeerTab(context, peer, tab, isRDP: true);
         }
       },
@@ -1115,7 +1115,7 @@ class RecentPeerCard extends BasePeerCard {
       menuItems.add(await _forceAlwaysRelayAction(peer.id));
     }
     if (isWindows &&
-        corporateSession.isAdmin &&
+        corporateSession.canUseServers &&
         peer.platform == kPeerPlatformWindows) {
       menuItems.add(_rdpAction(context, peer.id));
     }
@@ -1175,7 +1175,7 @@ class FavoritePeerCard extends BasePeerCard {
       menuItems.add(await _forceAlwaysRelayAction(peer.id));
     }
     if (isWindows &&
-        corporateSession.isAdmin &&
+        corporateSession.canUseServers &&
         peer.platform == kPeerPlatformWindows) {
       menuItems.add(_rdpAction(context, peer.id));
     }
@@ -1234,7 +1234,7 @@ class DiscoveredPeerCard extends BasePeerCard {
       menuItems.add(await _forceAlwaysRelayAction(peer.id));
     }
     if (isWindows &&
-        corporateSession.isAdmin &&
+        corporateSession.canUseServers &&
         peer.platform == kPeerPlatformWindows) {
       menuItems.add(_rdpAction(context, peer.id));
     }
@@ -1288,7 +1288,7 @@ class AddressBookPeerCard extends BasePeerCard {
       menuItems.add(await _forceAlwaysRelayAction(peer.id));
     }
     if (isWindows &&
-        corporateSession.isAdmin &&
+        corporateSession.canUseServers &&
         peer.platform == kPeerPlatformWindows) {
       menuItems.add(_rdpAction(context, peer.id));
     }
@@ -1442,7 +1442,7 @@ class MyGroupPeerCard extends BasePeerCard {
       menuItems.add(await _forceAlwaysRelayAction(peer.id));
     }
     if (isWindows &&
-        corporateSession.isAdmin &&
+        corporateSession.canUseServers &&
         peer.platform == kPeerPlatformWindows) {
       menuItems.add(_rdpAction(context, peer.id));
     }
@@ -1466,7 +1466,7 @@ class MyGroupPeerCard extends BasePeerCard {
 }
 
 void _rdpDialog(String id) async {
-  if (!corporateSession.isAdmin) return;
+  if (!corporateSession.canUseServers) return;
   final maxLength = bind.mainMaxEncryptLen();
   final port = await bind.mainGetPeerOption(id: id, key: 'rdp_port');
   final username = await bind.mainGetPeerOption(id: id, key: 'rdp_username');
@@ -1478,7 +1478,7 @@ void _rdpDialog(String id) async {
 
   gFFI.dialogManager.show((setState, close, context) {
     submit() async {
-      if (!corporateSession.isAdmin) {
+      if (!corporateSession.canUseServers) {
         close();
         return;
       }

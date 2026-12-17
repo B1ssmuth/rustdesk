@@ -45,6 +45,7 @@ class ConnectionEditor extends StatefulWidget {
     this.profile,
     this.folderId,
     this.duplicate = false,
+    this.allowRemote = true,
   });
 
   final SshStrings labels;
@@ -52,6 +53,7 @@ class ConnectionEditor extends StatefulWidget {
   final ConnectionProfile? profile;
   final String? folderId;
   final bool duplicate;
+  final bool allowRemote;
 
   @override
   State<ConnectionEditor> createState() => _ConnectionEditorState();
@@ -63,7 +65,8 @@ class _ConnectionEditorState extends State<ConnectionEditor> {
   SshStrings get l => widget.labels;
   late final String _id =
       widget.duplicate ? const Uuid().v4() : old?.id ?? const Uuid().v4();
-  late ConnectionType _type = old?.type ?? ConnectionType.remoteDesktop;
+  late ConnectionType _type = old?.type ??
+      (widget.allowRemote ? ConnectionType.remoteDesktop : ConnectionType.ssh);
   late String _folder = old?.folderId ?? widget.folderId ?? '';
   late String _name = widget.duplicate
       ? l.text('Copy of ${old!.name}', 'Копия ${old!.name}')
@@ -167,11 +170,15 @@ class _ConnectionEditorState extends State<ConnectionEditor> {
                 isExpanded: true,
                 items: [
                   for (final type in ConnectionType.values)
-                    DropdownMenuItem(
-                      value: type,
-                      child: Text(connectionTypeLabel(l, type),
-                          overflow: TextOverflow.ellipsis),
-                    ),
+                    if (old != null
+                        ? type == old!.type
+                        : widget.allowRemote ||
+                            type != ConnectionType.remoteDesktop)
+                      DropdownMenuItem(
+                        value: type,
+                        child: Text(connectionTypeLabel(l, type),
+                            overflow: TextOverflow.ellipsis),
+                      ),
                 ],
                 onChanged: old != null
                     ? null

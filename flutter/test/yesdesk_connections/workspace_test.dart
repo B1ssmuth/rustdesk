@@ -43,6 +43,7 @@ void main() {
 
   Future<void> mount(WidgetTester tester,
       {String language = 'en',
+      bool allowRemote = true,
       Brightness brightness = Brightness.light,
       double scale = 1}) async {
     await tester.pumpWidget(MaterialApp(
@@ -59,6 +60,7 @@ void main() {
       home: Scaffold(
           body: ConnectionsWorkspace(
         language: language,
+        allowRemote: allowRemote,
         repository: repository,
         launcher: launcher,
         activity: (_) => ConnectionActivity.none,
@@ -68,6 +70,33 @@ void main() {
         tester, () => find.byType(LinearProgressIndicator).evaluate().isEmpty);
     await tester.pumpAndSettle();
   }
+
+  testWidgets('server catalog excludes workstation connections',
+      (tester) async {
+    await tester.runAsync(() async {
+      final id = const Uuid().v4();
+      await repository.save(ConnectionProfile(
+        id: id,
+        name: 'Server profile',
+        host: 'lab.example',
+        username: 'ops',
+        options: transportOptions(ConnectionType.ssh, id, 'Server profile',
+            'lab.example', 22, 'ops', {}),
+      ));
+      await repository.save(ConnectionProfile(
+        id: const Uuid().v4(),
+        name: 'Workstation',
+        host: '123456789',
+        username: '',
+        options: const RemoteDesktopOptions(),
+      ));
+    });
+    await mount(tester, allowRemote: false);
+    expect(find.text('Server profile'), findsOneWidget);
+    expect(find.text('Workstation'), findsNothing);
+    await mount(tester);
+    expect(find.text('Workstation'), findsOneWidget);
+  });
 
   testWidgets(
       'unified workspace loads managed devices after login and clears them at expiry',

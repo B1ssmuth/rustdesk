@@ -485,6 +485,17 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
     def me(user: Annotated[dict, Depends(account)]):
         return user
 
+    @app.post("/v2/servers/authorize/{protocol}")
+    def server_access(protocol: Literal["ssh", "sftp", "rdp"], db: Db,
+                      user: Annotated[dict, Depends(account)]):
+        permitted = has_ad_permission(user, "servers")
+        write_audit(db, user["username"], "server_launch_permission", protocol,
+                    "allowed" if permitted else "denied")
+        if not permitted:
+            db.commit()
+            raise HTTPException(403, "Server permission required")
+        return {"authorized": True}
+
     @app.post("/v2/auth/logout")
     def logout(db: Db, cred: Cred):
         db.execute("SELECT pg_advisory_xact_lock(%s)", (SESSION_LOCK,))
@@ -948,8 +959,11 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         return {"recorded": True}
 
     @app.get("/v2/devices/{device_id}/monitoring")
-    def monitoring(device_id: UUID, db: Db, user: Annotated[dict, Depends(admin)],
+    def monitoring(device_id: UUID, db: Db, user: Annotated[dict, Depends(account)],
                    programs: bool = False):
+        software_only = user["role"] != "admin"
+        if software_only and not (programs and has_ad_permission(user, "deployment")):
+            raise HTTPException(403, "Monitoring permission required")
         row = db.execute(
             """SELECT d.metadata, d.last_heartbeat, m.received_at,
                       CASE WHEN %s THEN m.metrics ELSE m.metrics
@@ -964,6 +978,13 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         ).fetchone()
         if row is None:
             raise HTTPException(404, "Device unavailable")
+        if software_only:
+            fields = {"programs", "programs_truncated", "additional_programs",
+                      "additional_programs_truncated", "additional_programs_status",
+                      "additional_programs_received_at", "software_received_at"}
+            metrics = row["metrics"]
+            row = {"received_at": row["received_at"],
+                   "metrics": {k: v for k, v in metrics.items() if k in fields} if metrics else None}
         if programs and row["metrics"] and row["metrics"].get("programs"):
             agent_software.decorate_device_programs(db, row["metrics"]["programs"])
         if programs and row["metrics"] and row["metrics"].get("additional_programs"):

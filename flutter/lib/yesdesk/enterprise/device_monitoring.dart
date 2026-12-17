@@ -17,6 +17,7 @@ class DeviceMonitoring extends StatefulWidget {
     this.programs = false,
     this.softwareAdmin,
     this.canRemoveSoftware = false,
+    this.canManageMaintenance = true,
     this.refreshPrograms,
     this.administrationOnly = false,
   });
@@ -27,6 +28,7 @@ class DeviceMonitoring extends StatefulWidget {
   final bool administrationOnly;
   final WindowsAdmin? softwareAdmin;
   final bool canRemoveSoftware;
+  final bool canManageMaintenance;
   final Future<void> Function()? refreshPrograms;
 
   @override
@@ -817,7 +819,9 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                     title: Text(_ownerLabel(row)),
                     subtitle: Text([
                       if (row['owner_name'] != null) row['user_sid'],
-                      if (_availableRemoval(row) == null) _removalReason(row),
+                      if (widget.canRemoveSoftware &&
+                          _availableRemoval(row) == null)
+                        _removalReason(row),
                     ].whereType<String>().join(' · ')),
                     enabled: !uninstall || _availableRemoval(row) != null,
                     trailing: uninstall && _availableRemoval(row) != null
@@ -1002,18 +1006,20 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
               icon: const Icon(Icons.rule),
               label: Text(t('Uninstall recipes', 'Рецепты удаления')),
             ),
-            if (widget.softwareAdmin case final WindowsAdmin admin)
-              TextButton.icon(
-                onPressed: () async {
-                  await showDialog<void>(
-                    context: context,
-                    builder: (_) =>
-                        MaintenancePolicyDialog(admin: admin, text: t),
-                  );
-                },
-                icon: const Icon(Icons.admin_panel_settings_outlined),
-                label: Text(t('Maintenance policies', 'Политики обслуживания')),
-              ),
+            if (widget.canManageMaintenance)
+              if (widget.softwareAdmin case final WindowsAdmin admin)
+                TextButton.icon(
+                  onPressed: () async {
+                    await showDialog<void>(
+                      context: context,
+                      builder: (_) =>
+                          MaintenancePolicyDialog(admin: admin, text: t),
+                    );
+                  },
+                  icon: const Icon(Icons.admin_panel_settings_outlined),
+                  label:
+                      Text(t('Maintenance policies', 'Политики обслуживания')),
+                ),
           ]),
         ),
       if (!widget.administrationOnly)
@@ -1037,23 +1043,25 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                 ],
                 onChanged: (value) => setState(() => _scope = value!),
               ),
-              DropdownButton<String>(
-                value: _availability,
-                items: [
-                  DropdownMenuItem(
-                      value: 'all',
-                      child: Text(t('Any availability', 'Любая доступность'))),
-                  DropdownMenuItem(
-                      value: 'available',
-                      child:
-                          Text(t('Uninstall available', 'Удаление доступно'))),
-                  DropdownMenuItem(
-                      value: 'blocked',
-                      child: Text(
-                          t('Uninstall unavailable', 'Удаление недоступно'))),
-                ],
-                onChanged: (value) => setState(() => _availability = value!),
-              ),
+              if (widget.canRemoveSoftware)
+                DropdownButton<String>(
+                  value: _availability,
+                  items: [
+                    DropdownMenuItem(
+                        value: 'all',
+                        child:
+                            Text(t('Any availability', 'Любая доступность'))),
+                    DropdownMenuItem(
+                        value: 'available',
+                        child: Text(
+                            t('Uninstall available', 'Удаление доступно'))),
+                    DropdownMenuItem(
+                        value: 'blocked',
+                        child: Text(
+                            t('Uninstall unavailable', 'Удаление недоступно'))),
+                  ],
+                  onChanged: (value) => setState(() => _availability = value!),
+                ),
               FilterChip(
                 label: Text(t('System packages', 'Системные пакеты')),
                 selected: _showSystem,
@@ -1079,55 +1087,57 @@ class _DeviceMonitoringState extends State<DeviceMonitoring> {
                   if (rows[index].any((row) => row['user_sid'] != null))
                     _showOwners(rows[index]);
                 },
-          action: (index) {
-            if (_removalBusy) return const SizedBox.shrink();
-            final group = rows[index];
-            final row = group.first;
-            final available =
-                group.where((item) => _availableRemoval(item) != null);
-            if (widget.administrationOnly) {
-              final candidate = _removalOption(row);
-              final block = _removalBlock(row);
-              final recipe = candidate ?? block;
-              final fingerprint =
-                  candidate?['target'] ?? block?['approval_target'];
-              return IconButton(
-                tooltip:
-                    t('Review uninstall recipe', 'Проверить рецепт удаления'),
-                onPressed: recipe == null || fingerprint is! String
-                    ? null
-                    : () => _approveRecipe(recipe, fingerprint),
-                icon: const Icon(Icons.fact_check_outlined),
-              );
-            }
-            if (available.isEmpty) {
-              final reason = _removalReason(row);
-              return IconButton(
-                tooltip: reason,
-                icon: const Icon(Icons.info_outline),
-                onPressed: () => showDialog<void>(
-                  context: context,
-                  builder: (context) => AlertDialog(
-                    title:
-                        Text(t('Uninstall unavailable', 'Удаление недоступно')),
-                    content: Text(reason),
-                    actions: [
-                      TextButton(
-                          onPressed: () => Navigator.pop(context),
-                          child: Text(t('Close', 'Закрыть')))
-                    ],
-                  ),
-                ),
-              );
-            }
-            return IconButton.filledTonal(
-              tooltip: t('Uninstall', 'Удалить'),
-              onPressed: () => available.length > 1
-                  ? _showOwners(group, uninstall: true)
-                  : _remove(available.single),
-              icon: const Icon(Icons.delete_outline),
-            );
-          },
+          action: !widget.canRemoveSoftware
+              ? null
+              : (index) {
+                  if (_removalBusy) return const SizedBox.shrink();
+                  final group = rows[index];
+                  final row = group.first;
+                  final available =
+                      group.where((item) => _availableRemoval(item) != null);
+                  if (widget.administrationOnly) {
+                    final candidate = _removalOption(row);
+                    final block = _removalBlock(row);
+                    final recipe = candidate ?? block;
+                    final fingerprint =
+                        candidate?['target'] ?? block?['approval_target'];
+                    return IconButton(
+                      tooltip: t('Review uninstall recipe',
+                          'Проверить рецепт удаления'),
+                      onPressed: recipe == null || fingerprint is! String
+                          ? null
+                          : () => _approveRecipe(recipe, fingerprint),
+                      icon: const Icon(Icons.fact_check_outlined),
+                    );
+                  }
+                  if (available.isEmpty) {
+                    final reason = _removalReason(row);
+                    return IconButton(
+                      tooltip: reason,
+                      icon: const Icon(Icons.info_outline),
+                      onPressed: () => showDialog<void>(
+                        context: context,
+                        builder: (context) => AlertDialog(
+                          title: Text(t(
+                              'Uninstall unavailable', 'Удаление недоступно')),
+                          content: Text(reason),
+                          actions: [
+                            TextButton(
+                                onPressed: () => Navigator.pop(context),
+                                child: Text(t('Close', 'Закрыть')))
+                          ],
+                        ),
+                      ),
+                    );
+                  }
+                  return IconButton.filledTonal(
+                    tooltip: t('Uninstall', 'Удалить'),
+                    onPressed: () => available.length > 1
+                        ? _showOwners(group, uninstall: true)
+                        : _remove(available.single),
+                    icon: const Icon(Icons.delete_outline),
+                  );
+                },
           cells: (index) => [
             for (final key in _columns.keys)
               if (key == 'install_scope' &&

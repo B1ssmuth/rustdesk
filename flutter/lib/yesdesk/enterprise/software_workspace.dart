@@ -6,6 +6,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import 'corporate_session.dart';
+import 'device_monitoring.dart';
+import 'windows_admin.dart';
 import 'managed_workspace.dart' show WorkspaceApi;
 import 'windows_software_history.dart';
 
@@ -361,6 +363,52 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
     );
   }
 
+  Future<void> _programs(Map device, {required bool recipes}) async {
+    if (!widget.session.canManageSoftware) return;
+    final id = device['id'] as String;
+    final admin = WindowsAdmin(id, widget.api, deviceId: id, native: true);
+    await showDialog<void>(
+      context: context,
+      builder: (context) => Dialog(
+        child: SizedBox(
+            width: 1100,
+            height: 720,
+            child: ListenableBuilder(
+                listenable: widget.session,
+                builder: (context, _) {
+                  if (!widget.session.canManageSoftware) {
+                    return Center(
+                        child: TextButton(
+                            onPressed: () => Navigator.pop(context),
+                            child: Text(t('Access revoked. Close',
+                                'Доступ отозван. Закрыть'))));
+                  }
+                  return Column(children: [
+                    ListTile(
+                        title: Text(device['hostname'] as String),
+                        trailing: IconButton(
+                            icon: const Icon(Icons.close),
+                            tooltip: t('Close', 'Закрыть'),
+                            onPressed: () => Navigator.pop(context))),
+                    Expanded(
+                        child: DeviceMonitoring(
+                      text: t,
+                      programs: true,
+                      administrationOnly: recipes,
+                      canRemoveSoftware: true,
+                      softwareAdmin: admin,
+                      canManageMaintenance: false,
+                      refreshPrograms: () async => widget
+                          .api('$_base/devices/$id/refresh', method: 'POST'),
+                      load: () => widget.api('/v2/devices/$id/monitoring',
+                          query: {'programs': 'true'}),
+                    )),
+                  ]);
+                })),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final selected =
@@ -472,6 +520,17 @@ class _SoftwareWorkspaceState extends State<SoftwareWorkspace> {
                 CheckboxListTile(
                   dense: true,
                   title: Text(row['hostname'] as String),
+                  secondary: Row(mainAxisSize: MainAxisSize.min, children: [
+                    IconButton(
+                        icon: const Icon(Icons.apps),
+                        tooltip:
+                            t('Installed software', 'Установленные программы'),
+                        onPressed: () => _programs(row, recipes: false)),
+                    IconButton(
+                        icon: const Icon(Icons.rule),
+                        tooltip: t('Uninstall recipes', 'Рецепты удаления'),
+                        onPressed: () => _programs(row, recipes: true)),
+                  ]),
                   value: _targets.containsKey(row['id']),
                   onChanged: _dispatching
                       ? null

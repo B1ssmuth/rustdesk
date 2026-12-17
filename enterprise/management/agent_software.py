@@ -103,7 +103,7 @@ def install_routes(app, Db, Cred, account, audit):
     def authorize(db, cred):
         user = account(db, cred)
         if not (user.get("managed_ad") and user.get("ad_mfa") and
-                "deployment" in user.get("permissions", ()) and "workstations" in user.get("permissions", ())):
+                "deployment" in user.get("permissions", ())):
             raise HTTPException(403, "Software deployment permission required")
         return user
 

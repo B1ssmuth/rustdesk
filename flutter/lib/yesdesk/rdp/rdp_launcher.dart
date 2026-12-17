@@ -13,6 +13,7 @@ typedef StartMstsc = Future<Process> Function(
 class RdpLauncher {
   RdpLauncher({
     String Function()? executable,
+    this.authorize,
     StartMstsc? start,
     Directory? temporaryRoot,
   })  : _executable = executable ?? _systemMstsc,
@@ -20,6 +21,7 @@ class RdpLauncher {
         _temporaryRoot = temporaryRoot;
 
   final String Function() _executable;
+  final Future<bool> Function()? authorize;
   final StartMstsc _start;
   final Directory? _temporaryRoot;
   final Map<String, int> _clients = {};
@@ -59,6 +61,9 @@ class RdpLauncher {
         bytes.addAll([unit & 0xff, unit >> 8]);
       }
       await file.writeAsBytes(bytes, flush: true);
+      if (authorize != null && !await authorize!()) {
+        throw StateError('Server permission denied');
+      }
       final process =
           await _start(executable, [file.path, if (fullScreen) '/f']);
       process.stdout.drain<void>().ignore();

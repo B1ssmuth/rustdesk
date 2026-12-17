@@ -14,14 +14,9 @@ OPERATOR_GROUPS = {
     "workstations": ("YESDESK_AD_WORKSTATION_GROUP", "YESDesk-IT-Admins"),
     "deployment": ("YESDESK_AD_DEPLOYMENT_GROUP", "YESDesk-Deployment-Admins"),
     "servers": ("YESDESK_AD_SERVER_GROUP", "YESDesk-Server-Admins"),
-    "vmware": ("YESDESK_AD_VMWARE_GROUP", "YESDesk-VMware-Admins"),
-    "certificates": ("YESDESK_AD_CERTIFICATE_GROUP", "YESDesk-Certificate-Admins"),
-    "audit": ("YESDESK_AD_AUDITOR_GROUP", "YESDesk-Auditors"),
-    "windows_terminal": ("YESDESK_AD_WINDOWS_TERMINAL_GROUP", ""),
-    "windows_files": ("YESDESK_AD_WINDOWS_FILES_GROUP", ""),
-    "windows_security": ("YESDESK_AD_WINDOWS_SECURITY_GROUP", ""),
 }
-ACTIVE_ROLES = {"workstations", "deployment", "audit"}
+ACTIVE_ROLES = frozenset(OPERATOR_GROUPS)
+IT_PERMISSIONS = {"windows_files", "windows_terminal", "windows_security", "audit"}
 DOMAIN = "mcm.ru"
 DOMAIN_DN = "DC=mcm,DC=ru"
 ENABLED = "(!(userAccountControl:1.2.840.113556.1.4.803:=2))"
@@ -95,7 +90,9 @@ def security_roles(client, base, dn, object_sid):
     for role, (variable, default) in OPERATOR_GROUPS.items():
         name = os.getenv(variable, default).strip().casefold()
         if name:
-            groups.setdefault(name, set()).add(role)
+            if name in groups:
+                raise ValueError("Administrative groups must be distinct")
+            groups[name] = {role}
     if not groups:
         return set()
 
@@ -131,8 +128,8 @@ def security_roles(client, base, dn, object_sid):
     roles = set()
     for raw_sid in raw["tokenGroups"]:
         roles.update(group_roles.get(sid_string(raw_sid), ()))
-    if "workstations" not in roles:
-        roles.difference_update({"windows_terminal", "windows_security", "windows_files"})
+    if "workstations" in roles:
+        roles.update(IT_PERMISSIONS)
     return roles
 
 

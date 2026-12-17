@@ -31,7 +31,8 @@ class DesktopConnections {
   final _changes = ValueNotifier<int>(0);
   final _sshRepository = SshRepository();
   final _rdpStore = RdpProfileStore();
-  final _rdpLauncher = RdpLauncher();
+  final _rdpLauncher =
+      RdpLauncher(authorize: () => corporateSession.authorizeServer('rdp'));
   Set<String> _remoteIds = {};
   bool _disposed = false;
   bool _readingWindows = false;
@@ -69,6 +70,7 @@ class DesktopConnections {
       refreshActivity: _readRemoteTabs,
       unified: unified,
       allowProfessional: allowProfessional,
+      allowRemote: corporateSession.canOpenPeers,
       managementAvailable: managementAvailable,
       discover: unified &&
               option2bool(kOptionEnableLanDiscovery,
@@ -117,6 +119,7 @@ class DesktopConnections {
 
   Widget ssh(String language) => SshWorkspace(
         key: _ssh,
+        authorize: corporateSession.authorizeServer,
         language: language,
         repository: _sshRepository,
         onConnected: (id) => _record(_repository.markSshConnected(id)),

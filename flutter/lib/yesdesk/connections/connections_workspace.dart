@@ -33,6 +33,7 @@ class ConnectionsWorkspace extends StatefulWidget {
     this.refreshActivity,
     this.unified = false,
     this.allowProfessional = true,
+    this.allowRemote = true,
     this.managementAvailable = false,
     this.managementApi,
     this.discover,
@@ -48,6 +49,7 @@ class ConnectionsWorkspace extends StatefulWidget {
   final Future<void> Function()? refreshActivity;
   final bool unified;
   final bool allowProfessional;
+  final bool allowRemote;
   final bool managementAvailable;
   final WorkspaceApi? managementApi;
   final VoidCallback? discover;
@@ -95,6 +97,12 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
     super.didUpdateWidget(oldWidget);
     if (widget.visible && !oldWidget.visible) _activate();
     if (!widget.visible) _poll?.cancel();
+    if (oldWidget.allowRemote != widget.allowRemote ||
+        oldWidget.allowProfessional != widget.allowProfessional) {
+      _type = null;
+      _selected = null;
+      _folder = null;
+    }
     if (oldWidget.managementAvailable != widget.managementAvailable) {
       _managed = widget.managementAvailable;
       _managedFilter = CatalogFilter.all;
@@ -186,7 +194,10 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
 
   Future<void> _edit(
       {ConnectionProfile? profile, bool duplicate = false}) async {
-    if (_catalog == null || _loadFailed || _writing) return;
+    if ((profile == null ? !widget.allowProfessional : !_allowed(profile)) ||
+        _catalog == null ||
+        _loadFailed ||
+        _writing) return;
     final result =
         await showDialog<({ConnectionProfile profile, bool clearSecret})>(
       context: context,
@@ -196,9 +207,10 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
         profile: profile,
         folderId: _folder,
         duplicate: duplicate,
+        allowRemote: widget.allowRemote,
       ),
     );
-    if (result == null || !mounted) return;
+    if (result == null || !mounted || !_allowed(result.profile)) return;
     await _write(() => widget.repository
         .save(result.profile, clearSecret: result.clearSecret));
     if (mounted && _catalog?.profiles.containsKey(result.profile.id) == true) {
@@ -210,14 +222,18 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
     final result = await editFolder(context, l, _catalog!,
         folder?.parentId ?? (folder == null ? _folder : null),
         folder: folder);
-    if (result == null || !mounted) return;
+    if (result == null || !mounted || !widget.allowProfessional) return;
     await _write(() => widget.repository.saveFolder(result));
   }
 
+  bool _allowed(ConnectionProfile profile) =>
+      profile.type == ConnectionType.remoteDesktop
+          ? widget.allowRemote
+          : widget.allowProfessional;
+
   Future<void> _connect(ConnectionProfile profile,
       {bool? rdpFullscreen}) async {
-    if (!widget.allowProfessional &&
-        profile.type != ConnectionType.remoteDesktop) return;
+    if (!_allowed(profile)) return;
     if (!_launching.add(profile.id)) return;
     setState(() {});
     try {
@@ -265,6 +281,7 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
 
   Future<void> _action(ConnectionProfile profile, _Action action) async {
     if (_writing && action != _Action.connect) return;
+    if (!_allowed(profile)) return;
     switch (action) {
       case _Action.connect:
         await _connect(profile);
@@ -289,7 +306,7 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
                   '${profile.name}\nИстория устройства сохранится в разделе удалённого доступа.')
               : profile.name),
         );
-        if (mounted && confirmed) {
+        if (mounted && confirmed && _allowed(profile)) {
           await _write(() => widget.repository.delete(profile.id));
         }
     }
@@ -306,7 +323,13 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
         throw const FormatException('Catalog too large');
       }
       final text = await file.readAsString();
-      if (!mounted) return;
+      if (!mounted || !widget.allowProfessional) return;
+      if (!widget.allowRemote &&
+          parseCatalog(text).profiles.values.any((p) => !_allowed(p))) {
+        _notice(t('Import only server profiles.',
+            'Импортируйте только серверные подключения.'));
+        return;
+      }
       await _write(() async {
         final count = await widget.repository.importProfiles(text);
         _notice(
@@ -320,7 +343,8 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
 
   Future<void> _export() async {
     final catalog = _catalog!;
-    final contents = exportCatalog(catalog);
+    final contents = exportCatalog(ConnectionCatalog(
+        catalog.profiles.values.where(_allowed), catalog.folders.values));
     final omitted = catalog.profiles.values
         .where((profile) =>
             profile.type == ConnectionType.remoteDesktop &&
@@ -333,7 +357,7 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
         type: FileType.custom,
         allowedExtensions: ['json'],
       );
-      if (path == null) return;
+      if (path == null || !mounted || !widget.allowProfessional) return;
       await File(path).writeAsString(contents, flush: true);
       if (omitted > 0) {
         _notice(t(
@@ -537,7 +561,7 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
                   onPressed: enabled ? _export : null,
                   icon: const Icon(Icons.save_alt)),
             ],
-            if (!_managed && widget.discover != null)
+            if (!_managed && widget.allowRemote && widget.discover != null)
               IconButton(
                 onPressed: widget.discover,
                 icon: const Icon(Icons.radar),
@@ -582,10 +606,12 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
                     child: Text(t('All types', 'Все типы')),
                   ),
                   for (final type in ConnectionType.values)
-                    CheckedPopupMenuItem(
-                        value: type,
-                        checked: type == _type,
-                        child: Text(connectionTypeLabel(l, type))),
+                    if (widget.allowRemote ||
+                        type != ConnectionType.remoteDesktop)
+                      CheckedPopupMenuItem(
+                          value: type,
+                          checked: type == _type,
+                          child: Text(connectionTypeLabel(l, type))),
                 ],
               ),
             for (final entry in {
@@ -621,14 +647,19 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
       ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
     final browse =
         _query.trim().isEmpty && _type == null && _filter == CatalogFilter.all;
-    final profiles = catalog.find(
-        query: _query,
-        filter: _filter,
-        sort: _sort,
-        folderId: widget.unified && _query.trim().isNotEmpty ? null : _folder,
-        type: widget.allowProfessional ? _type : ConnectionType.remoteDesktop,
-        aliases: widget.aliases,
-        typeLabel: (type) => connectionTypeLabel(l, type));
+    final profiles = catalog
+        .find(
+            query: _query,
+            filter: _filter,
+            sort: _sort,
+            folderId:
+                widget.unified && _query.trim().isNotEmpty ? null : _folder,
+            type:
+                widget.allowProfessional ? _type : ConnectionType.remoteDesktop,
+            aliases: widget.aliases,
+            typeLabel: (type) => connectionTypeLabel(l, type))
+        .where(_allowed)
+        .toList();
     final visible = browse && widget.allowProfessional
         ? profiles.where((p) => p.folderId == _folder || p.pinned).toList()
         : profiles;
@@ -695,10 +726,7 @@ class ConnectionsWorkspaceState extends State<ConnectionsWorkspace> {
   Widget build(BuildContext context) {
     final catalog = _catalog;
     final profile = catalog?.profiles[_selected];
-    final selected = widget.allowProfessional ||
-            profile?.type == ConnectionType.remoteDesktop
-        ? profile
-        : null;
+    final selected = profile != null && _allowed(profile) ? profile : null;
     final enabled = catalog != null && !_loadFailed && !_writing;
     final managed = ManagedWorkspace(
         key: _managedWorkspaceKey,

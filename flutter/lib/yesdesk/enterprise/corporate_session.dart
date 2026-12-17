@@ -89,10 +89,25 @@ class CorporateSession extends ChangeNotifier {
 
   bool get isAdmin => hasPermission('workstations');
   bool get canReadDirectory => isAdmin;
+  // Personal peer mode remains available outside a corporate session.
+  bool get canOpenPeers => profile == null || canReadDirectory;
   bool get hasAdMfa => profile?['ad_mfa'] == true;
   bool get canReadAudit => hasPermission('audit');
   bool get canManageSoftware => hasPermission('deployment');
-  bool get canUseSoftware => isAdmin && canManageSoftware;
+  bool get canUseSoftware => canManageSoftware;
+  bool get canUseServers => hasPermission('servers');
+
+  Future<bool> authorizeServer(String protocol) async {
+    if (!canUseServers) return false;
+    try {
+      final result =
+          await api('/v2/servers/authorize/$protocol', method: 'POST');
+      return canUseServers && result is Map && result['authorized'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Object get softwarePermissions => canUseSoftware;
 
   String? get _validAccess {
@@ -104,7 +119,10 @@ class CorporateSession extends ChangeNotifier {
       get connectionCredentials {
     final token = _validAccess;
     final operator = _profile?['username'];
-    if (!configured || token == null || operator is! String) {
+    if (!canReadDirectory ||
+        !configured ||
+        token == null ||
+        operator is! String) {
       throw StateError('Corporate sign-in required');
     }
     return (operator: operator, token: token, managementUrl: _base.toString());
@@ -187,7 +205,10 @@ class CorporateSession extends ChangeNotifier {
   bool _isManagedSession(Map<String, dynamic> profile) =>
       profile['ad_mfa'] == true &&
       profile['managed_ad'] == true &&
-      (profile['permissions'] is List || profile['role'] == 'admin');
+      (profile['permissions'] is List
+          ? (profile['permissions'] as List)
+              .any(const {'workstations', 'deployment', 'servers'}.contains)
+          : profile['role'] == 'admin');
 
   void _setProfile(Map<String, dynamic> profile) {
     if (!_isManagedSession(profile)) throw const CorporateApiError(401);

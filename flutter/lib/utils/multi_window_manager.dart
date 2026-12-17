@@ -233,6 +233,12 @@ class RustDeskMultiWindowManager {
     String? connToken,
     String? corporateLaunch,
   }) async {
+    if (isRDP == true
+        ? type != WindowType.PortForward ||
+            !await corporateSession.authorizeServer('rdp')
+        : !corporateSession.canOpenPeers) {
+      return MultiWindowCallResult(-1, null);
+    }
     var params = {
       "type": type.index,
       "id": remoteId,
@@ -344,9 +350,6 @@ class RustDeskMultiWindowManager {
     bool? forceRelay,
     String? connToken,
   }) async {
-    if (isRDP && !corporateSession.isAdmin) {
-      return MultiWindowCallResult(-1, null);
-    }
     return await newSession(
       WindowType.PortForward,
       kWindowEventNewPortForward,
