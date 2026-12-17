@@ -1255,6 +1255,7 @@ class FfiModel with ChangeNotifier {
       _pi.features.sessionFileManager =
           features['session_file_manager'] == true;
       _pi.features.terminal = features['terminal'] == true;
+      _pi.features.terminalBeta = features['terminal_beta'] == true;
       if (!isCache) {
         handleResolutions(peerId, evt["resolutions"]);
       }
@@ -3901,6 +3902,7 @@ class Features {
   bool privacyMode = false;
   bool sessionFileManager = false;
   bool terminal = false;
+  bool terminalBeta = false;
 }
 
 const kInvalidDisplayIndex = -1;

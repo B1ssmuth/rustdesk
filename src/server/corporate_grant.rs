@@ -429,6 +429,8 @@ pub(super) async fn redeem(
         mode: claims.mode,
         #[cfg(windows)]
         terminal_admitted: false,
+        #[cfg(windows)]
+        terminal_beta_admitted: false,
         grant: grant.to_owned(),
         windows_session: claims.windows_session.clone(),
         management_key: trust.management_key,
@@ -437,13 +439,14 @@ pub(super) async fn redeem(
             .build()
             .map_err(|_| EndpointRedemptionUnavailable)?,
     };
-    let (operator_name, _terminal_admitted) = active.operator_identity(transport).await.map_err(|denial| {
+    let (operator_name, _terminal_admitted, _terminal_beta_admitted) = active.operator_identity(transport).await.map_err(|denial| {
         log::warn!("Corporate grant {} failed at identity: {:?}", claims.jti, denial);
         denial
     })?;
     #[cfg(windows)]
     {
         active.terminal_admitted = _terminal_admitted && claims.managed == Some(true);
+        active.terminal_beta_admitted = _terminal_beta_admitted;
     }
     #[cfg(windows)]
     let console = if claims.mode == Mode::Consent {
@@ -521,6 +524,8 @@ pub(super) struct ActiveGrant {
     mode: Mode,
     #[cfg(windows)]
     pub(super) terminal_admitted: bool,
+    #[cfg(windows)]
+    pub(super) terminal_beta_admitted: bool,
     grant: String,
     windows_session: Option<String>,
     management_key: sign::PublicKey,
@@ -580,9 +585,9 @@ impl ActiveGrant {
 
     #[cfg(windows)]
     pub(super) async fn terminal_identity(
-        &self, transport: &Transport,
+        &self, transport: &Transport, beta: bool,
     ) -> Result<TerminalIdentity, CorporateDenial> {
-        let purpose = "terminal-open";
+        let purpose = if beta { "terminal-beta-open" } else { "terminal-open" };
         let response = self.request(transport, purpose)?
             .send()
             .await
@@ -595,7 +600,7 @@ impl ActiveGrant {
         }
     }
 
-    async fn operator_identity(&self, transport: &Transport) -> Result<(String, bool), CorporateDenial> {
+    async fn operator_identity(&self, transport: &Transport) -> Result<(String, bool, bool), CorporateDenial> {
         use CorporateDenial::*;
         #[derive(Deserialize)]
         struct Identity {
@@ -603,6 +608,8 @@ impl ActiveGrant {
             display_name: String,
             #[serde(default)]
             windows_terminal: bool,
+            #[serde(default)]
+            windows_terminal_beta: bool,
         }
 
         let response = self
@@ -626,10 +633,10 @@ impl ActiveGrant {
                     identity.login
                 } else {
                     format!("{} · {}", identity.display_name, identity.login)
-                }, identity.windows_terminal))
+                }, identity.windows_terminal, identity.windows_terminal_beta))
             }
             // The previous Management API has no identity lookup.
-            404 | 405 => Ok((self.operator.clone(), false)),
+            404 | 405 => Ok((self.operator.clone(), false, false)),
             403 | 409 => Err(EndpointRedemptionDenied),
             _ => Err(EndpointRedemptionUnavailable),
         }

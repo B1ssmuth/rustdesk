@@ -12,9 +12,11 @@ class CorporateTerminal extends StatefulWidget {
     super.key,
     required this.ffi,
     required this.translate,
+    this.beta = false,
   });
 
   final FFI ffi;
+  final bool beta;
   final String Function(String) translate;
 
   @override
@@ -28,6 +30,16 @@ class _CorporateTerminalState extends State<CorporateTerminal> {
   bool _authenticating = false;
 
   String t(String key) => widget.translate(key);
+
+  @override
+  void initState() {
+    super.initState();
+    if (!widget.beta) return;
+    final model = TerminalModel(widget.ffi, _nextId++, true);
+    widget.ffi.registerTerminalModel(model.terminalId, model);
+    _tabs.add((shell: t('Terminal (beta)'), model: model));
+    unawaited(model.openCorporateTerminal('beta', ''));
+  }
 
   Future<void> _open(String shell) async {
     if (_authenticating ||
@@ -99,14 +111,17 @@ class _CorporateTerminalState extends State<CorporateTerminal> {
               crossAxisAlignment: WrapCrossAlignment.center,
               spacing: 8,
               children: [
-                Text(t('yesdesk_terminal_windows_title')),
-                for (final shell in ['CMD', 'PowerShell'])
-                  TextButton(
-                    onPressed: _authenticating || _tabs.length >= 8
-                        ? null
-                        : () => _open(shell),
-                    child: Text(shell),
-                  ),
+                Text(t(widget.beta
+                    ? 'Terminal (beta)'
+                    : 'yesdesk_terminal_windows_title')),
+                if (!widget.beta)
+                  for (final shell in ['CMD', 'PowerShell'])
+                    TextButton(
+                      onPressed: _authenticating || _tabs.length >= 8
+                          ? null
+                          : () => _open(shell),
+                      child: Text(shell),
+                    ),
                 IconButton(
                   onPressed: () => Navigator.pop(context),
                   tooltip: t('Close'),

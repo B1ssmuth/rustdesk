@@ -1170,8 +1170,12 @@ class ManagedAccessTests(unittest.TestCase):
         ), patch.object(managed_ad, "operator_roles", return_value={"workstations", "audit"}) as member, patch.object(
             managed_ad, "computer_scope", return_value=(ad_id, True),
         ) as computer, patch("managed_enrollment.authenticate") as kerberos:
-            cli = TestClient(create_app(None, None, None, {}, enrolled_agents=True,
-                                        corporate_signer=signer, unattended=True, machine_acceptor=Mock()))
+            with patch.dict(os.environ, {"YESDESK_CORPORATE_TERMINAL_BETA_ENABLED": "0"}):
+                without_beta = TestClient(create_app(None, None, None, {}, enrolled_agents=True,
+                    corporate_signer=signer, unattended=True, machine_acceptor=Mock()))
+            with patch.dict(os.environ, {"YESDESK_CORPORATE_TERMINAL_BETA_ENABLED": "1"}):
+                cli = TestClient(create_app(None, None, None, {}, enrolled_agents=True,
+                    corporate_signer=signer, unattended=True, machine_acceptor=Mock()))
             with patch.dict(os.environ, {"YESDESK_AD_ONLY": "1"}):
                 for route in ("/v2/auth/login", "/v2/auth/session", "/v2/accounts"):
                     denied = cli.post(route, json={"username": "fixture", "password": "pw"})
@@ -1314,8 +1318,8 @@ class ManagedAccessTests(unittest.TestCase):
             self.verify_native_jobs(cli, device_id, auth, agent, member)
 
             def proof(purpose, nonce, grant=None, *, timestamp=None, signing_key=endpoint,
-                      windows_session=None):
-                body = dict(operator=operator["profile"]["username"], mode="unattended",
+                      windows_session=None, mode="unattended"):
+                body = dict(operator=operator["profile"]["username"], mode=mode,
                             connection_id=nonce, handshake=nonce.hex + uuid4().hex,
                             timestamp=int(time.time()) if timestamp is None else timestamp, signature="0" * 128)
                 if grant is not None:
@@ -1400,18 +1404,62 @@ class ManagedAccessTests(unittest.TestCase):
                 return cli.post(grants + "/" + purpose, json=proof(purpose, nonce, token, **kwargs))
 
             self.assertEqual(terminal("terminal-open").status_code, 403)
+            self.assertEqual(terminal("terminal-beta-open").status_code, 403)
             member.return_value.add("windows_terminal")
             try:
                 self.assertEqual(terminal("terminal-open").json(), {"sid": OPERATOR_SID, "login": "fixture@mcm.ru"})
                 self.assertEqual(terminal("terminal-status").status_code, 204)
                 self.assertEqual(terminal("terminal-started").status_code, 204)
                 self.assertEqual(terminal("terminal-closed").status_code, 204)
+                beta_open = grants + "/terminal-beta-open"
+                self.assertEqual(without_beta.post(beta_open, json=proof(
+                    "terminal-beta-open", nonce, token)).status_code, 403)
+                identity_nonce, identity_token, _ = issue_grant()
+                identity_request = proof("identity", identity_nonce, identity_token)
+                disabled_identity = without_beta.post(grants + "/identity", json=identity_request)
+                self.assertEqual(disabled_identity.status_code, 200, disabled_identity.text)
+                self.assertNotIn("windows_terminal_beta", disabled_identity.json())
+                enabled_identity = cli.post(grants + "/identity", json=identity_request)
+                self.assertEqual(enabled_identity.status_code, 200, enabled_identity.text)
+                self.assertTrue(enabled_identity.json()["windows_terminal_beta"])
+                self.assertEqual(cli.post(beta_open, json=proof("terminal-open", nonce, token)).status_code, 403)
+                self.assertEqual(terminal("terminal-beta-open").json(), {"sid": OPERATOR_SID, "login": "fixture@mcm.ru"})
+                self.assertEqual(terminal("terminal-beta-status").status_code, 204)
+                self.assertEqual(terminal("terminal-beta-started").status_code, 204)
+                self.assertEqual(terminal("terminal-beta-failed").status_code, 204)
+                self.assertEqual(terminal("terminal-beta-open", switched_nonce, switched_token).status_code, 403)
+
+                # A consent-mode grant needs the operator's assigned device and
+                # endpoint redemption after local consent. An issued grant is insufficient.
+                with psycopg.connect(database_url()) as db:
+                    db.execute("INSERT INTO local_device_grants VALUES (%s,%s)",
+                               (operator["profile"]["username"], device_id))
+                consent_nonce = uuid4()
+                requested = proof("issue", consent_nonce, mode="consent")
+                issued = cli.post(grants, headers=auth, json=requested)
+                self.assertEqual(issued.status_code, 201, issued.text)
+                consent_token = issued.json()["grant"], requested["handshake"]
+                self.assertEqual(terminal("terminal-beta-open", consent_nonce, consent_token, mode="consent").status_code, 403)
+                self.assertEqual(terminal("redeem", consent_nonce, consent_token, mode="consent").status_code, 204)
+                self.assertEqual(terminal("terminal-open", consent_nonce, consent_token, mode="consent").status_code, 403)
+                self.assertEqual(terminal("terminal-beta-open", consent_nonce, consent_token, mode="consent").status_code, 200)
+                with psycopg.connect(database_url()) as db:
+                    db.execute("DELETE FROM local_device_grants WHERE username=%s AND device_id=%s",
+                               (operator["profile"]["username"], device_id))
                 self.assertEqual(terminal("terminal-open", switched_nonce, switched_token).status_code, 403)
                 self.assertEqual(terminal("terminal-open", switched_nonce, switched_token,
                                           windows_session=session).status_code, 200)
             finally:
                 member.return_value.discard("windows_terminal")
             self.assertEqual(terminal("terminal-status").status_code, 403)
+            self.assertEqual(terminal("terminal-beta-open").status_code, 403)
+            self.assertEqual(terminal("terminal-beta-status").status_code, 403)
+            self.assertEqual(terminal("terminal-beta-closed").status_code, 204)
+            audit = cli.get(path + "/audit", headers=auth, params={"category": "terminal"})
+            self.assertEqual(audit.status_code, 200, audit.text)
+            self.assertIn(("session_grant_terminal-beta-failed", "failed"),
+                          {(row["action"], row["outcome"]) for row in audit.json()})
+            self.assertIn("session_grant_terminal-beta-started", {row["action"] for row in audit.json()})
             self.assertEqual(terminal("status").status_code, 204)
             self.assertEqual(terminal("status").headers["X-Yesdesk-Session-Files"], "0")
             self.assertEqual(terminal("file-upload-started-4").status_code, 403)

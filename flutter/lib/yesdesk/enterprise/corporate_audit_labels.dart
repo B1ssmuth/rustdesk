@@ -50,6 +50,10 @@ const _actions = {
   ),
   'session_grant_terminal-started': ('Terminal launch', 'Запуск терминала'),
   'session_grant_terminal-closed': ('Terminal closed', 'Завершение терминала'),
+  'session_grant_terminal-beta-open': ('Terminal (Beta) authorization', 'Допуск к терминалу (Beta)'),
+  'session_grant_terminal-beta-started': ('Terminal (Beta) launch', 'Запуск терминала (Beta)'),
+  'session_grant_terminal-beta-failed': ('Terminal (Beta) launch failed', 'Ошибка запуска терминала (Beta)'),
+  'session_grant_terminal-beta-closed': ('Terminal (Beta) closed', 'Завершение терминала (Beta)'),
   'session_grant_connection-started': (
     'Desktop connection',
     'Удалённое подключение'

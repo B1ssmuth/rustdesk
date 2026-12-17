@@ -28,6 +28,16 @@ class RemoteSessionPermissions {
 
   bool get canSendKeys => active && keyboard && !viewOnly;
   bool get canUseClipboard => canSendKeys && clipboard;
+  // The upstream terminal opens a new connection. A grant for this
+  // corporate desktop channel cannot authorize that separate connection.
+  bool canOpenLegacyTerminal(
+          {required bool corporate, required bool supported}) =>
+      active && !viewOnly && !corporate && supported;
+
+  bool canOpenCorporateTerminalBeta(
+          {required bool corporate, required bool admitted}) =>
+      active && corporate && admitted;
+
   bool get canTransferFiles =>
       active && files && (!viewOnly || independentFiles);
 }

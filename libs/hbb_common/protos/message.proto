@@ -105,6 +105,8 @@ message Features {
   bool privacy_mode = 1;
   bool terminal = 2;
   bool session_file_manager = 3;
+  reserved 4, 5; // Retired protocol fields from earlier terminal candidates.
+  bool terminal_beta = 6;
 }
 
 message CodecAbility {

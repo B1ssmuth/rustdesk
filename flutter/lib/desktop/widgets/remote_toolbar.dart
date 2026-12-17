@@ -635,6 +635,45 @@ class _YesDeskRemoteToolbarState extends State<YesDeskRemoteToolbar> {
             }
           },
         ),
+      if (!isWeb &&
+          allowed.canOpenLegacyTerminal(
+            corporate: model.corporateConnection,
+            supported: peer.features.terminal,
+          ))
+        SessionBarAction(
+          label: translate('Terminal (beta)'),
+          icon: Icons.terminal,
+          onPressed: () {
+            if (permissions.canOpenLegacyTerminal(
+              corporate: model.corporateConnection,
+              supported: model.pi.features.terminal,
+            )) {
+              connectWithSessionToken(context, id, ffi, isTerminal: true);
+            }
+          },
+        ),
+      if (!isWeb &&
+          allowed.canOpenCorporateTerminalBeta(
+            corporate: model.corporateConnection,
+            admitted: peer.features.terminalBeta,
+          ))
+        SessionBarAction(
+          label: translate('Terminal (beta)'),
+          icon: Icons.terminal,
+          onPressed: () {
+            if (!permissions.canOpenCorporateTerminalBeta(
+              corporate: model.corporateConnection,
+              admitted: model.pi.features.terminalBeta,
+            )) {
+              return;
+            }
+            showDialog<void>(
+              context: context,
+              builder: (_) =>
+                  CorporateTerminal(ffi: ffi, translate: translate, beta: true),
+            );
+          },
+        ),
       if (!isWeb && model.corporateConnection && peer.features.terminal)
         SessionBarAction(
           label: translate('yesdesk_terminal_windows_title'),

@@ -163,9 +163,11 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
     Db = Annotated[psycopg.Connection, Depends(get_db)]
     Cred = Annotated[HTTPAuthorizationCredentials | None, Depends(HTTPBearer(auto_error=False))]
     verifier = signer.public_key()
+    beta_enabled = os.environ.get("YESDESK_CORPORATE_TERMINAL_BETA_ENABLED") == "1"
 
     def deny(db, operator, action, target, reason, status=403):
-        write_audit(db, operator, action, target, reason)
+        outcome = f"denied:{reason}" if action.startswith("session_grant_terminal-beta-") else reason
+        write_audit(db, operator, action, target, outcome)
         db.commit()
         raise HTTPException(status, "Corporate session denied")
 
@@ -241,11 +243,13 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         action = f"session_grant_{purpose}"
         # JWT exp is the redemption deadline. Status requires a consumed grant,
         # a fresh endpoint proof, and a still-authorized session below.
+        beta = purpose in ("terminal-beta-open", "terminal-beta-status", "terminal-beta-started",
+                           "terminal-beta-closed", "terminal-beta-failed")
         terminal = purpose in ("terminal-open", "terminal-status", "terminal-started", "terminal-closed")
         file_event = purpose.startswith("file-")
         connection_event = purpose in ("connection-started", "connection-closed")
-        closing = purpose == "connection-closed"
-        active = purpose == "status" or terminal or file_event or connection_event
+        closing = purpose in ("connection-closed", "terminal-beta-closed", "terminal-beta-failed")
+        active = purpose == "status" or terminal or beta or file_event or connection_event
         if proof.mode == "unattended" and not unattended:
             deny(db, "unverified", action, device_id, "unattended_disabled")
         context = claims_context(device_id, proof)
@@ -268,13 +272,15 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
             deny(db, claims["sub"], action, grant_id, "context_mismatch")
         if (terminal or file_event) and (proof.mode != "unattended" or claims.get("managed") is not True):
             deny(db, claims["sub"], action, grant_id, "mode_denied")
+        if beta and not closing and (not beta_enabled or (proof.mode == "unattended" and claims.get("managed") is not True)):
+            deny(db, claims["sub"], action, grant_id, "terminal_beta_disabled_or_mode_denied")
         if pilot_device is not None and device_id != pilot_device:
             deny(db, claims["sub"], action, grant_id, "outside_pilot")
         # Verify the bound endpoint before triggering a directory lookup.
         digest = token_hash(proof.grant)
         verified_ad = False
         permissions = ()
-        if (terminal or file_event) and managed_ad.rollout() == "off":
+        if (terminal or (beta and not closing) or file_event) and managed_ad.rollout() == "off":
             deny(db, claims["sub"], action, grant_id, "managed_grant_required")
         managed_unattended = proof.mode == "unattended" and managed_ad.rollout() != "off"
         anchor = db.execute(
@@ -284,7 +290,7 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
                JOIN local_ad_mfa_sessions m ON m.token_hash=g.session_hash AND m.sid=i.sid
                WHERE g.id=%s AND g.token_hash=%s AND g.revoked_at IS NULL AND i.login IS NOT NULL""", (grant_id, digest),
         ).fetchone()
-        if not closing and (anchor or managed_ad.ad_only() or managed_unattended):
+        if not closing and (beta or anchor or managed_ad.ad_only() or managed_unattended):
             if managed_unattended and claims.get("managed") is not True:
                 deny(db, claims["sub"], action, grant_id, "managed_grant_required")
             enrolled = endpoint_key(db, device_id, lock=False)
@@ -304,7 +310,7 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
             verified_ad = "workstations" in permissions
             if not verified_ad:
                 deny(db, claims["sub"], action, grant_id, "entitlement_revoked")
-            if terminal and "windows_terminal" not in permissions:
+            if (terminal or beta) and "windows_terminal" not in permissions:
                 deny(db, claims["sub"], action, grant_id, "terminal_entitlement_revoked")
             if file_event and "windows_files" not in permissions:
                 deny(db, claims["sub"], "session_grant_file-denied", grant_id, "denied:file_entitlement_revoked")
@@ -340,6 +346,8 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
 
         if identity and claims.get("managed") is True and "windows_terminal" in permissions:
             identity["windows_terminal"] = True
+        if identity and beta_enabled and managed_ad.rollout() != "off" and "windows_terminal" in permissions:
+            identity["windows_terminal_beta"] = True
         return identity
 
     @app.post("/v2/devices/{device_id}/session-grants/redeem", status_code=204, response_class=Response)
@@ -367,17 +375,34 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         files = claims.get("managed") is True and "windows_files" in permissions
         return Response(status_code=204, headers={"X-Yesdesk-Session-Files": "1" if files else "0"})
 
-    @app.post("/v2/devices/{device_id}/session-grants/terminal-open")
-    def terminal_open(device_id: UUID, proof: Redemption, db: Db):
-        claims, grant_id, _ = validate(device_id, proof, db, "terminal-open")
+    def authorize_terminal(device_id, proof, db, purpose):
+        claims, grant_id, _ = validate(device_id, proof, db, purpose)
         operator = db.execute(
             "SELECT sid,login FROM local_ad_identities WHERE username=%s", (claims["sub"],)
         ).fetchone()
         if not operator or not operator["login"]:
-            deny(db, claims["sub"], "session_grant_terminal-open", grant_id, "entitlement_revoked")
-        write_audit(db, claims["sub"], "session_grant_terminal-open", grant_id, "authorized")
+            deny(db, claims["sub"], f"session_grant_{purpose}", grant_id, "entitlement_revoked")
+        write_audit(db, claims["sub"], f"session_grant_{purpose}", grant_id, "authorized")
         db.commit()
         return {"sid": operator["sid"], "login": f"{operator['login']}@{managed_ad.DOMAIN}"}
+
+    @app.post("/v2/devices/{device_id}/session-grants/terminal-open")
+    def terminal_open(device_id: UUID, proof: Redemption, db: Db):
+        return authorize_terminal(device_id, proof, db, "terminal-open")
+
+    @app.post("/v2/devices/{device_id}/session-grants/terminal-beta-open")
+    def terminal_beta_open(device_id: UUID, proof: Redemption, db: Db):
+        return authorize_terminal(device_id, proof, db, "terminal-beta-open")
+
+    @app.post("/v2/devices/{device_id}/session-grants/terminal-beta-{stage}", status_code=204, response_class=Response)
+    def terminal_beta_event(device_id: UUID, stage: Literal["status", "started", "closed", "failed"],
+                            proof: Redemption, db: Db):
+        purpose = f"terminal-beta-{stage}"
+        claims, grant_id, _ = validate(device_id, proof, db, purpose)
+        if stage != "status":
+            write_audit(db, claims["sub"], f"session_grant_{purpose}", grant_id, stage)
+            db.commit()
+        return Response(status_code=204)
 
     @app.post("/v2/devices/{device_id}/session-grants/terminal-status", status_code=204, response_class=Response)
     def terminal_status(device_id: UUID, proof: Redemption, db: Db):

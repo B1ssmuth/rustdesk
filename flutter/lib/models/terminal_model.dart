@@ -564,7 +564,9 @@ class TerminalModel with ChangeNotifier {
         'yesdesk_terminal_denied' ||
         'yesdesk_terminal_directory' ||
         'yesdesk_terminal_windows' ||
-        'yesdesk_terminal_revoked' =>
+        'yesdesk_terminal_revoked' ||
+        'yesdesk_terminal_beta_session' ||
+        'yesdesk_terminal_beta_busy' =>
           message,
         _ => 'yesdesk_terminal_start_failed',
       });

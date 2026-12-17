@@ -49,7 +49,55 @@ void main() {
     }
   });
 
-  test('saved language takes precedence and unsupported values use RU or EN', () {
+  test('legacy terminal requires an active non-corporate control session', () {
+    for (final active in [false, true]) {
+      for (final viewOnly in [false, true]) {
+        for (final corporate in [false, true]) {
+          for (final supported in [false, true]) {
+            final permissions = RemoteSessionPermissions(
+              active: active,
+              viewOnly: viewOnly,
+              keyboard: true,
+              clipboard: false,
+              files: false,
+            );
+            expect(
+              permissions.canOpenLegacyTerminal(
+                  corporate: corporate, supported: supported),
+              active && !viewOnly && !corporate && supported,
+            );
+          }
+        }
+      }
+    }
+  });
+
+  test('corporate Terminal Beta requires its own live peer admission', () {
+    for (final active in [false, true]) {
+      for (final viewOnly in [false, true]) {
+        for (final corporate in [false, true]) {
+          for (final admitted in [false, true]) {
+            final permissions = RemoteSessionPermissions(
+              active: active,
+              viewOnly: viewOnly,
+              keyboard: false,
+              clipboard: false,
+              files: false,
+            );
+            expect(
+              permissions.canOpenCorporateTerminalBeta(
+                  corporate: corporate, admitted: admitted),
+              active && corporate && admitted,
+            );
+            expect(permissions.canSendKeys, false);
+          }
+        }
+      }
+    }
+  });
+
+  test('saved language takes precedence and unsupported values use RU or EN',
+      () {
     expect(yesDeskLanguage('en', 'ru_RU'), 'en');
     expect(yesDeskLanguage('ru', 'en_US'), 'ru');
     expect(yesDeskLanguage('de', 'ru_RU'), 'ru');

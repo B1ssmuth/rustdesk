@@ -236,6 +236,10 @@ pub struct Connection {
     corporate_audit_grant: Option<Arc<corporate_grant::ActiveGrant>>,
     #[cfg(windows)]
     corporate_terminals: HashSet<i32>,
+    #[cfg(windows)]
+    corporate_beta_terminal: bool,
+    #[cfg(windows)]
+    corporate_console_consent: Option<crate::platform::CorporateConsoleConsent>,
     corporate_tools: bool,
     corporate_files_authorized: bool,
     #[cfg(windows)]
@@ -444,6 +448,10 @@ impl Connection {
             #[cfg(windows)]
             corporate_terminals: HashSet::new(),
             #[cfg(windows)]
+            corporate_beta_terminal: false,
+            #[cfg(windows)]
+            corporate_console_consent: None,
+            #[cfg(windows)]
             corporate_desktop_switch: None,
             #[cfg(windows)]
             corporate_input: Arc::default(),
@@ -621,7 +629,7 @@ impl Connection {
         }
 
         let mut corporate_status: Option<tokio::task::JoinHandle<Result<bool, CorporateDenial>>> = None;
-        let mut terminal_status: Option<tokio::task::JoinHandle<Result<(), CorporateDenial>>> = None;
+        let mut terminal_status: Option<tokio::task::JoinHandle<(bool, Result<(), CorporateDenial>)>> = None;
         loop {
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
@@ -957,6 +965,12 @@ impl Connection {
                     }
                     #[cfg(windows)]
                     if let Some(message::Union::TerminalResponse(response)) = &msg.union {
+                        if conn.corporate_beta_terminal
+                            && matches!(&response.union, Some(terminal_response::Union::Data(data))
+                                if !conn.corporate_terminals.contains(&data.terminal_id))
+                        {
+                            continue;
+                        }
                         if let Some(terminal_response::Union::Closed(closed)) = &response.union {
                             if conn.corporate_terminals.remove(&closed.terminal_id) {
                                 conn.audit_corporate_terminal_close();
@@ -1061,9 +1075,15 @@ impl Connection {
                 } => {
                     terminal_status = None;
                     #[cfg(windows)]
-                    if !matches!(_terminal_check, Ok(Ok(()))) {
-                        conn.close_corporate_terminal();
-                        conn.send_corporate_terminal_error(0, "yesdesk_terminal_revoked").await;
+                    {
+                        let revoked = match _terminal_check {
+                            Ok((beta, result)) => beta == conn.corporate_beta_terminal && result.is_err(),
+                            Err(_) => true,
+                        };
+                        if revoked && !conn.corporate_terminals.is_empty() {
+                            conn.close_corporate_terminal();
+                            conn.send_corporate_terminal_error(0, "yesdesk_terminal_revoked").await;
+                        }
                     }
                 },
                 _ = second_timer.tick() => {
@@ -1080,19 +1100,21 @@ impl Connection {
                     }
                     #[cfg(windows)]
                     if terminal_status.is_none() && !conn.corporate_terminals.is_empty()
-                        && conn.corporate_terminal_supported()
+                        && conn.active_corporate_terminal_allowed()
                     {
                         if let (Some(grant), Some(transport)) =
-                            (conn.corporate_active.clone(), conn.corporate_channel_binding.clone())
+                            (conn.active_corporate_terminal_grant(), conn.corporate_channel_binding.clone())
                         {
+                            let beta = conn.corporate_beta_terminal;
+                            let purpose = if beta { "terminal-beta-status" } else { "terminal-status" };
                             terminal_status = Some(tokio::spawn(async move {
-                                timeout(2_000, grant.check(&transport, "terminal-status"))
-                                    .await
-                                    .unwrap_or(Err(CorporateDenial::EndpointRedemptionUnavailable))
+                                let result = timeout(2_000, grant.check(&transport, purpose)).await
+                                    .unwrap_or(Err(CorporateDenial::EndpointRedemptionUnavailable));
+                                (beta, result)
                             }));
                         }
                     } else if conn.corporate_grant_id.is_some() && conn.terminal_generic_service.is_some()
-                        && !conn.corporate_terminal_supported()
+                        && !conn.active_corporate_terminal_allowed()
                     {
                         conn.close_corporate_terminal();
                         conn.send_corporate_terminal_error(0, "yesdesk_terminal_revoked").await;
@@ -1857,13 +1879,15 @@ impl Connection {
         pi.features = Some(Features {
             privacy_mode: self.corporate_grant_id.is_none() && privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            terminal: terminal && (self.corporate_grant_id.is_none() || {
+            terminal: terminal && {
                 #[cfg(windows)]
-                { self.corporate_terminal_supported() }
+                { self.corporate_grant_id.is_none() || self.corporate_terminal_supported() }
                 #[cfg(not(windows))]
-                { false }
-            }),
+                { self.corporate_grant_id.is_none() }
+            },
             session_file_manager: self.supports_session_file_manager(),
+            #[cfg(windows)]
+            terminal_beta: self.corporate_beta_terminal_allowed(),
             ..Default::default()
         })
         .into();
@@ -2637,14 +2661,6 @@ impl Connection {
                         sleep(1.).await;
                         return false;
                     }
-                    #[cfg(target_os = "windows")]
-                    if !lr.os_login.username.is_empty() && !crate::platform::is_installed() {
-                        self.send_login_error("Supported only in the installed version.")
-                            .await;
-                        sleep(1.).await;
-                        return false;
-                    }
-
                     self.terminal = true;
                     if let Some(o) = self.options_in_login.as_ref() {
                         self.terminal_persistent =
@@ -3850,6 +3866,10 @@ impl Connection {
                 return false;
             }
         }
+        #[cfg(windows)]
+        {
+            self.corporate_console_consent = admission.console;
+        }
         self.lr.my_id = format!("corporate:{}", admission.grant_id);
         self.corporate_grant_id = Some(admission.grant_id);
         let grant = Arc::new(admission.audit_grant);
@@ -3947,17 +3967,10 @@ impl Connection {
         None
     }
 
-    // Try to fill user token for terminal connection.
-    // If username is empty, use the user token of the current session.
-    // If username is not empty, try to logon and check if the user is an administrator.
-    //    If the user is an administrator, use the user token of current process (SYSTEM).
-    //    If the user is not an administrator, return an error message.
-    // Note: Only local and domain users are supported, Microsoft account (online account) not supported for now.
     #[cfg(target_os = "windows")]
-    fn fill_terminal_user_token(&mut self, username: &str, password: &str) -> Option<&'static str> {
-        // No need to check if the password is empty.
+    fn fill_terminal_user_token(&mut self, username: &str, _password: &str) -> Option<&'static str> {
         if !username.is_empty() {
-            return self.handle_administrator_check(username, password);
+            return Some("yesdesk_terminal_beta_elevation_unsupported");
         }
 
         if crate::platform::is_prelogin() {
@@ -3968,43 +3981,12 @@ impl Connection {
         if crate::platform::is_installed() {
             return self.handle_installed_user();
         }
+        if crate::platform::is_root() {
+            return Some("yesdesk_terminal_beta_elevation_unsupported");
+        }
 
         self.terminal_user_token = Some(TerminalUserToken::SelfUser);
         None
-    }
-
-    #[cfg(target_os = "windows")]
-    fn handle_administrator_check(
-        &mut self,
-        username: &str,
-        password: &str,
-    ) -> Option<&'static str> {
-        let check_admin_res =
-            crate::platform::get_logon_user_token(username, password).map(|token| {
-                let is_token_admin = crate::platform::is_user_token_admin(token);
-                unsafe {
-                    hbb_common::allow_err!(CloseHandle(HANDLE(token as _)));
-                };
-                is_token_admin
-            });
-        match check_admin_res {
-            Ok(Ok(b)) => {
-                if b {
-                    self.terminal_user_token = Some(TerminalUserToken::SelfUser);
-                    None
-                } else {
-                    Some("The user is not an administrator.")
-                }
-            }
-            Ok(Err(e)) => {
-                log::error!("Failed to check if the user is an administrator: {}", e);
-                Some("Failed to check if the user is an administrator.")
-            }
-            Err(e) => {
-                log::error!("Failed to get logon user token: {}", e);
-                Some("Incorrect username or password.")
-            }
-        }
     }
 
     #[cfg(target_os = "windows")]
@@ -5405,6 +5387,150 @@ impl Connection {
     }
 
     #[cfg(windows)]
+    fn corporate_beta_session(&self) -> Option<u32> {
+        if let Some(session) = self.corporate_windows_session.get() {
+            return (self.corporate_capture_state() == Some(true)).then_some(session.id);
+        }
+        if self.corporate_console_consent.as_ref().is_some_and(|consent| consent.still_current()) {
+            return crate::platform::get_current_process_session_id();
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    fn corporate_beta_terminal_allowed(&self) -> bool {
+        use hbb_common::rendezvous_proto::control_permissions::Permission;
+        let denied = self.control_permissions.as_ref().and_then(|policy| {
+            crate::get_control_permission(policy.permissions, Permission::terminal)
+        }) == Some(false);
+        !denied && self.authorized && self.is_remote() && self.stream.is_secured()
+            && Config::get_option(keys::OPTION_ENABLE_TERMINAL) != "N"
+            && crate::platform::is_installed()
+            && portable_pty::win::check_support().is_ok()
+            && self.corporate_audit_grant.as_ref().is_some_and(|grant| grant.terminal_beta_admitted)
+    }
+
+    #[cfg(windows)]
+    fn active_corporate_terminal_allowed(&self) -> bool {
+        if self.corporate_beta_terminal {
+            self.corporate_beta_terminal_allowed() && self.corporate_beta_session().is_some()
+        } else {
+            self.corporate_terminal_supported()
+        }
+    }
+
+    #[cfg(windows)]
+    fn active_corporate_terminal_grant(&self) -> Option<Arc<corporate_grant::ActiveGrant>> {
+        if self.corporate_beta_terminal {
+            self.corporate_audit_grant.clone()
+        } else {
+            self.corporate_active.clone()
+        }
+    }
+
+    #[cfg(windows)]
+    async fn open_corporate_beta(&mut self, open: &OpenTerminal) {
+        use windows::Win32::Security::{GetTokenInformation, TokenSessionId};
+
+        let id = open.terminal_id;
+        if id <= 0 || !(1..=300).contains(&open.rows) || !(1..=500).contains(&open.cols)
+            || !self.corporate_beta_terminal_allowed()
+        {
+            self.send_corporate_terminal_error(id, "yesdesk_terminal_denied").await;
+            return;
+        }
+        if self.terminal_generic_service.is_some() {
+            self.send_corporate_terminal_error(id, "yesdesk_terminal_beta_busy").await;
+            return;
+        }
+        let (Some(grant), Some(transport)) =
+            (self.corporate_audit_grant.clone(), self.corporate_channel_binding.clone())
+        else {
+            self.send_corporate_terminal_error(id, "yesdesk_terminal_denied").await;
+            return;
+        };
+        let identity = match timeout(2_000, grant.terminal_identity(&transport, true)).await {
+            Ok(Ok(identity)) => identity,
+            Ok(Err(CorporateDenial::EndpointRedemptionDenied)) => {
+                self.send_corporate_terminal_error(id, "yesdesk_terminal_denied").await;
+                return;
+            }
+            _ => {
+                self.send_corporate_terminal_error(id, "yesdesk_terminal_directory").await;
+                return;
+            }
+        };
+        let result = async {
+            // Use the ordinary installed RustDesk path. The corporate admission
+            // may delegate access to the operator's own logon only.
+            let expected_session = self.corporate_beta_session().ok_or("yesdesk_terminal_beta_session")?;
+            self.fill_terminal_user_token("", "").map_or(Ok(()), Err)
+                .map_err(|_| "yesdesk_terminal_beta_session")?;
+            let Some(TerminalUserToken::CurrentLogonUser(user_token)) = self.terminal_user_token.clone() else {
+                return Err("yesdesk_terminal_beta_session");
+            };
+            let mut session = 0u32;
+            let mut returned = 0u32;
+            if unsafe {
+                GetTokenInformation(HANDLE(user_token.as_raw() as _), TokenSessionId,
+                    Some((&mut session as *mut u32).cast()), std::mem::size_of::<u32>() as u32, &mut returned)
+            }.is_err() || session != expected_session
+                || !crate::platform::terminal_token_matches_ad_sid(user_token, &identity.sid)
+            {
+                return Err("yesdesk_terminal_beta_session");
+            }
+            if self.corporate_beta_session() != Some(expected_session) {
+                return Err("yesdesk_terminal_beta_session");
+            }
+            self.corporate_beta_terminal = true;
+            self.terminal_persistent = false;
+            self.terminal_service_id = format!("corporate-{}", terminal_service::generate_service_id());
+            self.init_terminal_service().await;
+            let mut action = TerminalAction::new();
+            // The empty shell selector is the original RustDesk default-shell path.
+            action.set_open(OpenTerminal {
+                terminal_id: id, rows: open.rows, cols: open.cols, ..Default::default()
+            });
+            let mut proxy = terminal_service::TerminalServiceProxy::new(
+                self.terminal_service_id.clone(), Some(false), Some(user_token),
+            );
+            let mut response = match proxy.handle_action(&action) {
+                Ok(Some(response)) => response,
+                _ => return Err("yesdesk_terminal_start_failed"),
+            };
+            let Some(terminal_response::Union::Opened(opened)) = response.union.as_mut() else {
+                return Err("yesdesk_terminal_start_failed");
+            };
+            if !opened.success {
+                return Err("yesdesk_terminal_start_failed");
+            }
+            if self.corporate_beta_session() != Some(expected_session)
+                || !matches!(timeout(2_000, grant.check(&transport, "terminal-beta-started")).await, Ok(Ok(())))
+            {
+                return Err("yesdesk_terminal_revoked");
+            }
+            opened.service_id.clear();
+            opened.persistent_sessions.clear();
+            Ok(response)
+        }.await;
+        match result {
+            Ok(response) => {
+                self.corporate_terminals.insert(id);
+                let mut msg = Message::new();
+                msg.set_terminal_response(response);
+                self.send(msg).await;
+            }
+            Err(reason) => {
+                self.close_corporate_terminal();
+                tokio::spawn(async move {
+                    let _ = timeout(2_000, grant.check(&transport, "terminal-beta-failed")).await;
+                });
+                self.send_corporate_terminal_error(id, reason).await;
+            }
+        }
+    }
+
+    #[cfg(windows)]
     fn corporate_terminal_supported(&self) -> bool {
         use hbb_common::rendezvous_proto::control_permissions::Permission;
         let denied = self.control_permissions.as_ref().and_then(|policy| {
@@ -5431,10 +5557,11 @@ impl Connection {
     fn audit_corporate_terminal_close(&self) {
         log::info!("Corporate terminal stage=closed connection={}", self.inner.id());
         if let (Some(grant), Some(transport)) =
-            (self.corporate_active.clone(), self.corporate_channel_binding.clone())
+            (self.active_corporate_terminal_grant(), self.corporate_channel_binding.clone())
         {
+            let purpose = if self.corporate_beta_terminal { "terminal-beta-closed" } else { "terminal-closed" };
             tokio::spawn(async move {
-                let _ = timeout(2_000, grant.check(&transport, "terminal-closed")).await;
+                let _ = timeout(2_000, grant.check(&transport, purpose)).await;
             });
         }
     }
@@ -5452,6 +5579,7 @@ impl Connection {
             self.corporate_terminals.clear();
             self.audit_corporate_terminal_close();
         }
+        self.corporate_beta_terminal = false;
     }
 
     #[cfg(windows)]
@@ -5460,6 +5588,18 @@ impl Connection {
         match &mut action.union {
             Some(Union::Open(open)) => {
                 let id = open.terminal_id;
+                if open.windows_shell == "beta" {
+                    for byte in unsafe { open.windows_password.as_mut_vec() } {
+                        unsafe { std::ptr::write_volatile(byte, 0) };
+                    }
+                    open.windows_password.clear();
+                    self.open_corporate_beta(open).await;
+                    return;
+                }
+                if self.corporate_beta_terminal {
+                    self.send_corporate_terminal_error(id, "yesdesk_terminal_beta_busy").await;
+                    return;
+                }
                 if !self.corporate_terminal_supported()
                     || id <= 0 || !matches!(open.windows_shell.as_str(), "cmd" | "powershell")
                     || !(1..=300).contains(&open.rows) || !(1..=500).contains(&open.cols)
@@ -5474,7 +5614,7 @@ impl Connection {
                 };
                 log::info!("Corporate terminal id={id} stage=grant");
                 crate::server::terminal_helper::terminal_diagnostic("grant", 0);
-                let identity = match timeout(2_000, grant.terminal_identity(&transport)).await {
+                let identity = match timeout(2_000, grant.terminal_identity(&transport, false)).await {
                     Ok(Ok(identity)) => identity,
                     Ok(Err(CorporateDenial::EndpointRedemptionDenied)) => {
                         self.send_corporate_terminal_error(id, "yesdesk_terminal_denied").await;
@@ -5588,12 +5728,12 @@ impl Connection {
                 self.send(msg).await;
             }
             Some(Union::Data(data)) if self.terminal_generic_service.is_some()
-                && self.corporate_terminal_supported()
+                && self.active_corporate_terminal_allowed()
                 && !data.compressed && data.data.len() <= 64 * 1024 => {
                 allow_err!(self.handle_terminal_action(action.clone()).await);
             }
             Some(Union::Resize(size)) if self.terminal_generic_service.is_some()
-                && self.corporate_terminal_supported()
+                && self.active_corporate_terminal_allowed()
                 && (1..=300).contains(&size.rows) && (1..=500).contains(&size.cols) => {
                 allow_err!(self.handle_terminal_action(action.clone()).await);
             }
