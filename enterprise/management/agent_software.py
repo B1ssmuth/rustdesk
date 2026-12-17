@@ -15,6 +15,7 @@ from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse
 
+import managed_ad
 from software_deployment import inspect_msi, link_file, msi_version, verify_signature
 
 PREFIX = "/v2/software/agent"
@@ -102,8 +103,7 @@ def download(software):
 def install_routes(app, Db, Cred, account, audit):
     def authorize(db, cred):
         user = account(db, cred)
-        if not (user.get("managed_ad") and user.get("ad_mfa") and
-                "deployment" in user.get("permissions", ())):
+        if "deployment" not in managed_ad.session_permissions(user):
             raise HTTPException(403, "Software deployment permission required")
         return user
 

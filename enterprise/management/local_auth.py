@@ -172,8 +172,7 @@ def ad_permissions(sid):
 
 
 def has_ad_permission(user, permission):
-    return (user.get("managed_ad") and user.get("ad_mfa")
-            and permission in user.get("permissions", ()))
+    return permission in managed_ad.session_permissions(user)
 
 
 def current_local(db, token):

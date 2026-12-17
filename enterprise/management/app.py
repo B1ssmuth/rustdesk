@@ -223,10 +223,10 @@ def digest(secret):
 def get_db():
     try:
         db = psycopg.connect(database_url(), row_factory=dict_row, connect_timeout=5)
+        with db:
+            yield db
     except psycopg.OperationalError:
         raise HTTPException(503, "Management database unavailable") from None
-    with db:
-        yield db
 
 
 def role_for(groups, dns):

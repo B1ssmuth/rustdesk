@@ -10,6 +10,11 @@ from ldap3.utils.conv import escape_filter_chars
 from ad_sync import dn_parts, normalized, organizational_path, read_directory, sid_string
 
 
+def session_permissions(user):
+    """Only permissions established by the authenticated AD + MFA session."""
+    return user.get("permissions", ()) if user.get("managed_ad") and user.get("ad_mfa") else ()
+
+
 OPERATOR_GROUPS = {
     "workstations": ("YESDESK_AD_WORKSTATION_GROUP", "YESDesk-IT-Admins"),
     "deployment": ("YESDESK_AD_DEPLOYMENT_GROUP", "YESDesk-Deployment-Admins"),
