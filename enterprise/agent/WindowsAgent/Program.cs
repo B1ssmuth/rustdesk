@@ -145,12 +145,15 @@ sealed class AgentService : ServiceBase
                 var os = Wmi("SELECT Caption,Version FROM Win32_OperatingSystem", "Caption", "Version");
                 var disks = DriveInfo.GetDrives().Where(d => d.DriveType == DriveType.Fixed && d.IsReady)
                     .Take(32).Select(d => new { Name = d.Name, Bytes = d.TotalSize }).ToArray();
-                var sessions = Wts.Snapshot();
+                var sessions = Wts.Snapshot(out var partial);
                 Logoff[] logoffs;
                 lock (sessionLock)
                 {
                     if (sessions is not null)
-                        observedSessions = sessions.ToDictionary(session => session.SessionId);
+                    {
+                        if (!partial) observedSessions.Clear();
+                        foreach (var session in sessions) observedSessions[session.SessionId] = session;
+                    }
                     logoffs = recentLogoffs.ToArray();
                 }
                 using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint(config, "inventory"));
@@ -160,7 +163,7 @@ sealed class AgentService : ServiceBase
                 {
                     MachineGuid = guid, Hostname = Environment.MachineName, Domain = machine[1],
                     Model = machine[0], RamBytes = long.Parse(machine[2]), Cpu = cpu[0],
-                    Os = $"{os[0]} {os[1]}", Disks = disks, Sessions = sessions, Logoffs = logoffs,
+                    Os = $"{os[0]} {os[1]}", Disks = disks, Sessions = sessions, Partial = partial, Logoffs = logoffs,
                     AgentVersion = Version,
                     Addresses = NetworkInterface.GetAllNetworkInterfaces()
                         .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up)
@@ -202,7 +205,7 @@ sealed class AgentService : ServiceBase
                     nextMonitoring = Environment.TickCount64 + await ReportMonitoringAsync(
                         client, config, guid, token, long.Parse(machine[2]), machine[4], capabilities, stop.Token);
                 }
-                if (verifiedIdentity is not null)
+                if (verifiedIdentity is not null || authorization == "rds")
                     native = (Endpoint(config, $"{guid}/native-windows/"), guid, token);
                 if (reportedFailure) WriteStatus("Inventory reporting recovered.");
                 reportedFailure = false;
@@ -443,9 +446,9 @@ sealed class AgentService : ServiceBase
         try
         {
             var identity = await AutoEnrollment.ReadTransportAsync(cancel);
-            var managed = await EnrollMachineAsync(client, config, guid, token, identity, cancel);
+            var (managed, rds) = await EnrollMachineAsync(client, config, guid, token, identity, cancel);
             if (!registered) File.Move(pending, state, false);
-            return (token, managed ? identity : null, managed ? "verified" : "out_of_scope");
+            return (token, managed ? identity : null, managed ? "verified" : rds ? "rds" : "out_of_scope");
         }
         catch (Exception error) when (registered && (error is EnrollmentFailure or HttpRequestException or
                                       JsonException or InvalidDataException ||
@@ -456,17 +459,37 @@ sealed class AgentService : ServiceBase
         }
     }
 
-    private static async Task<bool> EnrollMachineAsync(HttpClient client, Config config, Guid guid, string token,
+    private static bool RdsHost()
+    {
+        if (Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\vmms", "Start", null) is not null)
+            return false;
+        if (Wmi("SELECT ProductType FROM Win32_OperatingSystem", "ProductType")[0] != "3") return false;
+        try
+        {
+            using var query = new ManagementObjectSearcher(@"root\cimv2\TerminalServices",
+                "SELECT TerminalServerMode FROM Win32_TerminalServiceSetting");
+            query.Scope.Options.Authentication = System.Management.AuthenticationLevel.PacketPrivacy;
+            using var rows = query.Get();
+            foreach (ManagementObject row in rows)
+                using (row) return Convert.ToInt32(row["TerminalServerMode"]) == 1;
+        }
+        catch (Exception error) when (error is ManagementException or UnauthorizedAccessException or
+            System.Runtime.InteropServices.COMException) { }
+        return false;
+    }
+
+    private static async Task<(bool Managed, bool Rds)> EnrollMachineAsync(HttpClient client, Config config, Guid guid, string token,
         (string Id, string Key) identity, CancellationToken cancel)
     {
         var endpoint = Endpoint(config, "managed-enroll");
         var hostname = Environment.MachineName;
         var (fqdn, sid) = AutoEnrollment.ReadComputerAccount(hostname);
+        NativeJobs.RdsHost = RdsHost();
         var payload = JsonSerializer.SerializeToUtf8Bytes(new
         {
             MachineGuid = guid, Hostname = hostname, Fqdn = fqdn, ComputerSid = sid,
             YesdeskId = identity.Id, TokenHash = TokenHash(token), EndpointKey = identity.Key,
-            RequestId = Guid.NewGuid(), SentAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+            RdsHost = NativeJobs.RdsHost, RequestId = Guid.NewGuid(), SentAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
         }, Json);
         using var kerberos = new NegotiateAuthentication(new NegotiateAuthenticationClientOptions
         {
@@ -512,7 +535,8 @@ sealed class AgentService : ServiceBase
             !result.RootElement.TryGetProperty("managed_access", out var managed) ||
             managed.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             throw new InvalidDataException();
-        return managed.GetBoolean();
+        return (managed.GetBoolean() && !NativeJobs.RdsHost, NativeJobs.RdsHost &&
+            result.RootElement.TryGetProperty("rds_access", out var rds) && rds.ValueKind == JsonValueKind.True);
     }
 
     private static string PendingToken(string path)

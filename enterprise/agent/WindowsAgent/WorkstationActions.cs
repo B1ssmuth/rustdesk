@@ -73,7 +73,7 @@ static partial class NativeOperations
         return bytes[0] is > 0 and < 224 && !(bytes[0] == 169 && bytes[1] == 254);
     }
 
-    private static string SessionTarget(Wts.Session session) => Fingerprint(
+    internal static string SessionTarget(Wts.Session session) => Fingerprint(
         session.SessionId.ToString(CultureInfo.InvariantCulture), session.Sid,
         session.LogonAt.ToFileTime().ToString(CultureInfo.InvariantCulture));
 

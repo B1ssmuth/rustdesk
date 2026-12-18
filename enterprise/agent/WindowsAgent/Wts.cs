@@ -8,7 +8,7 @@ static class Wts
     internal sealed record Session(int SessionId, string Sid, string Username,
         DateTimeOffset LogonAt, string Transport, string State)
     {
-        [JsonIgnore]
+        public string SessionTarget => NativeOperations.SessionTarget(this);
         public DateTimeOffset? LastInputAt { get; init; }
     }
 
@@ -64,8 +64,12 @@ static class Wts
     [DllImport("wtsapi32.dll")]
     private static extern void WTSFreeMemory(IntPtr buffer);
 
-    internal static IReadOnlyList<Session>? Snapshot(int? sessionId = null)
+    internal static IReadOnlyList<Session>? Snapshot(int? sessionId = null) =>
+        Snapshot(out _, sessionId);
+
+    internal static IReadOnlyList<Session>? Snapshot(out bool partial, int? sessionId = null)
     {
+        partial = false;
         if (!Enumerate(IntPtr.Zero, 0, 1, out var buffer, out var count)) return null;
         try
         {
@@ -75,27 +79,29 @@ static class Wts
                 var entry = Marshal.PtrToStructure<Entry>(buffer + i * Marshal.SizeOf<Entry>());
                 if (entry.Id == 0 || (sessionId.HasValue && entry.Id != sessionId.Value) ||
                     entry.State is 6 or 7 or 8 or 9) continue;
-                if (!Query(IntPtr.Zero, entry.Id, 24, out var data, out var size)) return null;
+                if (!Query(IntPtr.Zero, entry.Id, 24, out var data, out var size)) { partial = true; continue; }
                 Info info;
                 try
                 {
-                    if (size < Marshal.SizeOf<Info>()) return null;
+                    if (size < Marshal.SizeOf<Info>()) { partial = true; continue; }
                     info = Marshal.PtrToStructure<Info>(data);
                 }
                 finally { WTSFreeMemory(data); }
-                if (info.Id != entry.Id) return null;
+                if (info.Id != entry.Id) { partial = true; continue; }
                 if (string.IsNullOrWhiteSpace(info.Username) && info.LogonTime == 0) continue;
                 if (info.LogonTime <= 0 || info.LogonTime > DateTime.MaxValue.ToFileTimeUtc() ||
-                    string.IsNullOrWhiteSpace(info.Username)) return null;
+                    string.IsNullOrWhiteSpace(info.Username)) { partial = true; continue; }
                 if (!WTSQueryUserToken((uint)entry.Id, out var token))
                 {
                     token?.Dispose();
-                    return null;
+                    { partial = true; continue; }
                 }
+                try
+                {
                 using (token)
                 using (var user = new WindowsIdentity(token.DangerousGetHandle()))
                 {
-                    if (user.User is not { } sid) return null;
+                    if (user.User is not { } sid) { partial = true; continue; }
                     var transport = "unknown";
                     if (Query(IntPtr.Zero, entry.Id, 16, out var protocol, out var bytes))
                     {
@@ -110,7 +116,7 @@ static class Wts
                         ? info.Username : $@"{info.Domain}\{info.Username}";
                     var state = info.State switch
                     {
-                        0 when transport == "rdp" => IsLocked(entry.Id) == true ? "locked" : "active",
+
                         0 => IsLocked(entry.Id) switch { true => "locked", false => "active", _ => "other" },
                         1 => "connected",
                         4 => "disconnected",
@@ -123,8 +129,15 @@ static class Wts
                             ? DateTimeOffset.FromFileTime(info.LastInputTime).ToUniversalTime() : null,
                     });
                 }
+                }
+                catch (Exception ex) when (ex is System.Security.SecurityException or
+                    UnauthorizedAccessException or ArgumentException or System.ComponentModel.Win32Exception)
+                {
+                    partial = true;
+                }
             }
-            return sessions.Count <= 128 ? sessions : null;
+            if (sessions.Count > 128) partial = true;
+            return sessions.Take(128).ToArray();
         }
         finally { WTSFreeMemory(buffer); }
     }

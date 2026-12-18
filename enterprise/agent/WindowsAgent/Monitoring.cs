@@ -26,7 +26,7 @@ internal static class Monitoring
             "PercentProcessorTime").FirstOrDefault()?[0]);
         var programs = scanPrograms ? Read(() => InstalledPrograms(programSizes, expandedPrograms)) : null;
         var additionalPrograms = scanPrograms && expandedPrograms
-            ? Read(() => AdditionalPrograms(writeStatus)) : null;
+            ? NativeJobs.RdsHost ? Array.Empty<ProgramEntry>() : Read(() => AdditionalPrograms(writeStatus)) : null;
         return new
         {
             MachineGuid = machineGuid,

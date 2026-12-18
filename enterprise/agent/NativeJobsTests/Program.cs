@@ -2,6 +2,20 @@ using System.ComponentModel;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+foreach (var role in new[] { "admin", "support", null })
+{
+    var probe = new NativeJobs.Job(Guid.NewGuid(),Guid.NewGuid(),"nonce","sid","diagnostics",
+        JsonSerializer.SerializeToElement(new { category="sessions" }),1,role);
+    if (NativeJobs.AllowedOnRds(probe) != (role != null) ||
+        NativeJobs.AllowedOnRds(probe with { Operation="session_logoff" }) != (role=="admin") ||
+        new[] {"software_install","software_remove","file_list","file_change","file_transfer"}.Any(op =>
+            NativeJobs.AllowedOnRds(probe with { Operation=op }))) throw new Exception("RDS scope");
+}
+var rdsSession = new Wts.Session(15,"S-1-5-21-1-2-3-1001","user",DateTimeOffset.UtcNow,"rdp","active");
+if (rdsSession.SessionTarget == (rdsSession with { LogonAt=rdsSession.LogonAt.AddTicks(1) }).SessionTarget ||
+    rdsSession.SessionTarget == (rdsSession with { Sid="S-1-5-21-1-2-3-1002" }).SessionTarget)
+    throw new Exception("RDS session ID reuse");
+
 
 if (MonitoringCapabilities.Read(JsonSerializer.SerializeToElement(new
     { software_identity_version = "1", native_windows_version = 2, software_expanded_inventory = 1 })) != default)

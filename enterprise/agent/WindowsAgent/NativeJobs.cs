@@ -19,7 +19,21 @@ static class NativeJobs
     private const int EnvelopeLimit = 36 * 1024;
 
     internal sealed record Job(Guid Id, Guid DeviceId, string Nonce, string OperatorSid, string Operation,
-        JsonElement Arguments, long Expires);
+        JsonElement Arguments, long Expires, string? RdsRole = null);
+
+    internal static bool RdsHost { get; set; }
+    internal static bool AllowedOnRds(Job job)
+    {
+        if (job.RdsRole is not ("support" or "admin") ||
+            job.Arguments.TryGetProperty("maintenance_ticket", out _)) return false;
+        if (job.Operation == "session_notify" || job.Operation == "diagnostics" &&
+            job.Arguments.GetProperty("category").GetString() == "sessions") return true;
+        return job.RdsRole == "admin" && job.Operation is
+            "service_list" or "service_start" or "service_stop" or "service_restart" or "service_mode" or
+            "service_pause" or "service_continue" or "process_list" or "process_priority" or "process_stop" or
+            "process_restart" or "events_system" or "events_application" or "events_security" or "diagnostics" or
+            "network_ping" or "network_dns" or "power_restart" or "power_shutdown" or "session_disconnect" or "session_logoff";
+    }
 
     private sealed record SignedJob(string Payload, string Mac);
     private sealed record Reply(SignedJob? Job);
@@ -215,6 +229,8 @@ static class NativeJobs
         {
             stop.ThrowIfCancellationRequested();
             if (job.Expires <= DateTimeOffset.UtcNow.ToUnixTimeSeconds()) throw new NativeFailure("timeout");
+            if (RdsHost ? !AllowedOnRds(job) : job.RdsRole is not null)
+                throw new NativeFailure("access_denied");
             Diagnostic(log, job, "started", null, "executing");
             var data = job.Operation switch
             {
