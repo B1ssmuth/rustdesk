@@ -1,6 +1,7 @@
 import 'dart:ffi';
 import 'dart:io';
 import 'package:ffi/ffi.dart';
+import 'package:path/path.dart' as p;
 import 'package:win32/win32.dart';
 
 import 'rdp_launcher.dart';
@@ -46,19 +47,21 @@ class ShadowLogin {
   String? _user;
   String? _domain;
   bool prompt(String login, String fqdn) {
-    final ask = DynamicLibrary.open('credui.dll').lookupFunction<
-        _Prompt,
-        int Function(
-            Pointer<Void>,
-            Pointer<Utf16>,
-            Pointer<Void>,
-            int,
-            Pointer<Utf16>,
-            int,
-            Pointer<Utf16>,
-            int,
-            Pointer<Int32>,
-            int)>('CredUIPromptForCredentialsW');
+    final ask = DynamicLibrary.open(p.windows
+            .join(p.windows.dirname(RdpLauncher.systemMstsc()), 'credui.dll'))
+        .lookupFunction<
+            _Prompt,
+            int Function(
+                Pointer<Void>,
+                Pointer<Utf16>,
+                Pointer<Void>,
+                int,
+                Pointer<Utf16>,
+                int,
+                Pointer<Utf16>,
+                int,
+                Pointer<Int32>,
+                int)>('CredUIPromptForCredentialsW');
     return using((arena) {
       final name = arena<Uint16>(514);
       final initial =

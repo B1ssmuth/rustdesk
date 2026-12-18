@@ -60,7 +60,7 @@ void main() {
                         'hotels': []
                       };
                     }
-                    if (path.endsWith('/sessions'))
+                    if (path.endsWith('/sessions')) {
                       return {
                         'session_snapshot': 'complete',
                         'rows': List.generate(
@@ -74,6 +74,7 @@ void main() {
                                   'fresh': true
                                 })
                       };
+                    }
                     if (path.endsWith('/history')) return [];
                     return {};
                   }))));

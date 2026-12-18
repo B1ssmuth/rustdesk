@@ -28,6 +28,13 @@ String corporateAuditLabel(Map entry, String Function(String, String) text,
 }
 
 const _actions = {
+  'rds_identity': ('RDS identity check', 'Проверка идентичности RDS'),
+  'rds_approval': ('RDS authorization and hotel', 'Допуск и отель RDS'),
+  'read_rds_sessions': ('Read RDS sessions', 'Просмотр списка сеансов RDS'),
+  'rds_shadow_view': ('RDP Shadow view', 'Просмотр RDP Shadow'),
+  'rds_shadow_control': ('RDP Shadow control', 'Управление RDP Shadow'),
+  'rds_shadow_client': ('MSTSC process', 'Процесс MSTSC'),
+  'rds_shadow': ('RDP Shadow authorization', 'Проверка допуска RDP Shadow'),
   'login': ('Sign-in', 'Вход'),
   'ad_login': ('AD sign-in', 'Вход через AD'),
   'logout': ('Sign-out', 'Выход'),

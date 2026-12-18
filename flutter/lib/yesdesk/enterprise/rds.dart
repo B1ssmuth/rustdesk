@@ -250,6 +250,15 @@ class _Sessions extends State<RdsSessions> with AutomaticKeepAliveClientMixin {
     final api = widget.admin.request;
     final base = '$path/shadow';
     final host = widget.fqdn;
+    shadowArguments(host, row['session_id'], mode);
+    try {
+      await InternetAddress.lookup(host).timeout(const Duration(seconds: 5));
+    } on Exception {
+      notice = t('Host lookup failed. Check VPN and corporate DNS.',
+          'Не удалось найти сервер. Проверьте VPN и корпоративный DNS.');
+      return;
+    }
+    if (!mounted || !widget.active) return;
     final login = ShadowLogin();
     try {
       if (!login.prompt(widget.login, host)) return;
@@ -421,6 +430,9 @@ class _Sessions extends State<RdsSessions> with AutomaticKeepAliveClientMixin {
                 onPressed: busy || loading ? null : load,
                 icon: const Icon(Icons.refresh)),
             Text(formatYesDeskTime(data['sessions_at'], seconds: true)),
+            for (final state in states.take(3))
+              Text(
+                  '${label(state)} · ${rows.where((r) => r["state"] == state && r["fresh"] == true).length}'),
             if (data.isNotEmpty && data['session_snapshot'] != 'complete')
               Text(t('Incomplete snapshot', 'Неполный снимок')),
           ]),

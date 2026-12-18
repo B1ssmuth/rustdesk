@@ -596,7 +596,12 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                   _detail(
                       t('Corporate connection', 'Корпоративное подключение'),
                       _corporateStatus(row)),
-                if (!limited && windows != null && windows.native)
+                if (!limited &&
+                    windows != null &&
+                    windows.native &&
+                    (!rds ||
+                        (row["session_snapshot"] == "complete" &&
+                            row["rds_verified"] == true)))
                   WindowsPower(
                       key: ValueKey((_rowKey(row), 'agent-power')),
                       serverWarning: rds
