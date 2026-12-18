@@ -32,6 +32,7 @@ class KerberosEnvelope(BaseModel):
 
 
 class ManagedEnrollment(AutoEnrollment):
+    rds_host: bool = Field(default=False, strict=True)
     endpoint_key: str = Field(pattern=r"^[0-9a-f]{64}$")
     request_id: UUID
     sent_at: int = Field(strict=True)
@@ -184,7 +185,9 @@ def install_route(app, get_db, acceptor, max_age):
                 raise HTTPException(403, "machine_request_replayed")
             if not register_managed(db, payload, ad_id, in_scope, max_age):
                 raise HTTPException(403, "device_identity_conflict")
-        return {"registered": True, "managed_access": in_scope}
+            import rds
+            approved = rds.verify(db, payload, ad_id, in_scope)
+        return {"registered": True, "managed_access": in_scope, **({"rds_access": True} if approved else {})}
 
     @app.post(PATH)
     async def managed_enroll(request: Request):

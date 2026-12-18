@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 import agent_software
+import rds
 import managed_ad
 import workstation_transfer
 from native_contract import (
@@ -68,7 +69,11 @@ def network_scope(operation, target):
     return None
 
 
-def allowed(roles, operation, arguments):
+def allowed(roles, operation, arguments, host=None):
+    if host:
+        if not rds.permitted(roles,operation,arguments):
+            return False
+        roles = {"workstations","windows_security"}
     services = service_policy()
     required = "deployment" if operation in SOFTWARE else "workstations"
     return (required in roles
@@ -446,7 +451,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
     def authorize(db, cred):
         user = current_local(db, cred.credentials)
         roles = managed_ad.session_permissions(user)
-        if "workstations" not in roles and "deployment" not in roles:
+        if not {"workstations","deployment","servers"}.intersection(roles):
             raise HTTPException(403, "Native Windows permission denied")
         return user, roles
 
@@ -634,6 +639,13 @@ def install_routes(app, Db, Cred, windows_agent_device):
         ).fetchone()
         if not row:
             raise HTTPException(404, "Device unavailable")
+        if rds.scope(db,device_id):
+            if not rds.level(roles):
+                raise HTTPException(403,"RDS denied")
+            return {"status":"ready" if row["ready"] else "offline","extended":True,
+                    "power":"servers" in roles and os.getenv("YESDESK_AGENT_POWER_ENABLED")=="1"}
+        if not {"workstations","deployment"}.intersection(roles):
+            raise HTTPException(403,"Workstation denied")
         if row["ready"] and managed_ad.device_lease(db, device_id, row["agent_hash"]):
             if "workstations" not in roles:
                 return {"status": "ready", "software_install": row["protocol"] >= 3,
@@ -656,7 +668,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
     @app.post(PREFIX + "/jobs", status_code=201)
     def queue(device_id: UUID, payload: JobRequest, db: Db, cred: Cred):
         user, roles = authorize(db, cred)
-        if not allowed(roles, payload.operation, payload.arguments):
+        host = rds.scope(db,device_id)
+        if (host and payload.maintenance) or not allowed(roles, payload.operation, payload.arguments, host):
             write_audit(db, user["username"], f"windows_{payload.operation}", device_id, "denied")
             db.commit()
             raise HTTPException(403, "Native Windows permission denied")
@@ -667,7 +680,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
                  AND n.seen_at > clock_timestamp()-interval '25 seconds' FOR UPDATE OF d""",
             (device_id,),
         ).fetchone()
-        if not device or not managed_ad.device_lease(db, device_id, device["agent_hash"]):
+        if not device or not (host or managed_ad.device_lease(db, device_id, device["agent_hash"])):
             raise HTTPException(409, "Native agent unavailable")
         if payload.operation in {"diagnostics", "service_pause", "service_continue"} or (
                 payload.operation in POWER and payload.arguments):
@@ -823,7 +836,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
                                   (device_id, row["agent_hash"])).fetchone()
                 or not managed_ad.device_lease(db, device_id, row["agent_hash"])):
             raise HTTPException(403, "Managed file browsing denied")
-        if not allowed(roles, row["operation"], row["arguments"]):
+        if not allowed(roles, row["operation"], row["arguments"], rds.scope(db,device_id)):
             raise HTTPException(403, "Native Windows permission denied")
         return row
 
@@ -933,7 +946,8 @@ def install_routes(app, Db, Cred, windows_agent_device):
         windows_agent_device(device_id, db, cred)
         token = cred.credentials
         agent_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
-        if not managed_ad.device_lease(db, device_id, agent_hash):
+        host = rds.scope(db,device_id)
+        if not host and not managed_ad.device_lease(db, device_id, agent_hash):
             raise HTTPException(403, "Managed device lease required")
         protocol = 2 if request.headers.get("X-Yesdesk-Native-Protocol") == "2" else 1
         if protocol == 2 and request.headers.get("X-Yesdesk-Agent-Software") == "1":
@@ -972,7 +986,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
             except managed_ad.DirectoryUnavailable:
                 return {"job": None}
             operation, arguments = row["operation"], row["arguments"]
-            permit = (operation not in EXTENDED or protocol >= 2) and allowed(roles, operation, arguments)
+            permit = (operation not in EXTENDED or protocol >= 2) and allowed(roles, operation, arguments, host)
             if operation in OPERATOR_ADMIN and (operation in MUTATIONS or protocol >= 7):
                 permit = permit and protocol >= 7 and arguments.get("operator_context") is True
             if operation == "session_lock":
@@ -1059,6 +1073,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
                                         **({"explain_approval": True} if protocol >= 7 and request.headers.get("X-Yesdesk-Approved-Removal") == "1" else {})})
                                       if operation == "software_candidates" and protocol >= 3 else
                                       outbound),
+                        **({"rds_role":rds.level(roles)} if host else {}),
                         "expires": issued["issued_at"] + 8,
                     })}
                 expire(db, device_id)

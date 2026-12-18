@@ -47,6 +47,8 @@ class Hardware(Payload):
 
 
 class WindowsSession(Payload):
+    last_input_at: AwareDatetime | None = None
+    session_target: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     session_id: int = Field(ge=1, le=2**31-1)
     sid: str = Field(pattern=r"^S-1-[0-9]+(-[0-9]+){1,15}$", max_length=184)
     username: str = Field(min_length=1, max_length=256)
@@ -66,6 +68,7 @@ class WindowsInventory(Hardware):
     machine_guid: UUID
     hostname: str = Field(min_length=1, max_length=255)
     domain: str = Field(max_length=255)
+    partial: bool = False
     sessions: list[WindowsSession] | None = Field(max_length=128)
     logoffs: list[WindowsLogoff] = Field(default_factory=list, max_length=128)
     agent_version: str | None = Field(default=None, max_length=40)
@@ -582,25 +585,29 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
         device_id = windows_agent_device(payload.machine_guid, db, cred)
         data = payload.model_dump(mode="json", exclude={"machine_guid", "sessions", "logoffs"})
         received = db.execute(
-            """UPDATE devices SET last_heartbeat=clock_timestamp(),metadata=%s,windows_inventory_known=%s
+            """UPDATE devices SET last_heartbeat=clock_timestamp(),metadata=%s,windows_inventory_known=%s,
+               session_snapshot=%s,sessions_at=CASE WHEN %s THEN clock_timestamp() ELSE sessions_at END
                WHERE id=%s RETURNING last_heartbeat""",
-            (Jsonb(data), payload.sessions is not None, device_id),
+            (Jsonb(data), payload.sessions is not None,
+             "error" if payload.sessions is None else "partial" if payload.partial else "complete",
+             payload.sessions is not None, device_id),
         ).fetchone()["last_heartbeat"]
         if payload.sessions is not None:
             reported = {(session.session_id, session.sid, session.logon_at) for session in payload.sessions}
             for session in payload.sessions:
                 db.execute(
                     """INSERT INTO windows_sessions
-                       (device_id,session_id,user_sid,username,logon_at,transport,state,current,last_seen,last_active_at)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,true,%s,%s)
+                       (device_id,session_id,user_sid,username,logon_at,transport,state,current,last_seen,last_active_at,last_input_at,session_target)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,true,%s,%s,%s,%s)
                        ON CONFLICT (device_id,session_id,user_sid,logon_at) DO UPDATE SET
                            username=excluded.username,state=excluded.state,transport=excluded.transport,
+                           last_input_at=excluded.last_input_at,session_target=excluded.session_target,
                            current=true,last_seen=excluded.last_seen,absent_at=NULL,
                            last_active_at=COALESCE(excluded.last_active_at,windows_sessions.last_active_at)
                        WHERE windows_sessions.ended_at IS NULL""",
                     (device_id, session.session_id, session.sid, session.username,
                      session.logon_at, session.transport, session.state, received,
-                     received if session.state in ("active", "locked") else None),
+                     received if session.state in ("active", "locked") else None, session.last_input_at, session.session_target),
                 )
             current = db.execute(
                 "SELECT session_id,user_sid,logon_at FROM windows_sessions WHERE device_id=%s AND current",
@@ -610,6 +617,9 @@ def create_app(issuer, audience, jwks_url, groups, test_agents=False, directory_
                        for event in payload.logoffs
                        if event.logon_at <= event.ended_at <= received + timedelta(minutes=2)}
             missing = {(row["session_id"], row["user_sid"], row["logon_at"]) for row in current} - reported
+            if payload.partial:
+                seen_ids = {item.session_id for item in payload.sessions}
+                missing = {key for key in missing if key[0] in seen_ids}
             for key in missing | (logoffs.keys() - reported):
                 db.execute(
                     """UPDATE windows_sessions SET current=false,absent_at=COALESCE(absent_at,%s),

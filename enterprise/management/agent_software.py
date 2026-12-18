@@ -115,6 +115,7 @@ def install_routes(app, Db, Cred, account, audit):
             """SELECT d.id,d.hostname FROM devices d
                JOIN native_windows_agents n ON n.device_id=d.id AND n.agent_hash=d.agent_hash
                WHERE d.enabled AND d.windows_enrollment AND n.protocol>=3
+                 AND NOT EXISTS (SELECT FROM ad_workstations a WHERE a.dns_name=d.dns_name AND a.device_class<>'workstation')
                  AND n.seen_at>clock_timestamp()-interval '25 seconds'
                  AND strpos(lower(d.hostname),lower(%s))>0
                ORDER BY lower(d.hostname),d.id LIMIT 101 OFFSET %s""", (q, offset),
@@ -125,7 +126,8 @@ def install_routes(app, Db, Cred, account, audit):
     def refresh(device_id: UUID, db: Db, cred: Cred):
         user = authorize(db, cred)
         row = db.execute(
-            "SELECT id FROM devices WHERE id=%s AND enabled AND agent_hash IS NOT NULL AND windows_enrollment",
+            "SELECT id FROM devices WHERE id=%s AND enabled AND agent_hash IS NOT NULL AND windows_enrollment "
+            "AND NOT EXISTS (SELECT FROM ad_workstations a WHERE a.dns_name=devices.dns_name AND a.device_class<>'workstation')",
             (device_id,),
         ).fetchone()
         if not row:

@@ -96,10 +96,30 @@ def sid_string(raw):
     return "-".join(map(str, ["S", 1, authority, *subauthorities]))
 
 
+def classify(raw, parent):
+    import managed_ad as ad
+    import re
+    flags = raw.get("userAccountControl", [])
+    systems = raw.get("operatingSystem", [])
+    if len(flags) != 1 or len(systems) != 1:
+        return None, None, "unknown"
+    os_name, control = systems[0].decode().strip(), int(flags[0])
+    path = organizational_path(parent)
+    kind = "excluded"
+    if ad.is_workstation(raw, parent) and ad.workstation_policy_ou(path):
+        kind = "workstation"
+    elif (control & ad.WORKSTATION_TRUST_ACCOUNT and not control & ad.EXCLUDED_ACCOUNT_FLAGS
+          and re.fullmatch(r"Windows Server (2016|2019|2022|2025)( .*)?", os_name, re.I)
+          and not re.search(r"hyper[- ]?v|vmware|esxi|hypervisor|гипервизор|виртуализац|domain controllers|\bnas\b",
+                            " ".join(path + [os_name]), re.I)):
+        kind = "server"  # candidate only
+    return os_name, control, kind
+
+
 def snapshot(client, base, rules):
     rows = []
     for entry in search(client, base, "(&(objectCategory=computer)(objectClass=computer))",
-                        ["objectGUID", "dNSHostName", "name", "objectSid", "userAccountControl"]):
+                        ["objectGUID", "dNSHostName", "name", "objectSid", "userAccountControl", "operatingSystem"]):
         raw = entry["raw_attributes"]
         path = dn_parts(entry["dn"])
         canonical = normalized(path)
@@ -110,7 +130,7 @@ def snapshot(client, base, rules):
         enabled = bool(control) and not (int(control[0]) & 2)
         rows.append((UUID(bytes_le=raw["objectGUID"][0]), dns[0].decode().lower().rstrip(".") if dns else "",
                      raw["name"][0].decode(), organizational_path(path), hotel,
-                     sid_string(sid[0]) if sid else None, enabled))
+                     sid_string(sid[0]) if sid else None, enabled, *classify(raw, canonical[:-1])))
     if not rows:
         raise ValueError("Empty or incomplete computer snapshot")
     units = {tuple(organizational_path(dn_parts(entry["dn"]))) for entry in
@@ -208,9 +228,9 @@ def update():
                 db.execute("DELETE FROM ad_catalog_users")
                 with db.cursor() as cursor:
                     cursor.executemany(
-                        "INSERT INTO ad_workstations (object_id,dns_name,hostname,ou_path,hotel,computer_sid,account_enabled) "
-                        "VALUES (%s,%s,%s,%s,%s,%s,%s)",
-                        rows)
+                        "INSERT INTO ad_workstations (object_id,dns_name,hostname,ou_path,hotel,computer_sid,account_enabled,operating_system,account_control,device_class) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                        [row if len(row)==10 else (*row,None,None,None) for row in rows])
                     cursor.executemany("INSERT INTO ad_organizational_units VALUES (%s)",
                                        [(list(path),) for path in units if path])
                     cursor.executemany("INSERT INTO ad_catalog_users VALUES (%s,%s)", users)
