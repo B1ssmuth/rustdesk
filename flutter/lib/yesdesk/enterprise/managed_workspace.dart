@@ -12,6 +12,7 @@ import '../date_time.dart';
 import 'corporate_session.dart';
 import 'workspace_ui.dart';
 import 'device_audit.dart';
+import 'rds.dart';
 import 'device_monitoring.dart';
 import 'windows_admin.dart';
 import 'windows_diagnostics.dart';
@@ -192,6 +193,8 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
     final limit = append ? _nextOffset + _pageSize : _nextOffset;
     final query = {
       'q': widget.query.trim(),
+      if (_session.canUseServers && !_session.canReadDirectory)
+        'rds_only': 'true',
       if (_hotel case final String hotel) 'hotel': hotel,
       'status': _statusFilter,
       'favorites': '${widget.favorites}',
@@ -312,6 +315,11 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
 
   void _loadHistory() {
     final id = (_showCardTab ? _cardTab : _selected)?['device_id'];
+    if ((_showCardTab ? _cardTab : _selected)?['device_class'] == 'rds' &&
+        !_session.canUseServers) {
+      _history = null;
+      return;
+    }
     final dates = _historyDates;
     _history = id == null
         ? null
@@ -360,20 +368,36 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
       _selected != null && _rowKey(_selected!) == _rowKey(row);
 
   Widget _record(Map<String, dynamic> row) {
+    final rds = row['device_class'] == 'rds';
+    final matches = row['matching_sessions'] as List? ?? [];
     return ListTile(
+      leading: rds ? const Icon(Icons.dns_outlined) : null,
       selected: _matchesSelection(row),
       title: Text(_value(row['hostname']),
           maxLines: 1, overflow: TextOverflow.ellipsis),
       subtitle: Text(
           [
-            if (_columns.contains('user')) _activeEmployee(row),
+            if (rds) ...[
+              t('Session host', 'Терминальный сервер'),
+              if (row['rds_verified'] == true)
+                "${row['active_session_count'] ?? 0} ${t('active', 'активных')} · ${row['disconnected_count']} ${t('disconnected', 'отключённых')} · ${row['locked_count']} ${t('locked', 'заблокированных')}"
+              else
+                t('Awaiting verification', 'Нет действующего допуска'),
+              for (final m in matches)
+                "${m['name']} #${m['id']} ${m['state'] == 'disconnected' ? t('Disconnected', 'Отключён') : m['state'] == 'locked' ? t('Locked', 'Заблокирован') : t('Active', 'Активен')}"
+            ] else if (_columns.contains('user'))
+              _activeEmployee(row),
             if (_columns.contains('status') &&
                 (!_columns.contains('user') ||
                     row['windows_user_state'] != 'offline'))
               _status(row),
             if (_columns.contains('id')) _value(row['yesdesk_id']),
           ].join(' · '),
-          maxLines: widget.tiles ? 2 : 1,
+          maxLines: rds
+              ? 3
+              : widget.tiles
+                  ? 2
+                  : 1,
           overflow: TextOverflow.ellipsis),
       trailing: row['agent_registered'] == true
           ? IconButton(
@@ -431,12 +455,26 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
         ? WindowsAdmin(adId, request,
             deviceId: deviceId as String?, native: true)
         : null;
-    final audit = _session.canReadAudit;
-    final windowsIndex = audit ? 5 : 4;
-    final security = _session.hasPermission('windows_security');
+    final rds = row['device_class'] == 'rds';
+    final limited = rds && !_session.canUseServers;
+    final audit = rds ? !limited : _session.canReadAudit;
+    final windowsIndex = rds
+        ? 6
+        : audit
+            ? 5
+            : 4;
+    final security =
+        rds ? !limited : _session.hasPermission('windows_security');
     return DefaultTabController(
-        key: ValueKey((_rowKey(row), audit, windows != null)),
-        length: windowsIndex + (windows == null ? 0 : 5),
+        key: ValueKey((_rowKey(row), audit, windows != null, rds)),
+        length: limited
+            ? 3
+            : windowsIndex +
+                (windows == null
+                    ? 0
+                    : rds
+                        ? 4
+                        : 5),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -478,25 +516,44 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                     ]),
             ),
             TabBar(isScrollable: true, tabs: [
+              if (rds) Tab(text: t('Sessions', 'Сеансы')),
               Tab(text: t('Overview', 'Обзор')),
-              Tab(text: t('Usage history', 'История использования')),
+              if (!limited)
+                Tab(text: t('Usage history', 'История использования')),
               Tab(text: t('Monitoring', 'Мониторинг')),
-              Tab(text: t('Programs', 'Программы')),
+              if (!limited) Tab(text: t('Programs', 'Программы')),
               if (audit) Tab(text: t('Action log', 'Журнал действий')),
-              if (windows != null)
+              if (!limited && windows != null)
                 Tab(text: t('Windows events', 'Журналы Windows')),
-              if (windows != null) Tab(text: t('Processes', 'Процессы')),
-              if (windows != null) Tab(text: t('Services', 'Службы')),
-              if (windows != null) Tab(text: t('Diagnostics', 'Диагностика')),
-              if (windows != null) Tab(text: t('Sessions', 'Сеансы')),
+              if (!limited && windows != null)
+                Tab(text: t('Processes', 'Процессы')),
+              if (!limited && windows != null)
+                Tab(text: t('Services', 'Службы')),
+              if (!limited && windows != null)
+                Tab(text: t('Diagnostics', 'Диагностика')),
+              if (!rds && windows != null) Tab(text: t('Sessions', 'Сеансы')),
             ]),
             Expanded(
                 child: TabBarView(children: [
+              if (rds)
+                WindowsReadTab(
+                    index: 0,
+                    visible: widget.visible,
+                    builder: (active) => RdsSessions(
+                        admin: windows!,
+                        text: t,
+                        manager: !limited,
+                        active: active,
+                        fqdn: row['dns_name'],
+                        login: _session.profile?['login'] ??
+                            _session.profile?['username'] ??
+                            '')),
               ListView(padding: const EdgeInsets.all(12), children: [
                 _detail(t('Hotel', 'Отель'),
                     _hotelName(row['hotel'] as String? ?? '')),
-                _detail(t('Windows user', 'Пользователь Windows'),
-                    _activeEmployee(row)),
+                if (!rds)
+                  _detail(t('Windows user', 'Пользователь Windows'),
+                      _activeEmployee(row)),
                 YesDeskCredential(
                   label: 'YES Desk ID',
                   value: _value(id),
@@ -535,13 +592,16 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                 if (row.containsKey('inventory_status'))
                   _detail(
                       t('Inventory', 'Инвентаризация'), _inventoryStatus(row)),
-                if (row.containsKey('corporate_status'))
+                if (!rds && row.containsKey('corporate_status'))
                   _detail(
                       t('Corporate connection', 'Корпоративное подключение'),
                       _corporateStatus(row)),
-                if (windows != null && windows.native)
+                if (!limited && windows != null && windows.native)
                   WindowsPower(
                       key: ValueKey((_rowKey(row), 'agent-power')),
+                      serverWarning: rds
+                          ? "${row['hostname']} (${row['dns_name']}) · ${t('Active users', 'Активных пользователей')}: ${row['active_users'] ?? '—'} · ${t('Locked', 'Заблокировано')}: ${row['locked_count']} · ${t('Disconnected', 'Отключено')}: ${row['disconnected_count']}"
+                          : null,
                       admin: windows,
                       text: t),
                 if (row['agent_registered'] == true)
@@ -555,58 +615,61 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                           labelText: t('Group (Enter to save)',
                               'Группа (Enter для сохранения)'))),
               ]),
-              Column(children: [
-                if (deviceId != null) _historyFilters(),
-                Expanded(
-                    child: FutureBuilder<dynamic>(
-                        future: _history,
-                        builder: (context, snapshot) {
-                          if (_history == null)
-                            return Center(
-                                child: Text(t('No agent sessions.',
-                                    'Сеансов агента нет.')));
-                          if (snapshot.hasError)
-                            return Center(
-                                child: Text(t('Session history unavailable.',
-                                    'История сеансов недоступна.')));
-                          if (!snapshot.hasData)
-                            return const Center(
-                                child: CircularProgressIndicator());
-                          if ((snapshot.data as List).isEmpty)
-                            return Center(
-                                child: Text(t('No session history.',
-                                    'История сеансов пуста.')));
-                          final entries = snapshot.data as List;
-                          return ListView.builder(
-                            itemCount: entries.length,
-                            itemBuilder: (_, index) {
-                              final entry =
-                                  entries[index] as Map<String, dynamic>;
-                              if (entry['current'] != true ||
-                                  entry['ended_at'] != null) {
-                                return _sessionEntry(entry);
-                              }
-                              return ValueListenableBuilder<DateTime>(
-                                valueListenable: _clock,
-                                builder: (_, now, __) =>
-                                    _sessionEntry(entry, now),
-                              );
-                            },
-                          );
-                        })),
-              ]),
+              if (!limited)
+                Column(children: [
+                  if (deviceId != null) _historyFilters(),
+                  Expanded(
+                      child: FutureBuilder<dynamic>(
+                          future: _history,
+                          builder: (context, snapshot) {
+                            if (_history == null)
+                              return Center(
+                                  child: Text(t('No agent sessions.',
+                                      'Сеансов агента нет.')));
+                            if (snapshot.hasError)
+                              return Center(
+                                  child: Text(t('Session history unavailable.',
+                                      'История сеансов недоступна.')));
+                            if (!snapshot.hasData)
+                              return const Center(
+                                  child: CircularProgressIndicator());
+                            if ((snapshot.data as List).isEmpty)
+                              return Center(
+                                  child: Text(t('No session history.',
+                                      'История сеансов пуста.')));
+                            final entries = snapshot.data as List;
+                            return ListView.builder(
+                              itemCount: entries.length,
+                              itemBuilder: (_, index) {
+                                final entry =
+                                    entries[index] as Map<String, dynamic>;
+                                if (entry['current'] != true ||
+                                    entry['ended_at'] != null) {
+                                  return _sessionEntry(entry);
+                                }
+                                return ValueListenableBuilder<DateTime>(
+                                  valueListenable: _clock,
+                                  builder: (_, now, __) =>
+                                      _sessionEntry(entry, now),
+                                );
+                              },
+                            );
+                          })),
+                ]),
               _deviceInventory(deviceId, programs: false),
-              Column(children: [
-                Expanded(
-                  child: _deviceInventory(deviceId,
-                      programs: true,
-                      softwareAdmin:
-                          _session.canManageSoftware || _session.canReadAudit
-                              ? windows
-                              : null,
-                      canRemoveSoftware: _session.canManageSoftware),
-                ),
-              ]),
+              if (!limited)
+                Column(children: [
+                  Expanded(
+                    child: _deviceInventory(deviceId,
+                        programs: true,
+                        softwareAdmin: !rds &&
+                                (_session.canManageSoftware ||
+                                    _session.canReadAudit)
+                            ? windows
+                            : null,
+                        canRemoveSoftware: !rds && _session.canManageSoftware),
+                  ),
+                ]),
               if (audit && deviceId != null)
                 DeviceAudit(
                     key: ValueKey(deviceId),
@@ -616,7 +679,7 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
               else if (audit)
                 Center(
                     child: Text(t('No device audit', 'Нет аудита устройства'))),
-              if (windows != null) ...[
+              if (!limited && windows != null) ...[
                 WindowsReadTab(
                   key: ValueKey((_rowKey(row), 'events')),
                   index: windowsIndex,
@@ -648,25 +711,29 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
                   builder: (active) => WindowsDiagnostics(
                       admin: windows, text: t, active: active),
                 ),
-                WindowsReadTab(
-                  key: ValueKey((_rowKey(row), 'sessions')),
-                  index: windowsIndex + 4,
-                  visible: widget.visible,
-                  builder: (active) => WindowsDiagnostics(
-                    admin: windows,
-                    text: t,
-                    active: active,
-                    sessionsOnly: true,
+                if (!rds)
+                  WindowsReadTab(
+                    key: ValueKey((_rowKey(row), 'sessions')),
+                    index: windowsIndex + 4,
+                    visible: widget.visible,
+                    builder: (active) => WindowsDiagnostics(
+                      admin: windows,
+                      text: t,
+                      active: active,
+                      sessionsOnly: true,
+                    ),
                   ),
-                ),
               ],
             ])),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 88),
-                  child: SingleChildScrollView(child: _connectionActions(row))),
-            ),
+            if (!rds)
+              Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 88),
+                    child:
+                        SingleChildScrollView(child: _connectionActions(row))),
+              ),
           ],
         ));
   }
@@ -1192,6 +1259,16 @@ class _ManagedWorkspaceState extends State<ManagedWorkspace> {
           child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               child: Row(children: [
+                if (_session.canUseServers)
+                  TextButton.icon(
+                      icon: const Icon(Icons.dns_outlined),
+                      label: Text(t('Manage RDS', 'Управление RDS')),
+                      onPressed: () async {
+                        await showDialog<void>(
+                            context: context,
+                            builder: (_) => RdsManagement(request, t));
+                        if (mounted) _load(reset: true);
+                      }),
                 IconButton(
                     icon: const Icon(Icons.account_tree_outlined),
                     tooltip: t('Hotels', 'Отели'),

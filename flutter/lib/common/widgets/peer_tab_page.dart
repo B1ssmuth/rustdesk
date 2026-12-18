@@ -585,7 +585,7 @@ class _PeerTabPageState extends State<PeerTabPage>
                 if (catalog)
                   (
                     0,
-                    corporateSession.canReadDirectory
+                    corporateSession.canReadDirectory || professional
                         ? labels.text('Catalog', 'Каталог')
                         : labels.text('My connections', 'Мои подключения'),
                     Icons.computer_outlined,
@@ -634,7 +634,8 @@ class _PeerTabPageState extends State<PeerTabPage>
                   visible: selected == 0,
                   unified: true,
                   allowProfessional: professional,
-                  managementAvailable: corporateSession.canReadDirectory))
+                  managementAvailable:
+                      corporateSession.canReadDirectory || professional))
         else
           const SizedBox.shrink(),
         if (professional && _visited.contains(_WorkspaceSection.ssh))

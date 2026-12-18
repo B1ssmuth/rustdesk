@@ -3,8 +3,10 @@ import 'package:flutter/material.dart';
 import 'windows_admin.dart';
 
 class WindowsPower extends StatefulWidget {
-  const WindowsPower({super.key, required this.admin, required this.text});
+  const WindowsPower(
+      {super.key, required this.admin, required this.text, this.serverWarning});
 
+  final String? serverWarning;
   final WindowsAdmin admin;
   final String Function(String, String) text;
 
@@ -31,6 +33,7 @@ class _WindowsPowerState extends State<WindowsPower> {
         builder: (context, update) => AlertDialog(
           title: Text(action),
           content: Column(mainAxisSize: MainAxisSize.min, children: [
+            if (widget.serverWarning != null) Text(widget.serverWarning!),
             Text(t(
               'Windows will warn the user. Open work may be interrupted.',
               'Windows предупредит пользователя. Работа на компьютере может быть прервана.',

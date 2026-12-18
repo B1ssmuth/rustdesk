@@ -171,7 +171,8 @@ class WindowsAdmin {
             ...Map<String, dynamic>.from(result),
             'result_audited': true,
             if (operation == 'software_remove') 'state': status['state'],
-            if (operation == 'power_restart' ||
+            if (operation == 'diagnostics' ||
+                operation == 'power_restart' ||
                 operation == 'power_shutdown' ||
                 operation == 'file_transfer')
               'job_id': queued['id'],

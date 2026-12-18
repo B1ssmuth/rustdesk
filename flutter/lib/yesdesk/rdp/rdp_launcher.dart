@@ -16,7 +16,7 @@ class RdpLauncher {
     this.authorize,
     StartMstsc? start,
     Directory? temporaryRoot,
-  })  : _executable = executable ?? _systemMstsc,
+  })  : _executable = executable ?? systemMstsc,
         _start = start ?? _startProcess,
         _temporaryRoot = temporaryRoot;
 
@@ -28,7 +28,7 @@ class RdpLauncher {
 
   int runningClients(String profileId) => _clients[profileId] ?? 0;
 
-  static String _systemMstsc() {
+  static String systemMstsc() {
     if (!Platform.isWindows) throw UnsupportedError('MSTSC requires Windows');
     final buffer = calloc<Uint16>(MAX_PATH).cast<Utf16>();
     try {
