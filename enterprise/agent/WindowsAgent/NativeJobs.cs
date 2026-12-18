@@ -230,7 +230,7 @@ static class NativeJobs
             stop.ThrowIfCancellationRequested();
             if (job.Expires <= DateTimeOffset.UtcNow.ToUnixTimeSeconds()) throw new NativeFailure("timeout");
             if (RdsHost ? !AllowedOnRds(job) : job.RdsRole is not null)
-                throw new NativeFailure("access_denied");
+                throw new NativeFailure("windows_permission");
             Diagnostic(log, job, "started", null, "executing");
             var data = job.Operation switch
             {

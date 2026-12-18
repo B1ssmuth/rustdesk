@@ -1476,14 +1476,16 @@ impl Connection {
         // The broker cannot pin multiple captured desktops independently on RD Session Hosts.
         // Fail closed on server registry errors, including portable and direct-ID connections.
         #[cfg(target_os = "windows")]
-        if crate::platform::is_win_server()
-            && winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
-                .open_subkey(r"SYSTEM\CurrentControlSet\Control\Terminal Server")
-                .and_then(|key| key.get_value::<u32, _>("TSAppCompat"))
-                .unwrap_or(1)
-                != 0
+        if crate::platform::is_rds_host()
+            || (crate::platform::is_win_server()
+                && winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+                    .open_subkey(r"SYSTEM\CurrentControlSet\Control\Terminal Server")
+                    .and_then(|key| key.get_value::<u32, _>("TSAppCompat"))
+                    .unwrap_or(1)
+                    != 0)
         {
-            self.send_login_error("Use Microsoft RDP Shadow on RD Session Hosts").await;
+            self.send_login_error("Use Microsoft RDP Shadow on RD Session Hosts")
+                .await;
             return false;
         }
         if !self.check_whitelist(&addr).await {

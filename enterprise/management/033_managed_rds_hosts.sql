@@ -9,7 +9,7 @@ CREATE TABLE managed_rds_hosts (
  ad_id uuid PRIMARY KEY, computer_sid text UNIQUE NOT NULL, fqdn text UNIQUE NOT NULL,
  hotel text NOT NULL, display_name text NOT NULL, added_by text NOT NULL,
  added_at timestamptz NOT NULL DEFAULT now(), revoked_by text, revoked_at timestamptz,
- device_id uuid UNIQUE REFERENCES devices(id), agent_hash text, endpoint_key text,
+ device_id uuid UNIQUE REFERENCES devices(id), agent_hash text, endpoint_key text UNIQUE,
  verified_until timestamptz, verification_failed boolean NOT NULL DEFAULT false
 );
 CREATE VIEW eligible_rds AS

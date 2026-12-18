@@ -644,7 +644,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
                 raise HTTPException(403,"RDS denied")
             return {"status":"ready" if row["ready"] else "offline","extended":True,
                     "power":"servers" in roles and os.getenv("YESDESK_AGENT_POWER_ENABLED")=="1"}
-        if not {"workstations","deployment"}.intersection(roles):
+        if rds.restricted(db,device_id) or not {"workstations","deployment"}.intersection(roles):
             raise HTTPException(403,"Workstation denied")
         if row["ready"] and managed_ad.device_lease(db, device_id, row["agent_hash"]):
             if "workstations" not in roles:
@@ -836,7 +836,9 @@ def install_routes(app, Db, Cred, windows_agent_device):
                                   (device_id, row["agent_hash"])).fetchone()
                 or not managed_ad.device_lease(db, device_id, row["agent_hash"])):
             raise HTTPException(403, "Managed file browsing denied")
-        if not allowed(roles, row["operation"], row["arguments"], rds.scope(db,device_id)):
+        host = rds.scope(db,device_id)
+        if ((not host and rds.restricted(db,device_id)) or
+                not allowed(roles, row["operation"], row["arguments"], host)):
             raise HTTPException(403, "Native Windows permission denied")
         return row
 
@@ -910,7 +912,7 @@ def install_routes(app, Db, Cred, windows_agent_device):
     @app.get(PREFIX + "/software-history")
     def software_history(device_id: UUID, db: Db, cred: Cred, offset: int = 0):
         _, roles = authorize(db, cred)
-        if "deployment" not in roles and "audit" not in roles:
+        if rds.restricted(db,device_id) or ("deployment" not in roles and "audit" not in roles):
             raise HTTPException(403, "Software history denied")
         if not 0 <= offset <= 10000:
             raise HTTPException(422, "Invalid offset")

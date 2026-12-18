@@ -113,6 +113,9 @@ def endpoint_proof_error(key, purpose, device_id, proof, grant_hash="", claims=N
 
 
 def session_entitlement(db, username, device_id, session_hash, agent_hash, mode, *, verified_ad=False, public_key=None):
+    import rds
+    if rds.restricted(db,device_id):
+        return None
     if mode == "unattended" and managed_ad.rollout() != "off":
         if not verified_ad or not managed_ad.device_lease(db, device_id, agent_hash, public_key):
             return None

@@ -1,7 +1,6 @@
 using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
-using System.Text.Json.Serialization;
 
 static class Wts
 {
@@ -64,8 +63,12 @@ static class Wts
     [DllImport("wtsapi32.dll")]
     private static extern void WTSFreeMemory(IntPtr buffer);
 
-    internal static IReadOnlyList<Session>? Snapshot(int? sessionId = null) =>
-        Snapshot(out _, sessionId);
+    internal static IReadOnlyList<Session>? Snapshot(int? sessionId = null)
+    {
+        // Never interpret a failed single-session query as a confirmed logoff.
+        var sessions = Snapshot(out var partial, sessionId);
+        return partial && sessionId.HasValue ? null : sessions;
+    }
 
     internal static IReadOnlyList<Session>? Snapshot(out bool partial, int? sessionId = null)
     {
@@ -94,41 +97,41 @@ static class Wts
                 if (!WTSQueryUserToken((uint)entry.Id, out var token))
                 {
                     token?.Dispose();
-                    { partial = true; continue; }
+                    partial = true;
+                    continue;
                 }
                 try
                 {
-                using (token)
-                using (var user = new WindowsIdentity(token.DangerousGetHandle()))
-                {
-                    if (user.User is not { } sid) { partial = true; continue; }
-                    var transport = "unknown";
-                    if (Query(IntPtr.Zero, entry.Id, 16, out var protocol, out var bytes))
+                    using (token)
+                    using (var user = new WindowsIdentity(token.DangerousGetHandle()))
                     {
-                        try
+                        if (user.User is not { } sid) { partial = true; continue; }
+                        var transport = "unknown";
+                        if (Query(IntPtr.Zero, entry.Id, 16, out var protocol, out var bytes))
                         {
-                            if (bytes >= 2)
-                                transport = Marshal.ReadInt16(protocol) switch { 0 => "console", 2 => "rdp", _ => "unknown" };
+                            try
+                            {
+                                if (bytes >= 2)
+                                    transport = Marshal.ReadInt16(protocol) switch { 0 => "console", 2 => "rdp", _ => "unknown" };
+                            }
+                            finally { WTSFreeMemory(protocol); }
                         }
-                        finally { WTSFreeMemory(protocol); }
+                        var name = string.IsNullOrWhiteSpace(info.Domain)
+                            ? info.Username : $@"{info.Domain}\{info.Username}";
+                        var state = info.State switch
+                        {
+                            0 => IsLocked(entry.Id) switch { true => "locked", false => "active", _ => "other" },
+                            1 => "connected",
+                            4 => "disconnected",
+                            _ => "other"
+                        };
+                        sessions.Add(new(entry.Id, sid.Value, name,
+                            DateTimeOffset.FromFileTime(info.LogonTime).ToUniversalTime(), transport, state)
+                        {
+                            LastInputAt = info.LastInputTime >= info.LogonTime && info.LastInputTime <= DateTime.MaxValue.ToFileTimeUtc()
+                                ? DateTimeOffset.FromFileTime(info.LastInputTime).ToUniversalTime() : null,
+                        });
                     }
-                    var name = string.IsNullOrWhiteSpace(info.Domain)
-                        ? info.Username : $@"{info.Domain}\{info.Username}";
-                    var state = info.State switch
-                    {
-
-                        0 => IsLocked(entry.Id) switch { true => "locked", false => "active", _ => "other" },
-                        1 => "connected",
-                        4 => "disconnected",
-                        _ => "other"
-                    };
-                    sessions.Add(new(entry.Id, sid.Value, name,
-                        DateTimeOffset.FromFileTime(info.LogonTime).ToUniversalTime(), transport, state)
-                    {
-                        LastInputAt = info.LastInputTime >= info.LogonTime && info.LastInputTime <= DateTime.MaxValue.ToFileTimeUtc()
-                            ? DateTimeOffset.FromFileTime(info.LastInputTime).ToUniversalTime() : null,
-                    });
-                }
                 }
                 catch (Exception ex) when (ex is System.Security.SecurityException or
                     UnauthorizedAccessException or ArgumentException or System.ComponentModel.Win32Exception)

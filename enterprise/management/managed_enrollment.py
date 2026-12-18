@@ -16,6 +16,7 @@ from starlette.requests import ClientDisconnect
 
 from auto_enrollment import AutoEnrollment, register as register_auto
 import managed_ad
+import rds
 
 
 PATH = "/v2/agents/managed-enroll"
@@ -174,6 +175,8 @@ def install_route(app, get_db, acceptor, max_age):
         if match is None:
             raise HTTPException(403, "directory_machine_identity_mismatch")
         ad_id, in_scope = match
+        if payload.rds_host:
+            in_scope = False
         with db_connection() as db:
             db.execute("DELETE FROM managed_enrollment_requests WHERE expires_at<clock_timestamp()")
             nonce = db.execute(
@@ -185,7 +188,6 @@ def install_route(app, get_db, acceptor, max_age):
                 raise HTTPException(403, "machine_request_replayed")
             if not register_managed(db, payload, ad_id, in_scope, max_age):
                 raise HTTPException(403, "device_identity_conflict")
-            import rds
             approved = rds.verify(db, payload, ad_id, in_scope)
         return {"registered": True, "managed_access": in_scope, **({"rds_access": True} if approved else {})}
 

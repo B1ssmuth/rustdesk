@@ -541,6 +541,7 @@ extern "C" {
     fn selectInputDesktop() -> BOOL;
     fn inputDesktopSelected() -> BOOL;
     fn is_windows_server() -> BOOL;
+    fn is_multiuser_server() -> BOOL;
     fn is_windows_10_or_greater() -> BOOL;
     fn handleMask(
         out: *mut u8,
@@ -2479,6 +2480,11 @@ pub fn get_license_from_exe_name() -> ResultType<CustomServer> {
         exe = portable_exe;
     }
     get_custom_server_from_string(&exe)
+}
+
+#[inline]
+pub fn is_rds_host() -> bool {
+    unsafe { is_multiuser_server() != 0 }
 }
 
 #[inline]

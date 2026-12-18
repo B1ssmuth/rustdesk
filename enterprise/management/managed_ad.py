@@ -262,6 +262,7 @@ def device_lease(db, device_id, agent_hash, public_key=None):
            WHERE m.device_id=%(device)s AND m.agent_hash=%(agent)s AND m.valid_until>clock_timestamp()
              AND a.account_enabled AND a.computer_sid=d.computer_sid AND a.dns_name=d.dns_name
              AND (a.device_class IS NULL OR a.device_class='workstation')
+             AND NOT EXISTS (SELECT FROM managed_rds_hosts r WHERE r.ad_id=a.object_id OR r.device_id=d.id)
              AND d.dns_name LIKE '%%.mcm.ru'
              AND (%(key)s::bytea IS NULL OR m.public_key=%(key)s)""",
         dict(device=device_id, agent=agent_hash, key=public_key),

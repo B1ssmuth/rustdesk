@@ -221,9 +221,22 @@ extern "C"
         return bResult;
     }
 
-    bool is_windows_server()
+    BOOL is_windows_server()
     {
         return IsWindowsServer();
+    }
+
+    BOOL is_multiuser_server()
+    {
+        if (!IsWindowsServer())
+            return FALSE;
+        // SINGLEUSERTS is absent in application server mode. A failed
+        // suite query must not enable an unpinned incoming desktop.
+        OSVERSIONINFOEXW os = {};
+        os.dwOSVersionInfoSize = sizeof(os);
+        os.wSuiteMask = VER_SUITE_SINGLEUSERTS;
+        return !VerifyVersionInfoW(&os, VER_SUITENAME,
+                                   VerSetConditionMask(0, VER_SUITENAME, VER_AND));
     }
 
     bool is_windows_10_or_greater()

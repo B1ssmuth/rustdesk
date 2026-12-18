@@ -309,14 +309,14 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
     rds.install(app, Db, Cred, account, write_audit)
 
     def scoped_user(device_id: UUID, db: Db, user: Annotated[dict, Depends(account)]):
-        if rds.scope(db,device_id):
-            if has_ad_permission(user,"servers"):
+        if rds.restricted(db,device_id):
+            if rds.scope(db,device_id) and has_ad_permission(user,"servers"):
                 return user
             raise HTTPException(403,"Server administrator required")
         return admin(user)
 
     def scoped_auditor(device_id: UUID, db: Db, user: Annotated[dict, Depends(account)]):
-        if rds.scope(db,device_id):
+        if rds.restricted(db,device_id):
             return scoped_user(device_id,db,user)
         return auditor(user)
 
@@ -672,7 +672,8 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                FROM devices d LEFT JOIN local_device_preferences p
                  ON p.device_id=d.id AND p.username=%(username)s
                LEFT JOIN local_device_grants g ON g.device_id=d.id AND g.username=%(username)s
-               WHERE d.enabled AND
+               WHERE d.enabled AND NOT EXISTS (SELECT FROM ad_workstations x
+                  WHERE x.dns_name=d.dns_name AND x.device_class<>'workstation') AND
                  (%(q)s='' OR strpos(lower(d.hostname), lower(%(q)s))>0
                    OR strpos(lower(d.yesdesk_id), lower(%(q)s))>0
                    OR EXISTS (SELECT 1 FROM windows_sessions w
@@ -712,10 +713,10 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                   SELECT a.object_id AS ad_id,d.id AS device_id,
                      COALESCE(NULLIF(r.display_name,''),d.hostname,a.hostname) AS hostname,
                      CASE WHEN r.ad_id IS NOT NULL THEN 'rds' ELSE 'workstation' END device_class,
-                     person.disconnected_count,person.locked_count,person.matching_sessions,
+                     person.active_users,person.disconnected_count,person.locked_count,person.matching_sessions,
                      d.session_snapshot,lr.device_id IS NOT NULL rds_verified,
                      COALESCE(d.dns_name,a.dns_name) AS dns_name,
-                     COALESCE(a.ou_path,'{}') AS ou_path,d.yesdesk_id,d.last_heartbeat,
+                     CASE WHEN r.ad_id IS NULL THEN COALESCE(a.ou_path,'{}') ELSE '{}' END AS ou_path,d.yesdesk_id,d.last_heartbeat,
                      m.metrics->>'client_version' AS client_version,
                      m.metrics->>'agent_build' AS agent_build,
                      COALESCE(d.windows_enrollment AND EXISTS (
@@ -776,6 +777,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                   LEFT JOIN LATERAL (
                      SELECT array_agg(name ORDER BY priority,logon_at DESC,session_id,user_sid)
                               FILTER (WHERE priority<3) AS names,
+                            count(DISTINCT user_sid) FILTER (WHERE priority<2) active_users,
                             count(*) FILTER (WHERE priority=2) locked_count,
                             count(*) FILTER (WHERE priority=3) disconnected_count,
                             jsonb_agg(jsonb_build_object('id',session_id,'state',label,'name',name))
@@ -812,7 +814,8 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                      LIMIT 1
                   ) last_person ON true
                   WHERE (r.ad_id IS NOT NULL AND %(support)s) OR (%(full)s AND (
-                      a.device_class='workstation' OR NOT EXISTS
+                      (a.device_class='workstation' AND NOT EXISTS (SELECT FROM managed_rds_hosts h
+                       WHERE h.ad_id=a.object_id OR h.device_id=d.id)) OR NOT EXISTS
                        (SELECT FROM ad_workstations WHERE device_class IS NOT NULL)))
                )
                SELECT * FROM projected
@@ -835,7 +838,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         ).fetchall()
         hotels = db.execute(
             """SELECT DISTINCT hotel FROM ad_workstations WHERE hotel<>''
-               ORDER BY hotel"""
+               UNION SELECT hotel FROM eligible_rds WHERE device_id IS NOT NULL ORDER BY hotel"""
         ).fetchall()
         sync = db.execute("SELECT attempted_at,successful_at,result,computer_count FROM ad_sync_status").fetchone()
         if not full:
@@ -937,6 +940,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
                        HAVING count(*)=1) AS device_id,
                       (SELECT i.sid FROM local_ad_identities i WHERE i.username=%s) AS sid
                FROM ad_workstations a WHERE a.object_id=%s
+               AND (a.device_class IS NULL OR a.device_class='workstation')
                AND (SELECT count(*) FROM ad_workstations b
                     WHERE lower(rtrim(b.dns_name,'.'))=lower(rtrim(a.dns_name,'.')))=1""",
             (user["username"], computer_id),
@@ -1000,6 +1004,8 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
     def monitoring(device_id: UUID, db: Db, user: Annotated[dict, Depends(account)],
                    programs: bool = False):
         host = rds.scope(db, device_id)
+        if not host and rds.restricted(db,device_id):
+            raise HTTPException(403,"Device outside support scope")
         if host and (not rds.level(managed_ad.session_permissions(user)) or
                      programs and not has_ad_permission(user,"servers")):
             raise HTTPException(403,"RDS monitoring denied")
@@ -1117,6 +1123,7 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         return db.execute(
             """WITH live_sessions AS (
                  SELECT w.*, w.current AND COALESCE(d.windows_inventory_known,false)
+                         AND (d.session_snapshot IS NULL OR w.last_seen=d.last_heartbeat)
                          AND d.agent_hash IS NOT NULL
                          AND COALESCE(d.last_heartbeat > now()-interval '2 minutes',false) AS live
                  FROM windows_sessions w JOIN devices d ON d.id=w.device_id
@@ -1173,7 +1180,9 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         ).fetchall()
 
     @app.put("/v2/devices/{device_id}/preferences")
-    def preferences(device_id: UUID, payload: Preference, db: Db, user: Annotated[dict, Depends(admin)]):
+    def preferences(device_id: UUID, payload: Preference, db: Db, user: Annotated[dict, Depends(account)]):
+        if not (has_ad_permission(user,"servers") and rds.scope(db,device_id)):
+            admin(user)
         row = db.execute(
             """INSERT INTO local_device_preferences
                SELECT %s,id,%s,%s FROM devices WHERE id=%s AND enabled AND agent_hash IS NOT NULL
@@ -1186,6 +1195,8 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
         return row
 
     def connection_policy(db, user, device_id, session_hash):
+        if rds.restricted(db,device_id):
+            return {"attended":False,"unattended":False}
         managed = managed_ad.rollout() != "off"
         row = db.execute(
             """SELECT (g.username IS NOT NULL AND COALESCE(p.attended,true)) AS attended,
@@ -1222,6 +1233,8 @@ def install_routes(app, get_db, bearer, launch_identity, unattended=False):
     @app.put("/v2/devices/{device_id}/corporate-policy")
     def configure_policy(device_id: UUID, payload: CorporatePolicy, db: Db,
                          user: Annotated[dict, Depends(mutation_admin)]):
+        if rds.restricted(db,device_id):
+            raise HTTPException(403,"Workstation policy unavailable")
         device = db.execute(
             "SELECT 1 FROM devices WHERE id=%s AND enabled AND windows_enrollment "
             "AND agent_hash IS NOT NULL FOR UPDATE",
