@@ -1439,15 +1439,20 @@ class ManagedAccessTests(unittest.TestCase):
             now = int(time.time())
             for reason, kwargs in (
                 ("proof_signature_invalid", {"signing_key": Ed25519PrivateKey.generate()}),
+                ("proof_timestamp_in_future", {"timestamp": now + 6}),
                 ("proof_timestamp_in_future", {"timestamp": now + 15}),
+                ("proof_timestamp_in_future", {"timestamp": now + 30}),
                 ("proof_timestamp_expired", {"timestamp": now - 30}),
             ):
                 with self.subTest(reason=reason), self.assertLogs("uvicorn.error", "WARNING") as logs:
-                    denied = cli.post(grants + "/redeem", json=proof("redeem", nonce, token, **kwargs))
+                    with patch("corporate_grants.time") as clock:
+                        clock.time.return_value = now
+                        denied = cli.post(grants + "/redeem", json=proof("redeem", nonce, token, **kwargs))
+                    suffix = f" skew_seconds={kwargs['timestamp'] - now:+d}" if "timestamp" in kwargs else ""
                     self.assertEqual(denied.status_code, 403)
                     self.assertEqual(logs.output, [
                         f"WARNING:uvicorn.error:session_grant_redeem target={claims['jti']} "
-                        f"outcome=endpoint_proof_denied reason={reason}",
+                        f"outcome=endpoint_proof_denied reason={reason}{suffix}",
                     ])
             redeem = proof("redeem", nonce, token)
             self.assertEqual(cli.post(grants + "/redeem", json=redeem).status_code, 204)
@@ -1542,11 +1547,19 @@ class ManagedAccessTests(unittest.TestCase):
             # operator session valid. Both original redemption deadlines have passed.
             later = max(claims["exp"], unused_claims["exp"]) + 60
             with patch("jwt.api_jwt.datetime") as jwt_clock, patch("corporate_grants.time") as proof_clock:
-                for timestamp in (later, later + 1):
-                    jwt_clock.now.return_value = datetime.fromtimestamp(timestamp, timezone.utc)
-                    proof_clock.time.return_value = timestamp
-                    status = proof("status", nonce, token, timestamp=timestamp)
-                    self.assertEqual(cli.post(grants + "/status", json=status).status_code, 204)
+                # Simulate periodic revalidation well beyond the JWT redemption deadline.
+                for seconds, offset in enumerate((0, 1, 3, 5, -1, -5, -29, 0.308)):
+                    server = later + seconds * 60 + 0.8
+                    jwt_clock.now.return_value = datetime.fromtimestamp(server, timezone.utc)
+                    proof_clock.time.return_value = server
+                    client_timestamp = int(server + offset)
+                    if offset == 0.308:
+                        self.assertEqual(client_timestamp, int(server) + 1)
+                    status = proof("status", nonce, token, timestamp=client_timestamp)
+                    with self.subTest(offset=offset):
+                        self.assertEqual(cli.post(grants + "/status", json=status).status_code, 204)
+                jwt_clock.now.return_value = datetime.fromtimestamp(later + 1, timezone.utc)
+                proof_clock.time.return_value = later + 1
                 self.assertEqual(cli.post(grants + "/status", json=proof(
                     "status", nonce, token, timestamp=now,
                 )).status_code, 403)
