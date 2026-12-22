@@ -29,6 +29,8 @@ AUDIENCE = "yesdesk-corporate-endpoint"
 TOKEN_TYPE = "yesdesk-session-grant+jwt"
 GRANT_LIFETIME = 30
 PROOF_LIFETIME = 30
+# Match the Rust endpoint clock tolerance only for future proof timestamps.
+MAX_CLOCK_SKEW = 5
 HEX_32 = r"^[0-9a-f]{64}$"
 Mode = Literal["consent", "unattended"]
 logger = logging.getLogger("uvicorn.error")
@@ -89,11 +91,12 @@ def endpoint_key(db, device_id, *, lock=True):
     return db.execute(query + (" FOR SHARE" if lock else ""), (device_id,)).fetchone()
 
 
-def endpoint_proof_error(key, purpose, device_id, proof, grant_hash="", claims=None):
+def endpoint_proof_error(key, purpose, device_id, proof, grant_hash="", claims=None, *, now=None):
     if not key:
         return "endpoint_key_unavailable"
-    now = int(time.time())
-    if proof.timestamp > now:
+    if now is None:
+        now = int(time.time())
+    if proof.timestamp > now + MAX_CLOCK_SKEW:
         return "proof_timestamp_in_future"
     if proof.timestamp <= now - PROOF_LIFETIME:
         return "proof_timestamp_expired"
@@ -174,8 +177,11 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         db.commit()
         raise HTTPException(status, "Corporate session denied")
 
-    def deny_endpoint_proof(db, operator, action, target, detail):
-        logger.warning("%s target=%s outcome=endpoint_proof_denied reason=%s", action, target, detail)
+    def deny_endpoint_proof(db, operator, action, target, detail, skew):
+        suffix = f" skew_seconds={skew:+d}" if detail in (
+            "proof_timestamp_in_future", "proof_timestamp_expired",
+        ) else ""
+        logger.warning("%s target=%s outcome=endpoint_proof_denied reason=%s%s", action, target, detail, suffix)
         deny(db, operator, action, target, "endpoint_proof_denied")
 
     @app.post("/v2/devices/{device_id}/session-grants", status_code=201)
@@ -199,9 +205,10 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
         if pilot_device is not None and device_id != pilot_device:
             deny(db, operator, action, device_id, "outside_pilot")
         enrolled = endpoint_key(db, device_id)
-        error = endpoint_proof_error(enrolled, "issue", device_id, proof)
+        checked_at = int(time.time())
+        error = endpoint_proof_error(enrolled, "issue", device_id, proof, now=checked_at)
         if error:
-            deny_endpoint_proof(db, operator, action, device_id, error)
+            deny_endpoint_proof(db, operator, action, device_id, error, proof.timestamp - checked_at)
         session_hash = local_session_hash(cred.credentials)
         rights = session_entitlement(db, operator, device_id, session_hash, enrolled["agent_hash"], proof.mode,
                                      verified_ad=has_ad_permission(user, "workstations"),
@@ -297,9 +304,10 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
             if managed_unattended and claims.get("managed") is not True:
                 deny(db, claims["sub"], action, grant_id, "managed_grant_required")
             enrolled = endpoint_key(db, device_id, lock=False)
-            error = endpoint_proof_error(enrolled, purpose, device_id, proof, digest, claims)
+            checked_at = int(time.time())
+            error = endpoint_proof_error(enrolled, purpose, device_id, proof, digest, claims, now=checked_at)
             if error:
-                deny_endpoint_proof(db, claims["sub"], action, grant_id, error)
+                deny_endpoint_proof(db, claims["sub"], action, grant_id, error, proof.timestamp - checked_at)
             if not anchor:
                 deny(db, claims["sub"], action, grant_id, "entitlement_revoked")
             try:
@@ -324,9 +332,10 @@ def install_grant_routes(app, get_db, signer, pilot_device=None, unattended=Fals
                 not hmac.compare_digest(row["token_hash"], digest)):
             deny(db, claims["sub"], action, grant_id, "grant_unavailable")
         enrolled = endpoint_key(db, device_id)
-        error = endpoint_proof_error(enrolled, purpose, device_id, proof, digest, claims)
+        checked_at = int(time.time())
+        error = endpoint_proof_error(enrolled, purpose, device_id, proof, digest, claims, now=checked_at)
         if error:
-            deny_endpoint_proof(db, claims["sub"], action, grant_id, error)
+            deny_endpoint_proof(db, claims["sub"], action, grant_id, error, proof.timestamp - checked_at)
         if closing:
             # A consumed, endpoint-authenticated connection can report its end
             # after operator access is revoked. This endpoint grants no access.
